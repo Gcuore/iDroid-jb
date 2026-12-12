@@ -309,9 +309,23 @@ Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t 
 
 constexpr char kLocationName[] = "net.idroid.location";
 
+// Whether this process's program may read net.idroid.location: its signature carries
+// sensors::kReaderEntitlement. Asked again only after an exec has put another program here.
+bool location_reader() {
+  static char checked[sizeof g_exe_path];
+  static bool allowed;
+  if (strcmp(checked, g_exe_path) != 0) {
+    char value[8];
+    allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
+    snprintf(checked, sizeof checked, "%s", g_exe_path);
+  }
+  return allowed;
+}
+
 // net.idroid.location: the host's last location fix (kernel/sensors.h) for guest/location,
-// read only. The value: u32 count of fixes, u32 0, i64 age in ms, then sensors::Fix.
-// ENOENT before the first fix.
+// read only, and only by a program entitled to it (EPERM for any other: an app gets where
+// it is from locationd, as the user lets it). The value: u32 count of fixes, u32 0, i64 age
+// in ms (since Android made the fix), then sensors::Fix. ENOENT before the first fix.
 Sys location_value(const uint64_t* a) {
   struct __attribute__((packed)) Value {
     uint32_t generation, zero;
@@ -319,7 +333,7 @@ Sys location_value(const uint64_t* a) {
     sensors::Fix fix;
   } v{};
   static_assert(sizeof v == 52);
-  if (a[4]) return Sys::fail(d::EPERM_);
+  if (a[4] || !location_reader()) return Sys::fail(d::EPERM_);
   uint32_t generation;
   int64_t age_ms;
   if (!sensors::location(&v.fix, &generation, &age_ms)) return Sys::fail(d::ENOENT_);
