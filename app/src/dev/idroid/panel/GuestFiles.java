@@ -434,7 +434,15 @@ final class GuestFiles {
                        .append("\nDescription: ").append(pkg[2]).append("\n");
                 }
             }
-            if (add.length() > 0) {
+            String updated = txt.replace(
+                "Package: launchctl\nStatus: install ok installed\n",
+                "Package: launchctl\nStatus: hold ok installed\n");
+            boolean heldChanged = !updated.equals(txt);
+            if (heldChanged) {
+                try (OutputStream out = new FileOutputStream(statusFile)) {
+                    out.write((updated + add).getBytes(StandardCharsets.UTF_8));
+                }
+            } else if (add.length() > 0) {
                 try (OutputStream out = new FileOutputStream(statusFile, true)) {
                     out.write(add.toString().getBytes(StandardCharsets.UTF_8));
                 }

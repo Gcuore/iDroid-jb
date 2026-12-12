@@ -332,6 +332,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
           "/var/jb/usr/bin/dpkg-divert",  "/private/var/jb/usr/bin/dpkg-divert",
           "/var/jb/usr/bin/dpkg-trigger", "/private/var/jb/usr/bin/dpkg-trigger",
           "/var/jb/usr/bin/uicache",      "/private/var/jb/usr/bin/uicache",
+          "/var/jb/usr/bin/launchctl",    "/private/var/jb/usr/bin/launchctl",
+          "/var/jb/usr/bin/sbreload",     "/private/var/jb/usr/bin/sbreload",
+          "/var/jb/usr/bin/ldrestart",    "/private/var/jb/usr/bin/ldrestart",
+          "/var/jb/usr/bin/killall",      "/private/var/jb/usr/bin/killall",
+          "/var/jb/usr/bin/pkill",        "/private/var/jb/usr/bin/pkill",
       };
       const std::string_view pv(path_buf, plen);
       for (std::string_view tool : kJbRootTools) {
@@ -408,6 +413,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
           resolved_interp = "/var/jb/bin/bash";
         else
           resolved_interp = "/usr/libexec/idroid-sh";
+      } else if (strcmp(interp, "/usr/bin/env") == 0) {
+        if (path::resolve("/var/jb/usr/bin/env", true, check_host) == 0 && access(check_host, R_OK) == 0)
+          resolved_interp = "/var/jb/usr/bin/env";
       }
     }
     int extra = opt ? 2 : 1;

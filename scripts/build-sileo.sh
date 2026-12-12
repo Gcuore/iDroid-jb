@@ -132,6 +132,45 @@ EOF
     chmod 0755 "$JB/usr/bin/uicache"
 fi
 
+# 5a. Replace stock Procursus launchctl with an iOS 27-compatible shim.
+#     Stock Procursus launchctl links _launch_active_user_switch which was removed from
+#     libSystem.B.dylib on iOS 27, causing dyld aborts on Sileo's "Reboot Device" action
+#     and maintainer scripts. Also hold the launchctl package so apt upgrades do not
+#     overwrite the shim.
+cat > "$JB/usr/bin/launchctl" << 'EOF'
+#!/var/jb/bin/sh
+export PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"
+case "${1:-}" in
+  reboot|kickstart|stop)
+    if [ "${1:-}" = "reboot" ] || printf '%s' "$*" | grep -qi "SpringBoard"; then
+      if command -v killall >/dev/null 2>&1; then
+        killall -9 SpringBoard 2>/dev/null || true
+      elif command -v pkill >/dev/null 2>&1; then
+        pkill -9 SpringBoard 2>/dev/null || true
+      else
+        for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk '$2 == "SpringBoard" || $2 ~ /\/SpringBoard$/ { print $1 }'); do
+          kill -9 "$pid" 2>/dev/null || true
+        done
+      fi
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+chmod 0755 "$JB/usr/bin/launchctl"
+if [ -f "$DPKG_DIR/status" ]; then
+    awk '
+        BEGIN { in_launchctl = 0 }
+        /^Package: launchctl$/ { in_launchctl = 1; print; next }
+        /^Package: / { in_launchctl = 0; print; next }
+        in_launchctl && /^Status: install ok installed$/ { print "Status: hold ok installed"; next }
+        { print }
+    ' "$DPKG_DIR/status" > "$DPKG_DIR/status.tmp" && mv "$DPKG_DIR/status.tmp" "$DPKG_DIR/status"
+fi
+
 # 5b. Pre-create APT / Sileo state directories with 0777 so mobile (uid 501) can sync repos
 #     and update lists/cache without setuid-root, and replace giveMeRoot with a direct exec
 #     wrapper because Sileo.app runs from /private/var/containers/Bundle/Application/<UUID>

@@ -1040,10 +1040,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_utimes: case B_futimes: {
       struct timeval tv[2], *tp = nullptr;
       if (a[1]) {
-        int64_t v[4];
-        memcpy(v, gp<uint8_t>(a[1]), 32);
-        tv[0] = {v[0], static_cast<suseconds_t>(v[1])};
-        tv[1] = {v[2], static_cast<suseconds_t>(v[3])};
+        // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
+        struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };
+        DarwinTimeval dv[2];
+        memcpy(dv, gp<uint8_t>(a[1]), sizeof(dv));
+        tv[0] = {dv[0].sec, static_cast<suseconds_t>(dv[0].usec)};
+        tv[1] = {dv[1].sec, static_cast<suseconds_t>(dv[1].usec)};
         tp = tv;
       }
       if (n == B_futimes) {
