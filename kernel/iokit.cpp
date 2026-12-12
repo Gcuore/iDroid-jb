@@ -151,7 +151,7 @@ bool equal(const Value& a, const Value& b) {
     return bytes(a, &x) && bytes(b, &y) && x == y;
   }
   switch (a.t) {
-    case Value::kNumber: return a.is_float() || b.is_float() ? a.real() == b.real() : a.num == b.num;
+    case Value::kNumberber: return a.is_float() || b.is_float() ? a.real() == b.real() : a.num == b.num;
     case Value::kBool: return a.b == b.b;
     case Value::kString: case Value::kData: return a.s == b.s;
     case Value::kArray: case Value::kSet:
@@ -220,7 +220,7 @@ class BinParser {
       }
       case 0x04000000:  // number: len = bits, 8 bytes follow
         if (pos_ + 8 > n_) return false;
-        v->t = Value::kNumber;
+        v->t = Value::kNumberber;
         v->bits = len;
         memcpy(&v->num, p_ + pos_, 8);
         pos_ += 8;
@@ -279,7 +279,7 @@ void ser(std::vector<uint8_t>& o, const Value& v, bool last) {
       word((v.t == Value::kArray ? 0x02000000u : 0x03000000u) | e | static_cast<uint32_t>(v.arr.size()));
       for (size_t i = 0; i < v.arr.size(); ++i) ser(o, v.arr[i], i + 1 == v.arr.size());
       break;
-    case Value::kNumber:
+    case Value::kNumberber:
       word(0x04000000u | e | v.bits);
       bytes(&v.num, 8);
       break;
@@ -333,7 +333,7 @@ void xml(std::string& o, const Value& v) {
       for (const auto& x : v.arr) xml(o, x);
       o += v.t == Value::kArray ? "</array>" : "</set>";
       break;
-    case Value::kNumber: {
+    case Value::kNumberber: {
       char b[64];
       snprintf(b, sizeof b, "<integer size=\"%u\">0x%llx</integer>", v.bits, (unsigned long long)v.num);
       o += b;
@@ -429,7 +429,7 @@ class XmlParser {
     std::string t = empty ? std::string() : text();
     if (!empty) { std::string n2; bool c2, e2; tag(&n2, &c2, &e2); }
     if (name == "string") { v->t = Value::kString; v->s = t; return true; }
-    if (name == "integer") { v->t = Value::kNumber; v->num = strtoull(t.c_str(), nullptr, 0); return true; }
+    if (name == "integer") { v->t = Value::kNumberber; v->num = strtoull(t.c_str(), nullptr, 0); return true; }
     if (name == "data") {
       v->t = Value::kData;
       uint32_t acc = 0;
@@ -560,7 +560,7 @@ void add_network_stack() {
   };
   auto num = [](uint64_t x, uint32_t bits = 64) {
     Value v;
-    v.t = Value::kNumber;
+    v.t = Value::kNumberber;
     v.num = x;
     v.bits = bits;
     return v;
@@ -715,7 +715,7 @@ void add_haptics() {
 
 Value make_num(uint64_t n, uint32_t bits = 64) {
   Value v;
-  v.t = Value::kNumber;
+  v.t = Value::kNumberber;
   v.num = n;
   v.bits = bits;
   return v;
@@ -840,13 +840,13 @@ void clamp_backlight_edr() {
         for (auto& [pk, pv] : v.dict) {
           if (pk == "BrightnessMilliNits" && pv.t == Value::kDict) {
             for (auto& [lk, lv] : pv.dict) {
-              if ((lk == "max" || lk == "value") && lv.t == Value::kNum && lv.num > max_milli) lv.num = max_milli;
+              if ((lk == "max" || lk == "value") && lv.t == Value::kNumber && lv.num > max_milli) lv.num = max_milli;
             }
           }
         }
       } else if (key == "backlight-calibration-parameters" && v.t == Value::kDict) {
         for (auto& [ck, cv] : v.dict) {
-          if ((ck == "lMaxProduct" || ck == "lMaxPanel") && cv.t == Value::kNum && cv.num > user_max)
+          if ((ck == "lMaxProduct" || ck == "lMaxPanel") && cv.t == Value::kNumber && cv.num > user_max)
             cv.num = user_max;
         }
       }
@@ -1227,7 +1227,7 @@ bool prop_bytes(const Value& v, std::string* out) {
   switch (v.t) {
     case Value::kData: *out = v.s; return true;
     case Value::kString: *out = v.s; out->push_back(0); return true;
-    case Value::kNumber: out->assign(reinterpret_cast<const char*>(&v.num), v.bits <= 32 ? 4 : 8); return true;
+    case Value::kNumberber: out->assign(reinterpret_cast<const char*>(&v.num), v.bits <= 32 ? 4 : 8); return true;
     // OSBoolean's bytes: "Yes" or "No" with the NUL, as XNU makes them.
     case Value::kBool: out->assign(v.b ? "Yes\0" : "No\0", v.b ? 4 : 3); return true;
     default: return false;
@@ -2085,7 +2085,7 @@ void motion_properties(int node, const Request& rq) {
   if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
     return;
   const Value* interval = v.get("ReportInterval");
-  if (!interval || interval->t != Value::kNumber) return;
+  if (!interval || interval->t != Value::kNumberber) return;
   const MotionSensor* m = motion_sensor_of(node);
   if (!m) return;
   ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->integer());
@@ -2344,7 +2344,7 @@ bool accepting(const std::string& cls) {
 // The layout properties of an IOSurface creation dictionary.
 uint64_t num_of(const Value& d, const char* key) {
   const Value* v = d.get(key);
-  return v && v->t == Value::kNumber ? v->integer() : 0;
+  return v && v->t == Value::kNumberber ? v->integer() : 0;
 }
 
 bool surface_props(const std::string& ser, iosurface::Props* p) {
