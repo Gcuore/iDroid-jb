@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tqmane <149690876+tqmane@users.noreply.github.com>
-Date: Sat, 12 Dec 2026 17:21:48 +0000
+Date: Sat, 12 Dec 2026 17:37:37 +0000
 Subject: [PATCH] Share drawn target per rotated surface and resolve texture
  views
 
@@ -9,7 +9,7 @@ Subject: [PATCH] Share drawn target per rotated surface and resolve texture
  1 file changed, 36 insertions(+), 3 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
-index 6f9b12e..764c88a 100644
+index 6f9b12e44babe12e36443b803eb6227fc77646a3..764c88af836a36b0fc5a98c2771f0bac51001891 100644
 --- a/guest/bundle/src/RgfxRotatedSurface.mm
 +++ b/guest/bundle/src/RgfxRotatedSurface.mm
 @@ -45,17 +45,44 @@ NSUInteger rgfxDescriptorRotation(MTLTextureDescriptor *descriptor)
@@ -81,6 +81,3 @@ index 6f9b12e..764c88a 100644
  			if (texture == nil || rotatedInfo(texture) == nil)
  				continue;
  			if (*pending == nil)
--- 
-2.39.5
-
