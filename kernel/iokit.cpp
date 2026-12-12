@@ -799,6 +799,61 @@ void size_disk() {
   }
 }
 
+// Disable HDR/EDR headroom on mini-LED / XDR panels (e.g. iPad Pro 12.9" M2) at load time
+// so already-prepared registries also stop dimming SDR content in EDR-aware apps (Camera, Instagram).
+void clamp_backlight_edr() {
+  auto read_u32 = [](const Value& v, uint32_t* out) -> bool {
+    if (v.t != Value::kData || v.s.size() != 4) return false;
+    uint32_t x = 0;
+    memcpy(&x, v.s.data(), 4);
+    *out = x;
+    return true;
+  };
+  auto write_u32 = [](Value& v, uint32_t x) {
+    v.t = Value::kData;
+    v.s.resize(4);
+    memcpy(v.s.data(), &x, 4);
+  };
+  uint32_t user_max = 0;
+  for (auto& n : g_nodes) {
+    if (n.name != "backlight") continue;
+    for (auto& [key, v] : n.props.dict) {
+      uint32_t cur = 0;
+      if (key == "user-accessible-max-nits" && read_u32(v, &cur) && cur > 0) user_max = cur;
+    }
+    for (auto& [key, v] : n.props.dict) {
+      uint32_t cur = 0;
+      if ((key == "EDRPotentialHeadroom" || key == "EDRReferenceHeadroom") && read_u32(v, &cur) && cur > 0x10000u)
+        write_u32(v, 0x10000u);
+      else if (key == "LmaxProduct" && user_max > 0 && read_u32(v, &cur) && cur > user_max)
+        write_u32(v, user_max);
+    }
+    auto& d = n.props.dict;
+    d.erase(std::remove_if(d.begin(), d.end(), [](const auto& kv) { return kv.first == "has-2dbl"; }), d.end());
+  }
+  if (user_max == 0) return;
+  const uint64_t max_milli = (static_cast<uint64_t>(user_max) * 1000ull) >> 16;
+  for (auto& n : g_nodes) {
+    if (n.name != "AppleARMBacklight") continue;
+    for (auto& [key, v] : n.props.dict) {
+      if (key == "IODisplayParameters" && v.t == Value::kDict) {
+        for (auto& [pk, pv] : v.dict) {
+          if (pk == "BrightnessMilliNits" && pv.t == Value::kDict) {
+            for (auto& [lk, lv] : pv.dict) {
+              if ((lk == "max" || lk == "value") && lv.t == Value::kNum && lv.num > max_milli) lv.num = max_milli;
+            }
+          }
+        }
+      } else if (key == "backlight-calibration-parameters" && v.t == Value::kDict) {
+        for (auto& [ck, cv] : v.dict) {
+          if ((ck == "lMaxProduct" || ck == "lMaxPanel") && cv.t == Value::kNum && cv.num > user_max)
+            cv.num = user_max;
+        }
+      }
+    }
+  }
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -831,6 +886,7 @@ void load() {
     }
   }
   sync_display_timing();
+  clamp_backlight_edr();
   size_disk();
   add_virtual_services();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)

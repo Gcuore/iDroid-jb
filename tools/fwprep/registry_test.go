@@ -472,3 +472,54 @@ func TestStylusServicePresentOnPhoneAndAbsentOnWatch(t *testing.T) {
 		t.Fatal("Watch7,1 should not publish stylus HID service")
 	}
 }
+
+func TestBacklightEDRClamped(t *testing.T) {
+	light := &dtNode{props: []dtProp{
+		{name: "name", value: []byte("backlight\x00")},
+		{name: "milliAmps2DACTablePart1", value: make([]byte, 512)},
+		{name: "EDRPotentialHeadroom", value: u32(16 << 16)},
+		{name: "EDRReferenceHeadroom", value: u32(10 << 16)},
+		{name: "LmaxProduct", value: u32(1600 << 16)},
+		{name: "LmidProduct", value: u32(140 << 16)},
+		{name: "LminProduct", value: u32(2 << 16)},
+		{name: "user-accessible-max-nits", value: u32(600 << 16)},
+		{name: "has-2dbl", value: u32(1)},
+	}}
+	root := buildRegistry(&dtNode{props: []dtProp{{name: "model", value: []byte("iPad14,5\x00")}}, children: []*dtNode{light}}, false)
+	var bl, drv *regNode
+	var walk func(n *regNode)
+	walk = func(n *regNode) {
+		if n.name == "backlight" {
+			bl = n
+		}
+		if n.class == "AppleARMBacklight" {
+			drv = n
+		}
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	walk(root)
+	if bl == nil || drv == nil {
+		t.Fatalf("missing backlight (%v) or driver (%v)", bl != nil, drv != nil)
+	}
+	for _, k := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
+		v, ok := bl.props.get(k)
+		if !ok {
+			t.Fatalf("missing %s", k)
+		}
+		if got := binary.LittleEndian.Uint32(v.(vData)); got != 0x10000 {
+			t.Errorf("%s = %#x, want 0x10000", k, got)
+		}
+	}
+	if _, ok := bl.props.get("has-2dbl"); ok {
+		t.Error("has-2dbl was not removed")
+	}
+	if v, _ := bl.props.get("LmaxProduct"); binary.LittleEndian.Uint32(v.(vData)) != 600<<16 {
+		t.Errorf("LmaxProduct not clamped to user-accessible-max-nits")
+	}
+	cal, _ := drv.props.get("backlight-calibration-parameters")
+	if lmax, _ := cal.(vDict).get("lMaxProduct"); uint64(lmax.(vNum)) != 600<<16 {
+		t.Errorf("lMaxProduct = %#x, want %#x", uint64(lmax.(vNum)), uint64(600<<16))
+	}
+}

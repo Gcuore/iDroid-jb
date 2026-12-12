@@ -547,8 +547,11 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
 	}
-	if node := find(tree, "backlight"); node != nil && lcd(dt) {
-		node.children = append(node.children, backlightService(node, id))
+	if node := find(tree, "backlight"); node != nil {
+		clampBacklightEDR(node)
+		if lcd(dt) {
+			node.children = append(node.children, backlightService(node, id))
+		}
 	}
 	// The platform expert is named after the board and carries the device tree root's model
 	// and compatible; a tree without them is taken for the phone's.
@@ -586,6 +589,39 @@ func lcd(dt *dtNode) bool {
 		}
 	}
 	return false
+}
+
+
+// clampBacklightEDR disables HDR/EDR headroom on panels whose DeviceTree advertises
+// mini-LED / XDR peak luminance (e.g. iPad Pro 12.9" M2). The host display renders SDR,
+// so advertising EDR headroom > 1.0 causes CoreBrightness/libEDR to dim SDR content
+// whenever an EDR-aware app (Camera, Instagram, Photos) requests extended dynamic range.
+func clampBacklightEDR(node *regNode) {
+	readU32 := func(name string) (uint32, bool) {
+		v, _ := node.props.get(name)
+		d, ok := v.(vData)
+		if !ok || len(d) != 4 {
+			return 0, false
+		}
+		return binary.LittleEndian.Uint32(d), true
+	}
+	writeU32 := func(name string, val uint32) {
+		b := make([]byte, 4)
+		binary.LittleEndian.PutUint32(b, val)
+		node.props.set(name, vData(b))
+	}
+	const oneFixed = 0x10000 // 1.0 in 16.16 fixed point
+	for _, key := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
+		if v, ok := readU32(key); ok && v > oneFixed {
+			writeU32(key, oneFixed)
+		}
+	}
+	if userMax, ok := readU32("user-accessible-max-nits"); ok && userMax > 0 {
+		if lmax, ok := readU32("LmaxProduct"); ok && lmax > userMax {
+			writeU32("LmaxProduct", userMax)
+		}
+	}
+	node.props.del("has-2dbl")
 }
 
 // The backlight's driver, which an LCD has (AppleARMBacklight), the child of the tree's

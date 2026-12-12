@@ -311,34 +311,58 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // Elevate Sileo's giveMeRoot helper and rootless Procursus package tools (apt-get, dpkg,
   // uicache) to root (uid/gid 0, unsandboxed) before #! expansion, since Android/Linux cannot
   // honor guest setuid bits, Sileo may spawn apt-get directly without giveMeRoot, and dpkg
-  // requires geteuid() == 0.
+  // requires geteuid() == 0 as well as /var/jb tool directories in PATH (for tar, rm, sh).
+  bool elevated = false;
   {
     const char* suffix = "/Sileo.app/giveMeRoot";
     size_t plen = strlen(path_buf);
     size_t slen = strlen(suffix);
-    bool elevate = plen >= slen && strcmp(path_buf + plen - slen, suffix) == 0 &&
-                   (strncmp(path_buf, "/var/containers/Bundle/Application/", 35) == 0 ||
-                    strncmp(path_buf, "/private/var/containers/Bundle/Application/", 43) == 0 ||
-                    strncmp(path_buf, "/var/jb/Applications/", 21) == 0 ||
-                    strncmp(path_buf, "/private/var/jb/Applications/", 29) == 0);
-    if (!elevate) {
+    elevated = plen >= slen && strcmp(path_buf + plen - slen, suffix) == 0 &&
+               (strncmp(path_buf, "/var/containers/Bundle/Application/", 35) == 0 ||
+                strncmp(path_buf, "/private/var/containers/Bundle/Application/", 43) == 0 ||
+                strncmp(path_buf, "/var/jb/Applications/", 21) == 0 ||
+                strncmp(path_buf, "/private/var/jb/Applications/", 29) == 0);
+    if (!elevated) {
       static constexpr std::string_view kJbRootTools[] = {
           "/var/jb/usr/bin/apt-get",      "/private/var/jb/usr/bin/apt-get",
           "/var/jb/usr/bin/apt",          "/private/var/jb/usr/bin/apt",
           "/var/jb/usr/bin/dpkg",         "/private/var/jb/usr/bin/dpkg",
           "/var/jb/usr/bin/dpkg-deb",     "/private/var/jb/usr/bin/dpkg-deb",
+          "/var/jb/usr/bin/dpkg-query",   "/private/var/jb/usr/bin/dpkg-query",
+          "/var/jb/usr/bin/dpkg-divert",  "/private/var/jb/usr/bin/dpkg-divert",
           "/var/jb/usr/bin/dpkg-trigger", "/private/var/jb/usr/bin/dpkg-trigger",
           "/var/jb/usr/bin/uicache",      "/private/var/jb/usr/bin/uicache",
       };
       const std::string_view pv(path_buf, plen);
       for (std::string_view tool : kJbRootTools) {
-        if (pv == tool) { elevate = true; break; }
+        if (pv == tool) { elevated = true; break; }
       }
     }
-    if (elevate) {
+    if (elevated) {
       self().cred.ruid = self().cred.euid = self().cred.svuid = 0;
       self().cred.rgid = self().cred.egid = self().cred.svgid = 0;
       self().sandboxed = false;
+      static constexpr const char* kJbPathPrefix = "/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin";
+      int path_idx = -1;
+      for (int i = 0; i < nenv; ++i) {
+        if (strncmp(envp[i], "PATH=", 5) == 0) { path_idx = i; break; }
+      }
+      if (path_idx >= 0) {
+        if (strstr(envp[path_idx] + 5, "/var/jb/usr/bin") == nullptr) {
+          size_t need = 5 + strlen(kJbPathPrefix) + 1 + strlen(envp[path_idx] + 5) + 1;
+          char* updated = static_cast<char*>(malloc(need));
+          snprintf(updated, need, "PATH=%s:%s", kJbPathPrefix, envp[path_idx] + 5);
+          free(envp[path_idx]);
+          envp[path_idx] = updated;
+        }
+      } else {
+        char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+        if (new_envp) {
+          envp = new_envp;
+          envp[nenv++] = strdup("PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin");
+          envp[nenv] = nullptr;
+        }
+      }
     }
   }
 
@@ -434,7 +458,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (const char* key : kProfileKeys)
     if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
   if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
-  if (profile) set_sandboxed();
+  if (profile && !elevated) set_sandboxed();
   probes_enable(only_matches(path_buf));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
