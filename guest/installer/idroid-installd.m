@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The app installer: puts the apps the Android side unpacked from IPA files into iOS,
-// ad-hoc signs unsigned or partially signed Mach-O binaries inside user bundles, and
-// registers rootless package-manager apps (Sileo and any /var/jb/Applications/*.app).
+// The app installer: puts the apps the Android side unpacked from IPA files into iOS.
 //
 // The app (app/src/.../Installer.java) unpacks an IPA's Payload/ into the inbox,
 // /private/var/mobile/Media/iDroidInbox/NAME (as NAME.part, renamed when whole), then writes
@@ -26,7 +24,6 @@
 // It also tells the app when the Home Screen is up (SpringBoard has finished starting, its
 // Apple logo boot screen gone): it writes kHomeReady, which the app watches (HomeReady.java)
 // to end its boot animation. The app removes the file before it boots iOS.
-#import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -36,8 +33,17 @@
 #include <mach-o/loader.h>
 #include <notify.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern int proc_pidpath(int pid, void* buffer, uint32_t buffersize);
+extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void* buffer, int buffersize);
+extern int proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int buffersize);
 
 #include "adhoc_sign.h"
 #import "install_transaction.h"
@@ -66,8 +72,8 @@
 // CFUserNotification is marked unavailable on iOS in the SDK's headers; iOS's CoreFoundation
 // has it (SpringBoard shows the alerts): the same symbol under a name of our own.
 extern SInt32 displayNotice(CFTimeInterval timeout, CFOptionFlags flags, CFURLRef iconURL,
-                            CFURLRef soundURL, CFURLRef localizationURL, CFStringRef alertHeader,
-                            CFStringRef alertMessage, CFStringRef defaultButtonTitle)
+                                                  CFURLRef soundURL, CFURLRef localizationURL, CFStringRef alertHeader,
+                                                  CFStringRef alertMessage, CFStringRef defaultButtonTitle)
     __asm__("_CFUserNotificationDisplayNotice");
 
 static NSString* const kTransactions = @"/private/var/mobile/Library/iDroidInstallTransactions";
@@ -77,559 +83,10 @@ static NSString* const kJBApps = @"/private/var/jb/Applications";
 static const char kHomeReady[] = "/private/var/idroid/home-ready";
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static inline uint32_t readBE32(const uint8_t* p) {
-  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-static inline void writeBE32(uint8_t* p, uint32_t v) {
-  p[0] = (uint8_t)(v >> 24);
-  p[1] = (uint8_t)(v >> 16);
-  p[2] = (uint8_t)(v >> 8);
-  p[3] = (uint8_t)v;
-}
-
-static inline uint64_t readBE64(const uint8_t* p) {
-  return ((uint64_t)readBE32(p) << 32) | (uint64_t)readBE32(p + 4);
-}
-
-// ---- In-process ARM64 Mach-O ad-hoc SHA-256 code signer ------------------------------------
-
-// Checks whether a thin 64-bit ARM64 Mach-O slice already carries a structurally valid
-// LC_CODE_SIGNATURE (CS_SuperBlob 0xfade0cc0 containing a CS_CodeDirectory 0xfade0c02).
-static bool sliceHasValidCodeSignature(const uint8_t* slice, size_t len) {
-  if (len < sizeof(struct mach_header_64)) return false;
-  const struct mach_header_64* mh = (const struct mach_header_64*)slice;
-  if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_ARM64) return false;
-  if (sizeof(*mh) + (size_t)mh->sizeofcmds > len) return false;
-
-  uint64_t leFileOff = 0, leFileSize = 0;
-  bool hasLinkedit = false;
-  uint32_t sigOff = 0, sigSize = 0;
-  bool hasSig = false;
-
-  size_t off = sizeof(*mh);
-  for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= sizeof(*mh) + mh->sizeofcmds; ++i) {
-    const struct load_command* lc = (const struct load_command*)(slice + off);
-    if (lc->cmdsize < sizeof(*lc) || off + lc->cmdsize > sizeof(*mh) + mh->sizeofcmds) return false;
-    if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
-      const struct segment_command_64* seg = (const struct segment_command_64*)lc;
-      if (strncmp(seg->segname, "__LINKEDIT", 16) == 0) {
-        leFileOff = seg->fileoff;
-        leFileSize = seg->filesize;
-        hasLinkedit = true;
-      }
-    } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
-      const struct linkedit_data_command* sig = (const struct linkedit_data_command*)lc;
-      sigOff = sig->dataoff;
-      sigSize = sig->datasize;
-      hasSig = true;
-    }
-    off += lc->cmdsize;
-  }
-  if (!hasLinkedit || !hasSig || sigSize < 20) return false;
-  if ((uint64_t)sigOff < leFileOff || (uint64_t)sigOff + sigSize > leFileOff + leFileSize) return false;
-  if ((size_t)sigOff + sigSize > len) return false;
-
-  const uint8_t* blob = slice + sigOff;
-  if (readBE32(blob) != 0xfade0cc0u) return false;
-  uint32_t totalLen = readBE32(blob + 4);
-  uint32_t count = readBE32(blob + 8);
-  if (totalLen > sigSize || totalLen < 12 || count > 32 || 12 + (uint64_t)count * 8 > totalLen) return false;
-  bool hasCD = false, hasXml = false, hasDer = false;
-  for (uint32_t k = 0; k < count; ++k) {
-    uint32_t type = readBE32(blob + 12 + k * 8);
-    uint32_t boff = readBE32(blob + 16 + k * 8);
-    if (boff + 8 > totalLen) continue;
-    uint32_t magic = readBE32(blob + boff);
-    uint32_t blen = readBE32(blob + boff + 4);
-    if (boff + blen > totalLen) continue;
-    if (type == 0 && magic == 0xfade0c02u && blen >= 44) hasCD = true;
-    else if (magic == 0xfade7171u) hasXml = true;
-    else if (magic == 0xfade7172u && blen > 8 && blob[boff + 8] == 0x70) hasDer = true;
-  }
-  if (!hasCD) return false;
-  if (mh->filetype == MH_EXECUTE) return hasXml && hasDer;
-  return true;
-}
-
-
-static void derAppendTLV(NSMutableData* dst, uint8_t tag, const void* body, size_t len) {
-  [dst appendBytes:&tag length:1];
-  if (len < 128) {
-    uint8_t b = (uint8_t)len;
-    [dst appendBytes:&b length:1];
-  } else if (len < 256) {
-    uint8_t hdr[2] = {0x81, (uint8_t)len};
-    [dst appendBytes:hdr length:2];
-  } else {
-    uint8_t hdr[3] = {0x82, (uint8_t)((len >> 8) & 0xff), (uint8_t)(len & 0xff)};
-    [dst appendBytes:hdr length:3];
-  }
-  if (len > 0) [dst appendBytes:body length:len];
-}
-
-static NSData* derUTF8(NSString* str) {
-  NSData* b = [str dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
-  NSMutableData* out = [NSMutableData dataWithCapacity:b.length + 4];
-  derAppendTLV(out, 0x0c, b.bytes, b.length);
-  return out;
-}
-
-static NSData* derPair(NSString* key, NSData* valDer) {
-  NSMutableData* body = [NSMutableData data];
-  [body appendData:derUTF8(key)];
-  [body appendData:valDer];
-  NSMutableData* seq = [NSMutableData dataWithCapacity:body.length + 4];
-  derAppendTLV(seq, 0x30, body.bytes, body.length);
-  return seq;
-}
-
-// Encodes Apple CSSLOT_DER_ENTITLEMENTS (0xfade7172) for a third-party ad-hoc signed app.
-static NSData* buildDerEntitlementsBlob(NSString* ident) {
-  NSString* appId = [NSString stringWithFormat:@"IDROID0000.%@", ident];
-  uint8_t trueVal = 0xff;
-  NSMutableData* boolTrue = [NSMutableData data];
-  derAppendTLV(boolTrue, 0x01, &trueVal, 1);
-
-  NSData* kcgElem = derUTF8(appId);
-  NSMutableData* kcgSeq = [NSMutableData data];
-  derAppendTLV(kcgSeq, 0x30, kcgElem.bytes, kcgElem.length);
-
-  NSMutableData* pairs = [NSMutableData data];
-  [pairs appendData:derPair(@"application-identifier", derUTF8(appId))];
-  [pairs appendData:derPair(@"com.apple.developer.team-identifier", derUTF8(@"IDROID0000"))];
-  [pairs appendData:derPair(@"get-task-allow", boolTrue)];
-  [pairs appendData:derPair(@"keychain-access-groups", kcgSeq)];
-
-  NSMutableData* dict = [NSMutableData data];
-  derAppendTLV(dict, 0xb0, pairs.bytes, pairs.length);  // CoreEntitlements dict tag
-
-  uint8_t verOne = 1;
-  NSMutableData* outerBody = [NSMutableData data];
-  derAppendTLV(outerBody, 0x02, &verOne, 1);
-  [outerBody appendData:dict];
-
-  NSMutableData* derPayload = [NSMutableData data];
-  derAppendTLV(derPayload, 0x70, outerBody.bytes, outerBody.length);  // CoreEntitlements root tag
-
-  uint32_t blobLen = 8 + (uint32_t)derPayload.length;
-  NSMutableData* blob = [NSMutableData dataWithLength:blobLen];
-  uint8_t* p = (uint8_t*)blob.mutableBytes;
-  writeBE32(p + 0, 0xfade7172u);  // CSMAGIC_EMBEDDED_DER_ENTITLEMENTS
-  writeBE32(p + 4, blobLen);
-  memcpy(p + 8, derPayload.bytes, derPayload.length);
-  return blob;
-}
-
-// Builds an ad-hoc signed thin ARM64 Mach-O from `slice` (len bytes), returning signed bytes
-// or nil if the file cannot be signed.
-static NSData* buildAdHocSignedSlice(const uint8_t* slice, size_t len, NSString* ident) {
-  if (len < sizeof(struct mach_header_64)) return nil;
-  const struct mach_header_64* origMh = (const struct mach_header_64*)slice;
-  if (origMh->magic != MH_MAGIC_64 || origMh->cputype != CPU_TYPE_ARM64) return nil;
-  if (sizeof(*origMh) + (size_t)origMh->sizeofcmds > len) return nil;
-
-  NSMutableData* out = [NSMutableData dataWithBytes:slice length:len];
-  uint8_t* buf = (uint8_t*)out.mutableBytes;
-  struct mach_header_64* mh = (struct mach_header_64*)buf;
-
-  size_t linkeditCmdOff = 0;
-  size_t sigCmdOff = 0;
-  uint64_t firstContentOff = UINT64_MAX;
-  uint64_t textOff = 0, textSize = 0;
-
-  size_t off = sizeof(*mh);
-  size_t cmdEnd = sizeof(*mh) + mh->sizeofcmds;
-  for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= cmdEnd; ++i) {
-    const struct load_command* lc = (const struct load_command*)(buf + off);
-    if (lc->cmdsize < sizeof(*lc) || off + lc->cmdsize > cmdEnd) return nil;
-    if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
-      const struct segment_command_64* seg = (const struct segment_command_64*)lc;
-      if (strncmp(seg->segname, "__LINKEDIT", 16) == 0) {
-        linkeditCmdOff = off;
-      } else if (strncmp(seg->segname, "__TEXT", 16) == 0) {
-        textOff = seg->fileoff;
-        textSize = seg->filesize;
-      }
-      if (seg->fileoff > 0 && seg->filesize > 0 && seg->fileoff < firstContentOff) {
-        firstContentOff = seg->fileoff;
-      }
-      const struct section_64* secs = (const struct section_64*)((const uint8_t*)seg + sizeof(*seg));
-      uint32_t maxSecs = (seg->cmdsize - (uint32_t)sizeof(*seg)) / (uint32_t)sizeof(struct section_64);
-      uint32_t nsects = seg->nsects < maxSecs ? seg->nsects : maxSecs;
-      for (uint32_t s = 0; s < nsects; ++s) {
-        if (secs[s].offset > 0 && secs[s].size > 0 && secs[s].offset < firstContentOff) {
-          firstContentOff = secs[s].offset;
-        }
-      }
-    } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
-      sigCmdOff = off;
-    } else if (lc->cmd == LC_ENCRYPTION_INFO_64 && lc->cmdsize >= sizeof(struct encryption_info_command_64)) {
-      const struct encryption_info_command_64* enc = (const struct encryption_info_command_64*)lc;
-      if (enc->cryptid != 0) {
-        NSLog(@"warning: Mach-O (%@) has FairPlay LC_ENCRYPTION_INFO_64 cryptid=%u (encrypted App Store IPA cannot execute without decryption)",
-              ident, enc->cryptid);
-      }
-    }
-    off += lc->cmdsize;
-  }
-  if (!linkeditCmdOff) return nil;
-
-  uint32_t codeLimit = 0;
-  if (sigCmdOff) {
-    const struct linkedit_data_command* oldSig = (const struct linkedit_data_command*)(buf + sigCmdOff);
-    const struct segment_command_64* le = (const struct segment_command_64*)(buf + linkeditCmdOff);
-    if (oldSig->dataoff >= le->fileoff && oldSig->dataoff <= len) {
-      codeLimit = (oldSig->dataoff + 15u) & ~15u;
-    }
-  }
-  if (!codeLimit) {
-    codeLimit = ((uint32_t)len + 15u) & ~15u;
-  }
-
-  if (!sigCmdOff) {
-    if (cmdEnd + sizeof(struct linkedit_data_command) > firstContentOff) {
-      NSLog(@"ad-hoc sign (%@): no header padding for LC_CODE_SIGNATURE (cmdEnd=%zu first=%llu)",
-            ident, cmdEnd, (unsigned long long)firstContentOff);
-      return nil;
-    }
-    sigCmdOff = cmdEnd;
-    struct linkedit_data_command newSig = {};
-    newSig.cmd = LC_CODE_SIGNATURE;
-    newSig.cmdsize = sizeof(struct linkedit_data_command);
-    memcpy(buf + sigCmdOff, &newSig, sizeof(newSig));
-    mh->ncmds += 1;
-    mh->sizeofcmds += sizeof(struct linkedit_data_command);
-  }
-
-  [out setLength:codeLimit];
-  buf = (uint8_t*)out.mutableBytes;
-  mh = (struct mach_header_64*)buf;
-
-  const char* identCStr = ident.UTF8String ?: "dev.idroid.unsigned";
-  uint32_t identLen = (uint32_t)strlen(identCStr) + 1;
-
-  bool addEnts = (mh->filetype == MH_EXECUTE);
-  NSData* entsBlob = nil;
-  NSData* derEntsBlob = nil;
-  if (addEnts) {
-    NSString* xml = [NSString stringWithFormat:
-        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-         "<plist version=\"1.0\">\n<dict>\n"
-         "\t<key>application-identifier</key>\n\t<string>IDROID0000.%@</string>\n"
-         "\t<key>com.apple.developer.team-identifier</key>\n\t<string>IDROID0000</string>\n"
-         "\t<key>get-task-allow</key>\n\t<true/>\n"
-         "\t<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>IDROID0000.%@</string>\n\t</array>\n"
-         "</dict>\n</plist>\n", ident, ident];
-    NSData* xmlBytes = [xml dataUsingEncoding:NSUTF8StringEncoding];
-    uint32_t ebLen = 8 + (uint32_t)xmlBytes.length;
-    NSMutableData* eb = [NSMutableData dataWithLength:ebLen];
-    uint8_t* ep = (uint8_t*)eb.mutableBytes;
-    writeBE32(ep + 0, 0xfade7171u);
-    writeBE32(ep + 4, ebLen);
-    memcpy(ep + 8, xmlBytes.bytes, xmlBytes.length);
-    entsBlob = eb;
-    derEntsBlob = buildDerEntitlementsBlob(ident);
-  }
-
-  const uint32_t pageShift = 14u;  // 16384-byte ARM64 iOS pages
-  const uint32_t pageSize = 1u << pageShift;
-  uint32_t nSpecialSlots = addEnts ? 7 : 0;
-  uint32_t nCodeSlots = (codeLimit + pageSize - 1u) / pageSize;
-  uint32_t cdHeaderSize = 88;  // CS_CodeDirectory v0x20400 (execSegBase/Limit/Flags included)
-  uint32_t identOff = cdHeaderSize;
-  uint32_t hashesOff = (identOff + identLen + 15u) & ~15u;
-  uint32_t hashOff = hashesOff + nSpecialSlots * 32u;
-  uint32_t cdLen = hashOff + nCodeSlots * 32u;
-
-  uint32_t blobCount = addEnts ? 3 : 1;
-  uint32_t sbHeaderSize = 12 + blobCount * 8;
-  uint32_t cdOffsetInSB = (sbHeaderSize + 15u) & ~15u;
-  uint32_t entsOffsetInSB = (cdOffsetInSB + cdLen + 15u) & ~15u;
-  uint32_t derOffsetInSB = addEnts ? ((entsOffsetInSB + (uint32_t)entsBlob.length + 15u) & ~15u) : 0;
-  uint32_t sbTotalLen = addEnts ? (derOffsetInSB + (uint32_t)derEntsBlob.length) : (cdOffsetInSB + cdLen);
-  uint32_t sigDataSize = (sbTotalLen + 15u) & ~15u;
-
-  // Update __LINKEDIT and LC_CODE_SIGNATURE before hashing pages 0..codeLimit so page 0's
-  // SHA-256 matches the exact final bytes on disk.
-  struct segment_command_64* le = (struct segment_command_64*)(buf + linkeditCmdOff);
-  uint64_t newLeFilesize = ((uint64_t)codeLimit + sigDataSize) - le->fileoff;
-  le->filesize = newLeFilesize;
-  uint64_t minVmSize = (newLeFilesize + 0x3fffull) & ~0x3fffull;
-  if (le->vmsize < minVmSize) le->vmsize = minVmSize;
-
-  struct linkedit_data_command* sigCmd = (struct linkedit_data_command*)(buf + sigCmdOff);
-  sigCmd->dataoff = codeLimit;
-  sigCmd->datasize = sigDataSize;
-
-  [out setLength:(NSUInteger)codeLimit + sigDataSize];
-  buf = (uint8_t*)out.mutableBytes;
-  mh = (struct mach_header_64*)buf;
-
-  uint8_t* sb = buf + codeLimit;
-  memset(sb, 0, sigDataSize);
-  writeBE32(sb + 0, 0xfade0cc0u);  // CSMAGIC_EMBEDDED_SIGNATURE
-  writeBE32(sb + 4, sbTotalLen);
-  writeBE32(sb + 8, blobCount);
-  writeBE32(sb + 12, 0u);          // CSSLOT_CODEDIRECTORY
-  writeBE32(sb + 16, cdOffsetInSB);
-  if (addEnts) {
-    writeBE32(sb + 20, 5u);        // CSSLOT_ENTITLEMENTS
-    writeBE32(sb + 24, entsOffsetInSB);
-    writeBE32(sb + 28, 7u);        // CSSLOT_DER_ENTITLEMENTS
-    writeBE32(sb + 32, derOffsetInSB);
-    memcpy(sb + entsOffsetInSB, entsBlob.bytes, entsBlob.length);
-    memcpy(sb + derOffsetInSB, derEntsBlob.bytes, derEntsBlob.length);
-  }
-
-  uint8_t* cd = sb + cdOffsetInSB;
-  writeBE32(cd + 0, 0xfade0c02u);  // CSMAGIC_CODEDIRECTORY
-  writeBE32(cd + 4, cdLen);
-  writeBE32(cd + 8, 0x00020400u);  // CS_SUPPORTSEXECSEG
-  writeBE32(cd + 12, 0x00000002u); // CS_ADHOC
-  writeBE32(cd + 16, hashOff);
-  writeBE32(cd + 20, identOff);
-  writeBE32(cd + 24, nSpecialSlots);
-  writeBE32(cd + 28, nCodeSlots);
-  writeBE32(cd + 32, codeLimit);
-  cd[36] = 32;                     // SHA-256 digest length
-  cd[37] = 2;                      // CS_HASHTYPE_SHA256
-  cd[38] = 0;                      // platform
-  cd[39] = (uint8_t)pageShift;     // 2^14 = 16384-byte pages
-  writeBE32(cd + 40, 0);           // spare2
-  writeBE32(cd + 44, 0);           // scatterOffset
-  writeBE32(cd + 48, 0);           // teamOffset
-  writeBE32(cd + 52, 0);           // spare3
-  writeBE32(cd + 56, 0);           // codeLimit64 high
-  writeBE32(cd + 60, 0);           // codeLimit64 low
-  writeBE32(cd + 64, (uint32_t)(textOff >> 32));
-  writeBE32(cd + 68, (uint32_t)textOff);
-  writeBE32(cd + 72, (uint32_t)(textSize >> 32));
-  writeBE32(cd + 76, (uint32_t)textSize);
-  uint64_t execFlags = (mh->filetype == MH_EXECUTE) ? 1ull /* CS_EXECSEG_MAIN_BINARY */ : 0ull;
-  writeBE32(cd + 80, (uint32_t)(execFlags >> 32));
-  writeBE32(cd + 84, (uint32_t)execFlags);
-
-  memcpy(cd + identOff, identCStr, identLen);
-
-  // Special slots -5 (XML entitlements) and -7 (DER entitlements).
-  if (addEnts) {
-    CC_SHA256(entsBlob.bytes, (CC_LONG)entsBlob.length, cd + hashOff - 5 * 32);
-    CC_SHA256(derEntsBlob.bytes, (CC_LONG)derEntsBlob.length, cd + hashOff - 7 * 32);
-  }
-  // Code page hashes across [0, codeLimit).
-  for (uint32_t p = 0; p < nCodeSlots; ++p) {
-    uint32_t pOff = p * pageSize;
-    uint32_t pLen = (codeLimit - pOff) < pageSize ? (codeLimit - pOff) : pageSize;
-    CC_SHA256(buf + pOff, (CC_LONG)pLen, cd + hashOff + p * 32u);
-  }
-  return out;
-}
-
-// Ensures a Mach-O file at `path` has a valid ARM64 LC_CODE_SIGNATURE. Non-Mach-O files and
-// already-signed Mach-Os are skipped without touching disk. Returns true if re-signed.
-static bool ensureMachOSigned(NSString* path, NSString* defaultIdent) {
-  int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  uint8_t hdr[32];
-  ssize_t n = pread(fd, hdr, sizeof(hdr), 0);
-  close(fd);
-  if (n < 4) return false;
-
-  uint32_t mLE = 0;
-  memcpy(&mLE, hdr, 4);
-  uint32_t mBE = readBE32(hdr);
-  if (mLE != MH_MAGIC_64 && mBE != 0xCAFEBABEu && mBE != 0xCAFEBABFu) return false;
-
-  NSError* err = nil;
-  NSData* data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:&err];
-  if (!data || data.length < sizeof(struct mach_header_64)) return false;
-
-  const uint8_t* bytes = (const uint8_t*)data.bytes;
-  const uint8_t* bestSlice = NULL;
-  size_t bestLen = 0;
-  int bestRank = -1;
-
-  if (mLE == MH_MAGIC_64) {
-    const struct mach_header_64* mh = (const struct mach_header_64*)bytes;
-    if (mh->cputype != CPU_TYPE_ARM64) return false;
-    if (sliceHasValidCodeSignature(bytes, data.length)) return false;
-    bestSlice = bytes;
-    bestLen = data.length;
-    bestRank = 1;
-  } else if (mBE == 0xCAFEBABEu && data.length >= 8) {
-    uint32_t nfat = readBE32(bytes + 4);
-    for (uint32_t i = 0; i < nfat && 8 + (size_t)(i + 1) * 20 <= data.length; ++i) {
-      const uint8_t* a = bytes + 8 + i * 20;
-      uint32_t cputype = readBE32(a);
-      uint32_t cpusub = readBE32(a + 4) & 0xffu;
-      uint32_t off = readBE32(a + 8);
-      uint32_t sz = readBE32(a + 12);
-      if ((cpu_type_t)cputype != CPU_TYPE_ARM64 || (uint64_t)off + sz > data.length) continue;
-      int rank = (cpusub == 2) ? 2 : 1;
-      if (rank > bestRank) {
-        bestRank = rank;
-        bestSlice = bytes + off;
-        bestLen = sz;
-      }
-    }
-    if (!bestSlice || sliceHasValidCodeSignature(bestSlice, bestLen)) return false;
-  } else if (mBE == 0xCAFEBABFu && data.length >= 8) {
-    uint32_t nfat = readBE32(bytes + 4);
-    for (uint32_t i = 0; i < nfat && 8 + (size_t)(i + 1) * 32 <= data.length; ++i) {
-      const uint8_t* a = bytes + 8 + i * 32;
-      uint32_t cputype = readBE32(a);
-      uint32_t cpusub = readBE32(a + 4) & 0xffu;
-      uint64_t off = readBE64(a + 8);
-      uint64_t sz = readBE64(a + 16);
-      if ((cpu_type_t)cputype != CPU_TYPE_ARM64 || off + sz > data.length) continue;
-      int rank = (cpusub == 2) ? 2 : 1;
-      if (rank > bestRank) {
-        bestRank = rank;
-        bestSlice = bytes + off;
-        bestLen = (size_t)sz;
-      }
-    }
-    if (!bestSlice || sliceHasValidCodeSignature(bestSlice, bestLen)) return false;
-  }
-
-  if (!bestSlice) return false;
-  NSString* ident = defaultIdent.length ? defaultIdent : path.lastPathComponent;
-  NSData* signedData = buildAdHocSignedSlice(bestSlice, bestLen, ident);
-  if (!signedData) return false;
-
-  NSString* tmp = [path stringByAppendingString:@".idsign"];
-  unlink(tmp.fileSystemRepresentation);
-  if (![signedData writeToFile:tmp options:0 error:&err]) {
-    NSLog(@"ad-hoc sign write %@ failed: %@", tmp, err.localizedDescription);
-    return false;
-  }
-  lchown(tmp.fileSystemRepresentation, 0, 0);
-  chmod(tmp.fileSystemRepresentation, 0755);
-  if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
-    unlink(tmp.fileSystemRepresentation);
-    NSLog(@"ad-hoc sign rename %@ failed: %s", path, strerror(errno));
-    return false;
-  }
-  NSLog(@"ad-hoc signed unsigned Mach-O: %@", path);
-  return true;
-}
-
-static NSUInteger adHocSignBundle(NSString* appPath, NSString* bundleID) {
-  NSFileManager* fm = NSFileManager.defaultManager;
-  NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
-  NSString* mainExe = [info[@"CFBundleExecutable"] isKindOfClass:NSString.class] ? info[@"CFBundleExecutable"] : nil;
-  NSUInteger signedCount = 0;
-  for (NSString* rel in [fm enumeratorAtPath:appPath]) {
-    @autoreleasepool {
-      NSString* full = [appPath stringByAppendingPathComponent:rel];
-      struct stat st;
-      if (lstat(full.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-      NSString* ident = (mainExe && [rel isEqualToString:mainExe]) ? bundleID : full.lastPathComponent;
-      if (ensureMachOSigned(full, ident)) signedCount++;
-    }
-  }
-  return signedCount;
-}
-
-// Repairs any already-installed user apps under /private/var/containers/Bundle/Application
-// whose embedded frameworks or executables lack LC_CODE_SIGNATURE.
-static void repairInstalledApps(void) {
-  NSString* containersRoot = @"/private/var/containers/Bundle/Application";
-  NSFileManager* fm = NSFileManager.defaultManager;
-  NSArray<NSString*>* uuids = [fm contentsOfDirectoryAtPath:containersRoot error:nil];
-  for (NSString* uuid in uuids) {
-    if ([uuid hasPrefix:@"."]) continue;
-    NSString* dir = [containersRoot stringByAppendingPathComponent:uuid];
-    for (NSString* item in [fm contentsOfDirectoryAtPath:dir error:nil]) {
-      if (![item.pathExtension isEqualToString:@"app"]) continue;
-      NSString* app = [dir stringByAppendingPathComponent:item];
-      NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
-      NSString* bid = [info[@"CFBundleIdentifier"] isKindOfClass:NSString.class]
-          ? info[@"CFBundleIdentifier"]
-          : item.stringByDeletingPathExtension;
-      NSUInteger n = adHocSignBundle(app, bid);
-      if (n > 0) NSLog(@"repaired %lu unsigned Mach-O file(s) in %@", (unsigned long)n, app);
-    }
-  }
-}
-
-static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
-  BOOL existed = NO;
-  return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
-}
-
-// Registers Sileo and any other .app bundles installed in /private/var/jb/Applications into
-// MCMAppContainer + LaunchServices so they appear on the Home Screen and launch under iOS 27.
-static void registerJBApps(void) {
-  NSFileManager* fm = NSFileManager.defaultManager;
-  NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:kJBApps error:nil];
-  if (!items.count) return;
-
-  pthread_mutex_lock(&g_install_lock);
-  LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-  bool needRebuild = false;
-
-  for (NSString* item in items) {
-    if (![item.pathExtension isEqualToString:@"app"]) continue;
-    @autoreleasepool {
-      NSString* srcApp = [kJBApps stringByAppendingPathComponent:item];
-      NSData* plist = [NSData dataWithContentsOfFile:[srcApp stringByAppendingPathComponent:@"Info.plist"] options:0 error:nil];
-      NSDictionary* info = plist ? [NSPropertyListSerialization propertyListWithData:plist options:NSPropertyListImmutable
-                                                                             format:NULL error:nil] : nil;
-      if (![info isKindOfClass:NSDictionary.class]) continue;
-      NSString* bundleID = info[@"CFBundleIdentifier"];
-      NSString* exe = info[@"CFBundleExecutable"];
-      if (![bundleID isKindOfClass:NSString.class] || ![exe isKindOfClass:NSString.class]) continue;
-
-      struct stat srcSt;
-      if (stat([srcApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &srcSt) != 0) continue;
-
-      NSError* err = nil;
-      NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);
-      if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err)) {
-        NSLog(@"JB app %@: container failed: %@", bundleID, err.localizedDescription);
-        continue;
-      }
-
-      NSString* dstApp = [bundle.path stringByAppendingPathComponent:item];
-      struct stat dstSt;
-      bool upToDate = (stat([dstApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &dstSt) == 0 &&
-                       dstSt.st_size == srcSt.st_size && dstSt.st_mtime >= srcSt.st_mtime);
-      if (upToDate && [ws applicationIsInstalled:bundleID]) continue;
-
-      if (!upToDate) {
-        for (NSString* old in [fm contentsOfDirectoryAtPath:bundle.path error:nil]) {
-          if ([old.pathExtension isEqualToString:@"app"])
-            [fm removeItemAtPath:[bundle.path stringByAppendingPathComponent:old] error:nil];
-        }
-        if (![fm copyItemAtPath:srcApp toPath:dstApp error:&err]) {
-          NSLog(@"JB app %@: copy failed: %@", bundleID, err.localizedDescription);
-          continue;
-        }
-        chmod(dstApp.fileSystemRepresentation, 0755);
-        for (NSString* rel in [fm enumeratorAtPath:dstApp]) {
-          chmod([dstApp stringByAppendingPathComponent:rel].fileSystemRepresentation, 0755);
-        }
-        NSUInteger signedN = adHocSignBundle(dstApp, bundleID);
-        if (signedN > 0) NSLog(@"JB app %@: ad-hoc signed %lu Mach-O file(s)", bundleID, (unsigned long)signedN);
-      }
-      needRebuild = true;
-      NSLog(@"JB app %@ staged from %@", bundleID, srcApp);
-    }
-  }
-
-  if (needRebuild) {
-    NSDate* t0 = [NSDate date];
-    [ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:NO user:NO];
-    NSLog(@"JB apps registered, LaunchServices rebuilt in %.1f s", -t0.timeIntervalSinceNow);
-  }
-  pthread_mutex_unlock(&g_install_lock);
-}
+static void registerJBApps(void);
 
 // kHomeReady once SpringBoard says it has finished starting (written whole: the app sees it
-// appear by its name). Also triggers post-boot unsigned-app repair and /var/jb app registration.
+// appear by its name).
 static void watchHome(void) {
   static int token;
   notify_register_dispatch("com.apple.springboard.finishedstartup", &token,
@@ -646,12 +103,7 @@ static void watchHome(void) {
     else
       NSLog(@"the Home Screen is up");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-      @autoreleasepool {
-        pthread_mutex_lock(&g_install_lock);
-        repairInstalledApps();
-        pthread_mutex_unlock(&g_install_lock);
-        registerJBApps();
-      }
+      @autoreleasepool { registerJBApps(); }
     });
   });
 }
@@ -660,7 +112,7 @@ static void watchHome(void) {
 static void alert(NSString* title, NSString* message) {
   NSLog(@"%@: %@", title, message);
   displayNotice(0, 0 /* plain alert */, NULL, NULL, NULL, (__bridge CFStringRef)title,
-                (__bridge CFStringRef)message, CFSTR("OK"));
+                                  (__bridge CFStringRef)message, CFSTR("OK"));
 }
 
 // What is wrong with the app's executable, or nil: no 64-bit ARM code, or code the App
@@ -698,6 +150,10 @@ static NSString* executableProblem(NSString* path) {
   return nil;
 }
 
+static NSURL* container(NSString* cls, NSString* bundleID, NSError** err) {
+  BOOL existed = NO;
+  return [[NSClassFromString(cls) containerWithIdentifier:bundleID createIfNecessary:YES existed:&existed error:err] url];
+}
 
 // Android stores a job record before publishing the payload. Preserve alerts for
 // older hosts and for files put into the inbox directly.
@@ -889,7 +345,8 @@ static NSString* installEntry(NSString* entry, NSString** name, NSSet* blocked, 
       }
     }
   }
-  if (signedCount > 0) NSLog(@"%@: ad-hoc signed %lu Mach-O binaries", bundleID, (unsigned long)signedCount);
+  if (signError) return signError;
+  if (signedCount > 0) NSLog(@"%@: ad-hoc signed %u unsigned Mach-O binaries", bundleID, signedCount);
 
   report(@"moving", nil);
   pthread_mutex_lock(&g_install_lock);
@@ -904,6 +361,80 @@ static NSString* installEntry(NSString* entry, NSString** name, NSSet* blocked, 
                                  info, rebuildRegistration, report);
   pthread_mutex_unlock(&g_install_lock);
   return res;
+}
+
+// Registers Sileo and any other .app bundles installed in /private/var/jb/Applications into
+// MCMAppContainer + LaunchServices so they appear on the Home Screen and launch under iOS 27.
+static void registerJBApps(void) {
+  NSFileManager* fm = NSFileManager.defaultManager;
+  NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:kJBApps error:nil];
+  if (!items.count) return;
+
+  pthread_mutex_lock(&g_install_lock);
+  LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+  bool needRebuild = false;
+
+  for (NSString* item in items) {
+    if (![item.pathExtension isEqualToString:@"app"]) continue;
+    @autoreleasepool {
+      NSString* srcApp = [kJBApps stringByAppendingPathComponent:item];
+      NSData* plist = [NSData dataWithContentsOfFile:[srcApp stringByAppendingPathComponent:@"Info.plist"] options:0 error:nil];
+      NSDictionary* info = plist ? [NSPropertyListSerialization propertyListWithData:plist options:NSPropertyListImmutable
+                                                                             format:NULL error:nil] : nil;
+      if (![info isKindOfClass:NSDictionary.class]) continue;
+      NSString* bundleID = info[@"CFBundleIdentifier"];
+      NSString* exe = info[@"CFBundleExecutable"];
+      if (![bundleID isKindOfClass:NSString.class] || ![exe isKindOfClass:NSString.class]) continue;
+
+      struct stat srcSt;
+      if (stat([srcApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &srcSt) != 0) continue;
+
+      NSError* err = nil;
+      NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);
+      if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err)) {
+        NSLog(@"JB app %@: container failed: %@", bundleID, err.localizedDescription);
+        continue;
+      }
+
+      NSString* dstApp = [bundle.path stringByAppendingPathComponent:item];
+      struct stat dstSt;
+      bool upToDate = (stat([dstApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &dstSt) == 0 &&
+                       dstSt.st_size == srcSt.st_size && dstSt.st_mtime >= srcSt.st_mtime);
+      if (upToDate && [ws applicationIsInstalled:bundleID]) continue;
+
+      if (!upToDate) {
+        for (NSString* old in [fm contentsOfDirectoryAtPath:bundle.path error:nil]) {
+          if ([old.pathExtension isEqualToString:@"app"])
+            [fm removeItemAtPath:[bundle.path stringByAppendingPathComponent:old] error:nil];
+        }
+        if (![fm copyItemAtPath:srcApp toPath:dstApp error:&err]) {
+          NSLog(@"JB app %@: copy failed: %@", bundleID, err.localizedDescription);
+          continue;
+        }
+        chmod(dstApp.fileSystemRepresentation, 0755);
+        NSMutableDictionary<NSString*, id>* infoCache = [NSMutableDictionary dictionary];
+        infoCache[dstApp] = info;
+        unsigned signedCount = 0;
+        for (NSString* rel in [[fm enumeratorAtPath:dstApp] allObjects]) {
+          @autoreleasepool {
+            NSString* full = [dstApp stringByAppendingPathComponent:rel];
+            chmod(full.fileSystemRepresentation, 0755);
+            if (signBinary(full, infoCache) == ADHOC_SIGN_SIGNED) ++signedCount;
+          }
+        }
+        if (signedCount > 0) NSLog(@"JB app %@: ad-hoc signed %u Mach-O file(s)", bundleID, signedCount);
+      }
+      needRebuild = true;
+      NSLog(@"JB app %@ staged from %@", bundleID, srcApp);
+    }
+  }
+
+  if (needRebuild) {
+    NSDate* t0 = [NSDate date];
+    [ws _LSPrivateRebuildApplicationDatabasesForSystemApps:YES internal:NO user:NO];
+    NSLog(@"JB apps registered, LaunchServices rebuilt in %.1f s", -t0.timeIntervalSinceNow);
+  }
+  pthread_mutex_unlock(&g_install_lock);
 }
 
 // Preserve the original error across restarts, but never let a receipt skip journal recovery.
@@ -1065,9 +596,595 @@ static void watchControls(void) {
   });
 }
 
+// ---- Scoped, peer-authenticated package-management service (/private/var/idroid/pkgd.sock) ----
+//
+// Privileged package operations requested by Sileo's giveMeRoot helper (idroid-pkgclient) run
+// here under idroid-installd instead of elevating arbitrary executables in ikernel. Every
+// connection is authenticated via LOCAL_PEERPID + proc_pidpath + Info.plist + parent check,
+// and only a narrow allowlist of package-management commands and /var/jb APT/dpkg paths is
+// permitted.
+
+static const char kPkgSock[] = "/private/var/idroid/pkgd.sock";
+static const uint32_t kPkgMagic = 0x4944504Bu;  // "IDPK"
+static const uint32_t kPkgMaxArgs = 256u;
+static const uint32_t kPkgMaxArgLen = 16384u;
+static const size_t kPkgMaxTotalBytes = 256u * 1024u;
+
+static BOOL pkgWriteAll(int fd, const void* buf, size_t len) {
+  const uint8_t* p = (const uint8_t*)buf;
+  while (len > 0) {
+    ssize_t n = write(fd, p, len);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return NO;
+    }
+    p += (size_t)n;
+    len -= (size_t)n;
+  }
+  return YES;
+}
+
+static BOOL pkgReadAll(int fd, void* buf, size_t len) {
+  uint8_t* p = (uint8_t*)buf;
+  while (len > 0) {
+    ssize_t n = read(fd, p, len);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return NO;
+    }
+    if (n == 0) return NO;
+    p += (size_t)n;
+    len -= (size_t)n;
+  }
+  return YES;
+}
+
+static void pkgSendFrame(int fd, uint8_t tag, const void* data, uint32_t len) {
+  uint8_t hdr[5];
+  hdr[0] = tag;
+  memcpy(hdr + 1, &len, sizeof len);
+  if (!pkgWriteAll(fd, hdr, sizeof hdr)) return;
+  if (len > 0) (void)pkgWriteAll(fd, data, len);
+}
+
+static void pkgSendExit(int fd, int32_t code) {
+  pkgSendFrame(fd, 'X', &code, sizeof code);
+}
+
+static void pkgSendError(int fd, const char* msg) {
+  pkgSendFrame(fd, 'E', msg, (uint32_t)strlen(msg));
+  pkgSendExit(fd, 1);
+}
+
+static BOOL authenticatePkgPeer(int cfd) {
+  int32_t peerPid = 0;
+  socklen_t plen = sizeof peerPid;
+  if (getsockopt(cfd, 0 /* SOL_LOCAL */, 2 /* LOCAL_PEERPID */, &peerPid, &plen) != 0 ||
+      plen != sizeof peerPid || peerPid <= 1) {
+    return NO;
+  }
+
+  char peerRaw[PATH_MAX];
+  if (proc_pidpath(peerPid, peerRaw, (uint32_t)sizeof peerRaw) <= 0) return NO;
+  char peerReal[PATH_MAX];
+  if (!realpath(peerRaw, peerReal)) return NO;
+
+  const char* kContainerPrefix = "/private/var/containers/Bundle/Application/";
+  const char* kJbAppsPrefix = "/private/var/jb/Applications/";
+  const char* kHelperSuffix = "/Sileo.app/giveMeRoot";
+  size_t len = strlen(peerReal);
+  size_t sufLen = strlen(kHelperSuffix);
+  if (len <= sufLen || strcmp(peerReal + len - sufLen, kHelperSuffix) != 0) return NO;
+  if (strncmp(peerReal, kContainerPrefix, strlen(kContainerPrefix)) != 0 &&
+      strncmp(peerReal, kJbAppsPrefix, strlen(kJbAppsPrefix)) != 0) {
+    return NO;
+  }
+
+  // Bundle directory is peerReal up to "/Sileo.app".
+  size_t bundleLen = len - strlen("/giveMeRoot");
+  NSString* bundleDir = [[NSString alloc] initWithBytes:peerReal length:bundleLen encoding:NSUTF8StringEncoding];
+  if (!bundleDir) return NO;
+  NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[bundleDir stringByAppendingPathComponent:@"Info.plist"]];
+  NSString* bid = [info isKindOfClass:NSDictionary.class] ? info[@"CFBundleIdentifier"] : nil;
+  if (![bid isKindOfClass:NSString.class] || ![bid isEqualToString:@"org.coolstar.SileoStore"]) {
+    return NO;
+  }
+
+  // Verify the peer's parent is the sibling Sileo executable in the exact same bundle.
+  uint32_t shortInfo[16] = {0};  // PROC_PIDT_SHORTBSDINFO (flavor 13): [0]=pid, [1]=ppid
+  if (proc_pidinfo(peerPid, 13, 0, shortInfo, (int)sizeof shortInfo) < 16) return NO;
+  int32_t ppid = (int32_t)shortInfo[1];
+  if (ppid <= 1) return NO;
+
+  char parentRaw[PATH_MAX];
+  if (proc_pidpath(ppid, parentRaw, (uint32_t)sizeof parentRaw) <= 0) return NO;
+  char parentReal[PATH_MAX];
+  if (!realpath(parentRaw, parentReal)) return NO;
+
+  NSString* expectedParent = [bundleDir stringByAppendingPathComponent:@"Sileo"];
+  return strcmp(parentReal, expectedParent.fileSystemRepresentation) == 0;
+}
+
+static BOOL pkgHasDotDot(const char* p) {
+  if (!p || p[0] != '/') return YES;
+  const char* cur = p;
+  while (*cur) {
+    while (*cur == '/') ++cur;
+    const char* seg = cur;
+    while (*cur && *cur != '/') ++cur;
+    size_t slen = (size_t)(cur - seg);
+    if (slen == 2 && seg[0] == '.' && seg[1] == '.') return YES;
+  }
+  return NO;
+}
+
+static const char* pkgNormalizePath(const char* p) {
+  if (strncmp(p, "/private/var/", 13) == 0 || strncmp(p, "/private/tmp/", 13) == 0 ||
+      strcmp(p, "/private/tmp") == 0) {
+    return p + 8;
+  }
+  return p;
+}
+
+static BOOL pkgMatchesDir(const char* norm, const char* dir) {
+  size_t dlen = strlen(dir);
+  return strncmp(norm, dir, dlen) == 0 && (norm[dlen] == '/' || norm[dlen] == '\0');
+}
+
+static BOOL pkgIsWritablePath(const char* p) {
+  if (pkgHasDotDot(p)) return NO;
+  const char* n = pkgNormalizePath(p);
+  if (!(pkgMatchesDir(n, "/var/jb/etc/apt") ||
+        pkgMatchesDir(n, "/var/jb/var/lib/apt") ||
+        pkgMatchesDir(n, "/var/jb/var/cache/apt") ||
+        pkgMatchesDir(n, "/var/jb/Library/dpkg") ||
+        pkgMatchesDir(n, "/var/jb/tmp"))) {
+    return NO;
+  }
+  // Resolve the deepest existing ancestor via realpath() so a symlink inside /var/jb
+  // cannot redirect a write outside the allowed package-manager directories.
+  char probe[PATH_MAX];
+  if (snprintf(probe, sizeof probe, "%s", p) >= (int)sizeof probe) return NO;
+  char resolved[PATH_MAX];
+  while (!realpath(probe, resolved)) {
+    char* slash = strrchr(probe, '/');
+    if (!slash || slash == probe) return NO;
+    *slash = '\0';
+  }
+  const char* rn = pkgNormalizePath(resolved);
+  return pkgMatchesDir(rn, "/var/jb/etc/apt") ||
+         pkgMatchesDir(rn, "/var/jb/var/lib/apt") ||
+         pkgMatchesDir(rn, "/var/jb/var/cache/apt") ||
+         pkgMatchesDir(rn, "/var/jb/Library/dpkg") ||
+         pkgMatchesDir(rn, "/var/jb/tmp");
+}
+
+static BOOL pkgIsReadableSourcePath(const char* p) {
+  if (pkgIsWritablePath(p)) return YES;
+  if (pkgHasDotDot(p)) return NO;
+  const char* n = pkgNormalizePath(p);
+  return pkgMatchesDir(n, "/var/mobile/Containers/Data/Application") ||
+         pkgMatchesDir(n, "/tmp");
+}
+
+static BOOL pkgIsValidChmodMode(const char* m) {
+  if (!m || !m[0]) return NO;
+  size_t len = strlen(m);
+  if (len >= 3 && len <= 4) {
+    BOOL octal = YES;
+    for (size_t i = 0; i < len; ++i) {
+      if (m[i] < '0' || m[i] > '7') { octal = NO; break; }
+    }
+    if (octal) return YES;
+  }
+  const char* p = m;
+  while (*p == 'u' || *p == 'g' || *p == 'o' || *p == 'a') ++p;
+  if (*p != '+' && *p != '-' && *p != '=') return NO;
+  ++p;
+  if (!*p) return NO;
+  while (*p) {
+    if (*p != 'r' && *p != 'w' && *p != 'x' && *p != 'X') return NO;
+    ++p;
+  }
+  return YES;
+}
+
+static void pkgKillByExactPath(const char* const* targets, size_t nTargets) {
+  int bytes = proc_listpids(1 /* PROC_ALL_PIDS */, 0, NULL, 0);
+  if (bytes <= 0) return;
+  size_t count = (size_t)bytes / sizeof(int32_t) + 32;
+  int32_t* pids = (int32_t*)calloc(count, sizeof(int32_t));
+  if (!pids) return;
+  int got = proc_listpids(1, 0, pids, (int)(count * sizeof(int32_t)));
+  size_t n = got > 0 ? (size_t)got / sizeof(int32_t) : 0;
+  for (size_t t = 0; t < nTargets; ++t) {
+    for (size_t i = 0; i < n; ++i) {
+      if (pids[i] <= 1) continue;
+      char p[PATH_MAX];
+      if (proc_pidpath(pids[i], p, (uint32_t)sizeof p) > 0) {
+        if (strcmp(p, targets[t]) == 0 ||
+            (strcmp(targets[t], "Sileo") == 0 && strstr(p, "/Sileo.app/Sileo") != NULL)) {
+          kill(pids[i], SIGKILL);
+        }
+      }
+    }
+  }
+  free(pids);
+}
+
+static void pkgRestartSpringBoard(void) {
+  static const char* const kTargets[] = {
+      "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+  };
+  pkgKillByExactPath(kTargets, 1);
+}
+
+static void pkgRestartUserspace(void) {
+  // Restart Preferences (so newly installed PreferenceLoader / Choicy bundles load),
+  // SpringBoard, and Sileo (clearing Sileo's blackout transition window cleanly).
+  static const char* const kTargets[] = {
+      "/Applications/Preferences.app/Preferences",
+      "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+      "Sileo",
+  };
+  pkgKillByExactPath(kTargets, 3);
+}
+
+static int pkgRunAllowedBinary(int cfd, const char* binPath, char* const* argv) {
+  int outPipe[2] = {-1, -1};
+  int errPipe[2] = {-1, -1};
+  if (pipe(outPipe) != 0) {
+    pkgSendError(cfd, "idroid-pkgd: pipe failed\n");
+    return 1;
+  }
+  if (pipe(errPipe) != 0) {
+    close(outPipe[0]); close(outPipe[1]);
+    pkgSendError(cfd, "idroid-pkgd: pipe failed\n");
+    return 1;
+  }
+
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_adddup2(&fa, outPipe[1], STDOUT_FILENO);
+  posix_spawn_file_actions_adddup2(&fa, errPipe[1], STDERR_FILENO);
+  posix_spawn_file_actions_addclose(&fa, outPipe[0]);
+  posix_spawn_file_actions_addclose(&fa, outPipe[1]);
+  posix_spawn_file_actions_addclose(&fa, errPipe[0]);
+  posix_spawn_file_actions_addclose(&fa, errPipe[1]);
+
+  char* envp[] = {
+      (char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin",
+      (char*)"HOME=/var/root",
+      (char*)"TMPDIR=/var/jb/tmp",
+      (char*)"TERM=dumb",
+      NULL,
+  };
+
+  pid_t child = -1;
+  int rc = posix_spawn(&child, binPath, &fa, NULL, argv, envp);
+  posix_spawn_file_actions_destroy(&fa);
+  close(outPipe[1]);
+  close(errPipe[1]);
+  if (rc != 0) {
+    close(outPipe[0]);
+    close(errPipe[0]);
+    char msg[160];
+    snprintf(msg, sizeof msg, "idroid-pkgd: spawn %s failed: %s\n", binPath, strerror(rc));
+    pkgSendError(cfd, msg);
+    return 1;
+  }
+
+  struct pollfd pfds[2] = {
+      {outPipe[0], POLLIN, 0},
+      {errPipe[0], POLLIN, 0},
+  };
+  int openCount = 2;
+  uint8_t buf[4096];
+  while (openCount > 0) {
+    int pr = poll(pfds, 2, -1);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    for (int i = 0; i < 2; ++i) {
+      if (pfds[i].fd < 0 || !pfds[i].revents) continue;
+      if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+        ssize_t n = read(pfds[i].fd, buf, sizeof buf);
+        if (n > 0) {
+          pkgSendFrame(cfd, i == 0 ? 'O' : 'E', buf, (uint32_t)n);
+        } else if (n == 0 || (n < 0 && errno != EINTR)) {
+          close(pfds[i].fd);
+          pfds[i].fd = -1;
+          --openCount;
+        }
+      }
+    }
+  }
+  if (pfds[0].fd >= 0) close(pfds[0].fd);
+  if (pfds[1].fd >= 0) close(pfds[1].fd);
+
+  int status = 0;
+  while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+  int32_t code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
+  pkgSendExit(cfd, code);
+  return code;
+}
+
+static const char* pkgResolveCommandName(const char* raw) {
+  if (!raw || !raw[0]) return NULL;
+  if (!strchr(raw, '/')) return raw;
+  static const char* const kPrefixes[] = {
+      "/var/jb/usr/bin/",
+      "/private/var/jb/usr/bin/",
+      "/var/jb/bin/",
+      "/private/var/jb/bin/",
+      "/var/jb/usr/sbin/",
+      "/private/var/jb/usr/sbin/",
+      "/var/jb/sbin/",
+      "/private/var/jb/sbin/",
+      "/usr/bin/",
+      "/bin/",
+      "/usr/sbin/",
+      "/sbin/",
+  };
+  for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
+    size_t plen = strlen(kPrefixes[i]);
+    if (strncmp(raw, kPrefixes[i], plen) == 0 && raw[plen] && !strchr(raw + plen, '/')) {
+      return raw + plen;
+    }
+  }
+  return NULL;
+}
+
+static void handlePkgClient(int cfd) {
+  if (!authenticatePkgPeer(cfd)) {
+    NSLog(@"pkgd: rejected unauthorized peer");
+    pkgSendError(cfd, "idroid-pkgd: unauthorized caller\n");
+    close(cfd);
+    return;
+  }
+
+  uint32_t hdr[2] = {0, 0};
+  if (!pkgReadAll(cfd, hdr, sizeof hdr) || hdr[0] != kPkgMagic || hdr[1] == 0 || hdr[1] > kPkgMaxArgs) {
+    pkgSendError(cfd, "idroid-pkgd: invalid request\n");
+    close(cfd);
+    return;
+  }
+
+  uint32_t argc = hdr[1];
+  char** argv = (char**)calloc((size_t)argc + 1, sizeof(char*));
+  if (!argv) {
+    close(cfd);
+    return;
+  }
+
+  size_t total = 0;
+  BOOL ok = YES;
+  for (uint32_t i = 0; i < argc; ++i) {
+    uint32_t len = 0;
+    if (!pkgReadAll(cfd, &len, sizeof len) || len > kPkgMaxArgLen || total + len > kPkgMaxTotalBytes) {
+      ok = NO;
+      break;
+    }
+    argv[i] = (char*)malloc((size_t)len + 1);
+    if (!argv[i] || (len > 0 && !pkgReadAll(cfd, argv[i], len))) {
+      ok = NO;
+      break;
+    }
+    argv[i][len] = '\0';
+    total += len;
+  }
+
+  if (!ok) {
+    pkgSendError(cfd, "idroid-pkgd: truncated request\n");
+    goto done;
+  }
+
+  const char* cmd = pkgResolveCommandName(argv[0]);
+  if (!cmd) {
+    pkgSendError(cfd, "idroid-pkgd: command not permitted\n");
+    goto done;
+  }
+
+  if (strcmp(cmd, "whoami") == 0) {
+    if (argc != 1) {
+      pkgSendError(cfd, "idroid-pkgd: invalid whoami arguments\n");
+    } else {
+      pkgSendFrame(cfd, 'O', "root\n", 5);
+      pkgSendExit(cfd, 0);
+    }
+    goto done;
+  }
+
+  if (strcmp(cmd, "uicache") == 0) {
+    @autoreleasepool { registerJBApps(); }
+    pkgSendExit(cfd, 0);
+    goto done;
+  }
+
+  if (strcmp(cmd, "sbreload") == 0) {
+    if (argc != 1) {
+      pkgSendError(cfd, "idroid-pkgd: invalid sbreload arguments\n");
+    } else {
+      pkgRestartSpringBoard();
+      pkgSendExit(cfd, 0);
+    }
+    goto done;
+  }
+
+  if (strcmp(cmd, "ldrestart") == 0 || strcmp(cmd, "reboot") == 0 ||
+      strcmp(cmd, "userspace_reboot") == 0) {
+    BOOL argsOk = (argc == 1) || (argc == 2 && strcmp(cmd, "reboot") == 0 && strcmp(argv[1], "-q") == 0);
+    if (!argsOk) {
+      pkgSendError(cfd, "idroid-pkgd: invalid reboot arguments\n");
+    } else {
+      pkgRestartUserspace();
+      pkgSendExit(cfd, 0);
+    }
+    goto done;
+  }
+
+  if (strcmp(cmd, "launchctl") == 0) {
+    BOOL allowReload = NO;
+    BOOL userspace = NO;
+    if (argc >= 2 && strcmp(argv[1], "reboot") == 0) {
+      allowReload = YES;
+      userspace = YES;
+    } else if (argc >= 3 && (strcmp(argv[1], "kickstart") == 0 || strcmp(argv[1], "stop") == 0)) {
+      for (uint32_t i = 2; i < argc; ++i) {
+        if (strcasestr(argv[i], "SpringBoard") != NULL) { allowReload = YES; break; }
+      }
+    }
+    if (!allowReload) {
+      pkgSendError(cfd, "idroid-pkgd: launchctl action not permitted\n");
+    } else {
+      if (userspace) pkgRestartUserspace();
+      else pkgRestartSpringBoard();
+      pkgSendExit(cfd, 0);
+    }
+    goto done;
+  }
+
+  static const char* const kPkgManagers[] = {
+      "apt-get", "apt", "dpkg", "dpkg-deb", "dpkg-query", "dpkg-divert", "dpkg-trigger",
+  };
+  for (size_t i = 0; i < sizeof(kPkgManagers) / sizeof(kPkgManagers[0]); ++i) {
+    if (strcmp(cmd, kPkgManagers[i]) == 0) {
+      char binPath[128];
+      snprintf(binPath, sizeof binPath, "/var/jb/usr/bin/%s", cmd);
+      char* orig0 = argv[0];
+      argv[0] = binPath;
+      pkgRunAllowedBinary(cfd, binPath, argv);
+      argv[0] = orig0;
+      goto done;
+    }
+  }
+
+  static const char* const kScopedFileOps[] = {
+      "mv", "cp", "rm", "mkdir", "chmod", "touch", "ln",
+  };
+  BOOL isFileOp = NO;
+  for (size_t i = 0; i < sizeof(kScopedFileOps) / sizeof(kScopedFileOps[0]); ++i) {
+    if (strcmp(cmd, kScopedFileOps[i]) == 0) { isFileOp = YES; break; }
+  }
+  if (isFileOp) {
+    // Allow only a strict set of safe short flags (never -t / --target-directory or
+    // unrecognized options that could shift positional path validation).
+    uint32_t posIdx[kPkgMaxArgs];
+    uint32_t nPos = 0;
+    BOOL afterDashDash = NO;
+    for (uint32_t i = 1; i < argc; ++i) {
+      if (!afterDashDash && strcmp(argv[i], "--") == 0) { afterDashDash = YES; continue; }
+      if (!afterDashDash && argv[i][0] == '-' && argv[i][1] != '\0') {
+        if (argv[i][1] == '-') {
+          pkgSendError(cfd, "idroid-pkgd: flag not permitted\n");
+          goto done;
+        }
+        for (const char* f = argv[i] + 1; *f; ++f) {
+          if (*f != 'f' && *f != 'r' && *f != 'R' && *f != 'p' && *f != 'v' &&
+              *f != 'n' && *f != 's' && *f != 'i' && *f != 'a') {
+            pkgSendError(cfd, "idroid-pkgd: flag not permitted\n");
+            goto done;
+          }
+        }
+        continue;
+      }
+      posIdx[nPos++] = i;
+    }
+
+    BOOL allowed = NO;
+    if (strcmp(cmd, "mv") == 0 || strcmp(cmd, "cp") == 0) {
+      if (nPos >= 2 && pkgIsWritablePath(argv[posIdx[nPos - 1]])) {
+        allowed = YES;
+        for (uint32_t k = 0; k + 1 < nPos; ++k) {
+          if (!pkgIsReadableSourcePath(argv[posIdx[k]])) { allowed = NO; break; }
+        }
+      }
+    } else if (strcmp(cmd, "ln") == 0) {
+      if (nPos == 2 && pkgIsWritablePath(argv[posIdx[0]]) && pkgIsWritablePath(argv[posIdx[1]])) {
+        allowed = YES;
+      }
+    } else if (strcmp(cmd, "chmod") == 0) {
+      if (nPos >= 2 && pkgIsValidChmodMode(argv[posIdx[0]])) {
+        allowed = YES;
+        for (uint32_t k = 1; k < nPos; ++k) {
+          if (!pkgIsWritablePath(argv[posIdx[k]])) { allowed = NO; break; }
+        }
+      }
+    } else {  // rm, mkdir, touch
+      if (nPos >= 1) {
+        allowed = YES;
+        for (uint32_t k = 0; k < nPos; ++k) {
+          if (!pkgIsWritablePath(argv[posIdx[k]])) { allowed = NO; break; }
+        }
+      }
+    }
+
+    if (!allowed) {
+      pkgSendError(cfd, "idroid-pkgd: path outside package-manager directories\n");
+      goto done;
+    }
+
+    char binPath[128];
+    snprintf(binPath, sizeof binPath, "/var/jb/usr/bin/%s", cmd);
+    char* orig0 = argv[0];
+    argv[0] = binPath;
+    pkgRunAllowedBinary(cfd, binPath, argv);
+    argv[0] = orig0;
+    goto done;
+  }
+
+  pkgSendError(cfd, "idroid-pkgd: command not permitted\n");
+
+done:
+  for (uint32_t i = 0; i < argc; ++i) free(argv[i]);
+  free(argv);
+  close(cfd);
+}
+
+static void watchPkgService(void) {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    mkdir("/private/var/idroid", 0755);
+    unlink(kPkgSock);
+    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sfd < 0) {
+      NSLog(@"pkgd: socket failed: %s", strerror(errno));
+      return;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", kPkgSock);
+    if (bind(sfd, (struct sockaddr*)&addr, sizeof addr) != 0) {
+      NSLog(@"pkgd: bind %s failed: %s", kPkgSock, strerror(errno));
+      close(sfd);
+      return;
+    }
+    chmod(kPkgSock, 0666);
+    if (listen(sfd, 16) != 0) {
+      NSLog(@"pkgd: listen failed: %s", strerror(errno));
+      close(sfd);
+      return;
+    }
+    for (;;) {
+      int cfd = accept(sfd, NULL, NULL);
+      if (cfd < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool { handlePkgClient(cfd); }
+      });
+    }
+    close(sfd);
+  });
+}
+
 int main(void) {
   @autoreleasepool {
     watchControls();
+    watchPkgService();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];

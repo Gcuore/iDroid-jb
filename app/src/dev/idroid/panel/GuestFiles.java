@@ -93,6 +93,7 @@ final class GuestFiles {
                 Log.w(TAG, "cannot create " + jb);
                 return;
             }
+            chmod(jb, 0755);
             boolean hasUserDpkg = new File(jb, "Library/dpkg/status").isFile();
             try (InputStream raw = apk.getInputStream(entry);
                  GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
@@ -107,6 +108,22 @@ final class GuestFiles {
             Log.i(TAG, "installed Sileo and Procursus rootless bootstrap into " + jb);
         } catch (IOException e) {
             Log.w(TAG, "cannot install Sileo bootstrap", e);
+        }
+    }
+
+    private static boolean hasParentTraversal(String rel) {
+        for (String seg : rel.split("/")) {
+            if ("..".equals(seg)) return true;
+        }
+        return false;
+    }
+
+    private static void mkdirs0755(File dir, File stopAt) {
+        if (dir == null) return;
+        dir.mkdirs();
+        for (File d = dir; d != null; d = d.getParentFile()) {
+            chmod(d, 0755);
+            if (d.equals(stopAt)) break;
         }
     }
 
@@ -152,8 +169,7 @@ final class GuestFiles {
             }
 
             File dst = new File(destRoot, name);
-            String dstPath = dst.getPath();
-            if (name.contains("..") || !dstPath.startsWith(destRoot.getPath() + File.separator)) {
+            if (hasParentTraversal(name) || !dst.getPath().startsWith(destRoot.getPath() + File.separator)) {
                 skipTarPayload(in, size);
                 continue;
             }
@@ -170,12 +186,11 @@ final class GuestFiles {
             }
 
             if (type == '5') {
-                dst.mkdirs();
+                mkdirs0755(dst, destRoot);
                 chmod(dst, (int) mode);
                 skipTarPayload(in, size);
             } else if (type == '2') {
-                File p = dst.getParentFile();
-                if (p != null) p.mkdirs();
+                mkdirs0755(dst.getParentFile(), destRoot);
                 deleteIfExists(dst);
                 try {
                     Os.symlink(link, dst.getPath());
@@ -188,20 +203,29 @@ final class GuestFiles {
                 while (relLink.startsWith("./")) relLink = relLink.substring(2);
                 while (relLink.startsWith("/")) relLink = relLink.substring(1);
                 File target = new File(destRoot, relLink);
-                File p = dst.getParentFile();
-                if (p != null) p.mkdirs();
+                mkdirs0755(dst.getParentFile(), destRoot);
                 deleteIfExists(dst);
                 try {
-                    if (target.getCanonicalPath().startsWith(rootCanon + File.separator)) {
-                        Os.link(target.getPath(), dst.getPath());
+                    if (!hasParentTraversal(relLink)
+                            && target.getCanonicalPath().startsWith(rootCanon + File.separator)) {
+                        try {
+                            Os.link(target.getPath(), dst.getPath());
+                        } catch (ErrnoException e) {
+                            // Android SELinux denies hard links in app data dirs; copy regular files.
+                            if (target.isFile()) {
+                                copyFile(target, dst, buf);
+                                chmod(dst, (int) mode);
+                            } else {
+                                Log.w(TAG, "tar hardlink " + name + " -> " + link + ": " + e.getMessage());
+                            }
+                        }
                     }
-                } catch (ErrnoException | IOException e) {
+                } catch (IOException e) {
                     Log.w(TAG, "tar hardlink " + name + " -> " + link + ": " + e.getMessage());
                 }
                 skipTarPayload(in, size);
             } else if (type == '0' || type == 0) {
-                File p = dst.getParentFile();
-                if (p != null) p.mkdirs();
+                mkdirs0755(dst.getParentFile(), destRoot);
                 deleteIfExists(dst);
                 File tmp = new File(dst.getPath() + ".new");
                 try (OutputStream out = new FileOutputStream(tmp)) {
@@ -224,6 +248,17 @@ final class GuestFiles {
             } else {
                 skipTarPayload(in, size);
             }
+        }
+    }
+
+    private static void copyFile(File src, File dst, byte[] buf) throws IOException {
+        File tmp = new File(dst.getPath() + ".new");
+        try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(tmp)) {
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+        }
+        if (!tmp.renameTo(dst)) {
+            tmp.delete();
+            throw new IOException("cannot copy hardlink target to " + dst);
         }
     }
 
@@ -342,17 +377,16 @@ final class GuestFiles {
 
 
     /**
-     * Ensures Sileo / APT / dpkg runtime directories exist and are writable by mobile (uid 501),
-     * fixes legacy procursus.sources suite lines, and updates any container-installed Sileo
-     * giveMeRoot binary to a direct exec wrapper.
+     * Ensures Sileo / APT / dpkg runtime directories exist with appropriate permissions, stages
+     * the peer-authenticated giveMeRoot client (idroid-pkgclient) into Sileo.app, keeps the
+     * iOS 27 sbreload/ldrestart/reboot/launchctl shims up to date, and fixes legacy sources.
      */
     private static void ensureSileoRuntimeDirs(File root, File jb) {
-        String[] dirs = {
+        String[] rootOwnedDirs = {
+            "sbin",
             "var/lib/apt",
             "var/lib/apt/lists",
             "var/lib/apt/lists/partial",
-            "var/lib/apt/sileolists",
-            "var/lib/apt/sileolists/partial",
             "var/cache/apt",
             "var/cache/apt/archives",
             "var/cache/apt/archives/partial",
@@ -362,15 +396,21 @@ final class GuestFiles {
             "Library/dpkg/info",
             "Library/dpkg/updates",
             "Library/dpkg/triggers",
-            "tmp",
         };
-        for (String rel : dirs) {
+        for (String rel : rootOwnedDirs) {
             File dir = new File(jb, rel);
             dir.mkdirs();
-            try {
-                Os.chmod(dir.getPath(), 0777);
-            } catch (Exception ignored) {
-            }
+            chmod(dir, 0755);
+        }
+        String[] mobileCacheDirs = {
+            "var/lib/apt/sileolists",
+            "var/lib/apt/sileolists/partial",
+            "tmp",
+        };
+        for (String rel : mobileCacheDirs) {
+            File dir = new File(jb, rel);
+            dir.mkdirs();
+            chmod(dir, 0777);
         }
         // Sileo 2.5.1 checks /var/jb/.installed_dopamine to classify the bootstrap as Procursus
         // rootless; without it, mv/cp/rm/ln/mkdir/chmod resolve to nonexistent /bin/* paths.
@@ -378,8 +418,8 @@ final class GuestFiles {
         if (!marker.exists()) {
             try {
                 marker.createNewFile();
-                Os.chmod(marker.getPath(), 0644);
-            } catch (Exception ignored) {
+                chmod(marker, 0644);
+            } catch (IOException ignored) {
             }
         }
         File procursus = new File(jb, "etc/apt/sources.list.d/procursus.sources");
@@ -391,17 +431,9 @@ final class GuestFiles {
                     try (OutputStream out = new FileOutputStream(procursus)) {
                         out.write(txt.getBytes(StandardCharsets.UTF_8));
                     }
+                    chmod(procursus, 0644);
                 }
             } catch (IOException ignored) {
-            }
-        }
-        File sourcesDir = new File(jb, "etc/apt/sources.list.d");
-        File[] sourceFiles = sourcesDir.listFiles();
-        if (sourceFiles != null) {
-            for (File sf : sourceFiles) {
-                if (sf.isFile()) {
-                    try { Os.chmod(sf.getPath(), 0666); } catch (Exception ignored) {}
-                }
             }
         }
         ensureSileoVirtualPackages(new File(jb, "Library/dpkg/status"));
@@ -469,19 +501,36 @@ final class GuestFiles {
             + "    ;;\n"
             + "esac\n"
         ).getBytes(StandardCharsets.UTF_8);
-        writeGiveMeRootWrapper(new File(jb, "usr/bin/sbreload"), respringHelper);
-        writeGiveMeRootWrapper(new File(jb, "usr/bin/ldrestart"), userspaceRebootHelper);
-        writeGiveMeRootWrapper(new File(jb, "sbin/reboot"), userspaceRebootHelper);
-        writeGiveMeRootWrapper(new File(jb, "usr/bin/launchctl"), launchctlShim);
-        byte[] wrapper = "#!/var/jb/bin/sh\nexport PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\nexec \"$@\"\n".getBytes(StandardCharsets.UTF_8);
-        File jbGmr = new File(jb, "Applications/Sileo.app/giveMeRoot");
-        writeGiveMeRootWrapper(jbGmr, wrapper);
-        File appsDir = new File(root, "private/var/containers/Bundle/Application");
-        File[] containers = appsDir.listFiles();
-        if (containers != null) {
-            for (File cDir : containers) {
-                File gmr = new File(cDir, "Sileo.app/giveMeRoot");
-                if (gmr.exists()) writeGiveMeRootWrapper(gmr, wrapper);
+        writeWrapper(new File(jb, "usr/bin/sbreload"), respringHelper);
+        writeWrapper(new File(jb, "usr/bin/ldrestart"), userspaceRebootHelper);
+        writeWrapper(new File(jb, "sbin/reboot"), userspaceRebootHelper);
+        writeWrapper(new File(jb, "usr/bin/launchctl"), launchctlShim);
+
+        // Stage the caller-authenticated package-service client (idroid-pkgclient) as
+        // Sileo.app/giveMeRoot instead of replacing giveMeRoot with an unrestricted wrapper.
+        File pkgClient = new File(root, "usr/libexec/idroid-pkgclient");
+        if (pkgClient.isFile()) {
+            try {
+                byte[] clientBytes = readAll(pkgClient);
+                File jbSileo = new File(jb, "Applications/Sileo.app");
+                if (jbSileo.isDirectory()) {
+                    writeWrapper(new File(jbSileo, "giveMeRoot"), clientBytes);
+                }
+                File appsDir = new File(root, "private/var/containers/Bundle/Application");
+                File[] containers = appsDir.listFiles();
+                if (containers != null) {
+                    for (File cDir : containers) {
+                        File sileoApp = new File(cDir, "Sileo.app");
+                        File plist = new File(sileoApp, "Info.plist");
+                        if (!plist.isFile()) continue;
+                        String plistText = new String(readAll(plist), StandardCharsets.ISO_8859_1);
+                        if (plistText.contains("org.coolstar.SileoStore")) {
+                            writeWrapper(new File(sileoApp, "giveMeRoot"), clientBytes);
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "cannot stage idroid-pkgclient into Sileo.app", e);
             }
         }
     }
@@ -528,18 +577,21 @@ final class GuestFiles {
         }
     }
 
-    private static void writeGiveMeRootWrapper(File file, byte[] wrapper) {
-        if (!file.getParentFile().isDirectory()) return;
+    private static void writeWrapper(File file, byte[] wrapper) {
+        if (file.getParentFile() == null || !file.getParentFile().isDirectory()) return;
         try {
             if (file.isFile() && file.length() == wrapper.length) {
                 byte[] existing = readAll(file);
-                if (Arrays.equals(existing, wrapper)) return;
+                if (Arrays.equals(existing, wrapper)) {
+                    chmod(file, 0755);
+                    return;
+                }
             }
             try (OutputStream out = new FileOutputStream(file)) {
                 out.write(wrapper);
             }
-            Os.chmod(file.getPath(), 0755);
-        } catch (Exception ignored) {
+            chmod(file, 0755);
+        } catch (IOException ignored) {
         }
     }
 

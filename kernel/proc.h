@@ -147,8 +147,12 @@ int32_t asid_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
-// Whether tweak / DYLD_INSERT_LIBRARIES injection is active for this process.
+// Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
 bool tweak_injected(int32_t pid);
+// Whether iDroid's Anisette v3 bridge was injected into akd by ikernel.
+bool anisette_injected(int32_t pid);
+// Explicitly opt in to managed ElleKit tweak injection (--tweaks; off by default).
+void set_tweaks_enabled(bool enabled);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);

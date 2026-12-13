@@ -451,14 +451,14 @@ Sys csops(Ctx&, const uint64_t* a) {
                            strncmp(gpath, "/var/containers/Bundle/Application/", 35) == 0;
   switch (ops) {
     case 0: {  // STATUS: platform binaries carry full platform flags; third-party user apps
-               // and /var/jb binaries must NOT carry CS_PLATFORM_BINARY / CS_DYLD_PLATFORM /
-               // CS_REQUIRE_LV so dyld allows loading their embedded third-party frameworks and
-               // dylibs. Tweak-injected platform processes (e.g. SpringBoard with ElleKit) also
-               // drop CS_RESTRICT / CS_REQUIRE_LV / CS_HARD / CS_KILL and carry CS_DEBUGGED.
+               // must NOT carry CS_PLATFORM_BINARY / CS_DYLD_PLATFORM / CS_REQUIRE_LV so dyld
+               // allows loading their embedded third-party frameworks and dylibs. Only explicitly
+               // opt-in managed tweak-injection targets (proc::tweak_injected) and akd's Anisette
+               // bridge (proc::anisette_injected) drop CS_RESTRICT/LV/HARD/KILL and set CS_DEBUGGED.
       uint32_t flags = is_user_app
-          ? (0x1 | 0x2 | 0x4000 | 0x20000000)  // CS_VALID | CS_ADHOC | CS_ENTITLEMENTS_VALIDATED | CS_SIGNED
-          : (0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x4000000 | 0x20000000);
-      if (proc::tweak_injected(target_pid)) {
+          ? (0x1u | 0x2u | 0x4000u | 0x20000000u)  // CS_VALID | CS_ADHOC | CS_ENTITLEMENTS_VALIDATED | CS_SIGNED
+          : (0x1u | 0x100u | 0x200u | 0x800u | 0x1000u | 0x2000u | 0x4000u | 0x2000000u | 0x4000000u | 0x20000000u);
+      if (proc::tweak_injected(target_pid) || proc::anisette_injected(target_pid)) {
         flags &= ~(0x100u | 0x200u | 0x800u | 0x2000u);
         flags |= 0x10000000u;  // CS_DEBUGGED
       }

@@ -24,6 +24,7 @@
 #include <sys/attr.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -33,6 +34,7 @@
 
 extern int __proc_info(int callnum, int pid, uint32_t flavor, uint64_t arg, void* buffer, int buffersize);
 extern int __mac_syscall(const char* policy, int call, void* arg);
+extern int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
 extern int fileport_makeport(int fd, mach_port_t* port);
 extern kern_return_t mach_voucher_attr_command(mach_voucher_t, mach_voucher_attr_key_t, mach_voucher_attr_command_t,
                                                mach_voucher_attr_content_t, mach_voucher_attr_content_size_t,
@@ -60,7 +62,14 @@ static void* pidpath_worker(void* arg) {
   return NULL;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  if (argc == 2 && strcmp(argv[1], "--csops-check") == 0) {
+    uint32_t flags = 0;
+    if (csops(0, 0 /* CS_OPS_STATUS */, &flags, sizeof flags) != 0) return 2;
+    const uint32_t want_hard = 0x100u | 0x200u | 0x800u | 0x2000u;
+    if ((flags & want_hard) != want_hard || (flags & 0x10000000u) != 0) return 3;
+    return 0;
+  }
   int bad = 0;
   {
     // Activity Monitor reads an out-of-line array, with separate CPU and word counts.
@@ -794,6 +803,91 @@ int main(void) {
       ok = 0;
     }
     printf("task_info ABI: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 16. AF_UNIX LOCAL_PEERPID returns the peer's guest PID, CS_STATUS keeps hardened flags
+  //     (and does not set CS_DEBUGGED) when tweaks are not opted in even with
+  //     DYLD_INSERT_LIBRARIES or under /var/jb, and chown under /var/jb enforces euid checks.
+  {
+    int ok = 1;
+    int sp[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+      ok = 0;
+    } else {
+      pid_t peer = 0;
+      socklen_t plen = sizeof peer;
+      if (getsockopt(sp[0], 0 /* SOL_LOCAL */, 2 /* LOCAL_PEERPID */, &peer, &plen) != 0 ||
+          plen != sizeof peer || peer != getpid()) {
+        ok = 0;
+      }
+      close(sp[0]);
+      close(sp[1]);
+    }
+    uint32_t flags = 0;
+    if (csops(0, 0 /* CS_OPS_STATUS */, &flags, sizeof flags) != 0) {
+      ok = 0;
+    } else {
+      const uint32_t want_hard = 0x100u | 0x200u | 0x800u | 0x2000u;
+      if ((flags & want_hard) != want_hard || (flags & 0x10000000u) != 0) ok = 0;
+    }
+    if (ok && argv && argv[0]) {
+      char* child_argv[] = {argv[0], (char*)"--csops-check", NULL};
+      char* child_env[] = {(char*)"DYLD_INSERT_LIBRARIES=/usr/lib/libSystem.B.dylib", NULL};
+      pid_t cpid = -1;
+      int st = 0;
+      if (posix_spawn(&cpid, argv[0], NULL, NULL, child_argv, child_env) != 0 ||
+          waitpid(cpid, &st, 0) != cpid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        ok = 0;
+      }
+      if (ok) {
+        int created_jb = (mkdir("/var/jb", 0755) == 0);
+        const char* jb_probe = "/var/jb/.bootfixes_csops_test";
+        int sfd = open(argv[0], O_RDONLY);
+        int dfd = open(jb_probe, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        int copied = (sfd >= 0 && dfd >= 0);
+        if (copied) {
+          char buf[8192];
+          ssize_t n;
+          while ((n = read(sfd, buf, sizeof buf)) > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+              ssize_t w = write(dfd, buf + off, (size_t)(n - off));
+              if (w <= 0) { copied = 0; break; }
+              off += w;
+            }
+            if (!copied) break;
+          }
+          if (n < 0) copied = 0;
+        }
+        if (sfd >= 0) close(sfd);
+        if (dfd >= 0) close(dfd);
+        if (!copied) {
+          ok = 0;
+        } else {
+          char* jb_argv[] = {(char*)jb_probe, (char*)"--csops-check", NULL};
+          pid_t jpid = -1;
+          int jst = 0;
+          if (posix_spawn(&jpid, jb_probe, NULL, NULL, jb_argv, child_env) != 0 ||
+              waitpid(jpid, &jst, 0) != jpid || !WIFEXITED(jst) || WEXITSTATUS(jst) != 0) {
+            ok = 0;
+          }
+          // Non-root euid must not be allowed to chown root-owned files under /var/jb.
+          if (ok && geteuid() == 0) {
+            if (chown(jb_probe, 0, 0) == 0 && seteuid(501) == 0) {
+              errno = 0;
+              if (chown(jb_probe, 501, 501) != -1 || errno != EPERM) ok = 0;
+              if (seteuid(0) != 0) ok = 0;
+            } else {
+              ok = 0;
+            }
+          }
+        }
+        unlink(jb_probe);
+        if (created_jb) rmdir("/var/jb");
+      }
+    }
+    printf("local-peerpid+csops+jb-chown: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

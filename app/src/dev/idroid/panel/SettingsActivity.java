@@ -178,6 +178,24 @@ public final class SettingsActivity extends Activity {
                     v -> { Installer.recover(this); InstallHistory.show(this); });
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
+            java.io.File tweaksFlag = new java.io.File(Kernel.home(this), "root/private/var/idroid/tweaks-enabled");
+            boolean tweaksOn = tweaksFlag.exists();
+            ui.switchRow(g, getString(R.string.settings_tweaks),
+                    getString(tweaksOn ? R.string.settings_tweaks_on : R.string.settings_tweaks_off), tweaksOn,
+                    (button, checked) -> {
+                        if (checked) {
+                            java.io.File dir = tweaksFlag.getParentFile();
+                            if (dir != null) dir.mkdirs();
+                            try {
+                                tweaksFlag.createNewFile();
+                                android.system.Os.chmod(tweaksFlag.getPath(), 0644);
+                            } catch (Exception ignored) {
+                            }
+                        } else {
+                            tweaksFlag.delete();
+                        }
+                        button.post(this::render);
+                    });
         }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);

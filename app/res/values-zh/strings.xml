@@ -160,6 +160,9 @@
     <string name="settings_pip">画中画</string>
     <string name="settings_pip_on">返回安卓桌面时，在小窗中显示 %1$s</string>
     <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
+    <string name="settings_tweaks">插件注入（Tweak）</string>
+    <string name="settings_tweaks_on">已启用（下次注销或重启后加载 ElleKit / Sileo 插件）</string>
+    <string name="settings_tweaks_off">默认关闭以保障安全与稳定性</string>
     <string name="settings_watch_charger">手表放在充电器上</string>
     <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用电池</string>
@@ -235,4 +238,12 @@
     <string name="running_channel">系统运行中</string>
     <string name="running_title">iOS 正在运行</string>
     <string name="running_text">在后台保持运行，以便通知和计时器继续工作。</string>
+    <string name="running_notification_channel">iDroid 运行状态</string>
+    <string name="running_notification_text">正在运行</string>
+    <string name="running_notification_stop">停止</string>
+    <string name="safemode_channel">安全模式提醒</string>
+    <string name="safemode_title">SpringBoard 已进入安全模式</string>
+    <string name="safemode_body_culprit">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n疑似插件：%1$s\n\n请打开 Sileo 卸载该插件，然后注销桌面。</string>
+    <string name="safemode_body_loaded">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n已加载插件：%1$s\n\n请打开 Sileo 卸载不兼容的插件，然后注销桌面。</string>
+    <string name="safemode_body_unknown">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n请打开 Sileo 卸载最近安装的插件，然后注销桌面。</string>
 </resources>

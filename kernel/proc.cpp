@@ -97,7 +97,8 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
-  bool tweak_injected;            // DYLD_INSERT_LIBRARIES / ElleKit tweak injection active
+  bool tweak_injected;            // managed opt-in ElleKit tweak injector applied by ikernel
+  bool anisette_injected;         // iDroid Anisette v3 bridge injected into akd by ikernel
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
   uint64_t all_image_info_addr;   // dyld_all_image_infos address (TASK_DYLD_INFO)
@@ -125,6 +126,7 @@ struct Table {
 
 Table* g;
 int g_self = 0;  // slot (== task) of this process
+bool g_tweaks_enabled = false;  // explicit opt-in via --tweaks (off by default)
 
 Proc& self() { return g->procs[g_self]; }
 
@@ -356,70 +358,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
-  // Elevate Sileo's giveMeRoot helper and rootless Procursus package tools (apt-get, dpkg,
-  // uicache) to root (uid/gid 0, unsandboxed) before #! expansion, since Android/Linux cannot
-  // honor guest setuid bits, Sileo may spawn apt-get directly without giveMeRoot, and dpkg
-  // requires geteuid() == 0 as well as /var/jb tool directories in PATH (for tar, rm, sh).
-  bool elevated = false;
-  {
-    const char* suffix = "/Sileo.app/giveMeRoot";
-    size_t plen = strlen(path_buf);
-    size_t slen = strlen(suffix);
-    elevated = plen >= slen && strcmp(path_buf + plen - slen, suffix) == 0 &&
-               (strncmp(path_buf, "/var/containers/Bundle/Application/", 35) == 0 ||
-                strncmp(path_buf, "/private/var/containers/Bundle/Application/", 43) == 0 ||
-                strncmp(path_buf, "/var/jb/Applications/", 21) == 0 ||
-                strncmp(path_buf, "/private/var/jb/Applications/", 29) == 0);
-    if (!elevated) {
-      static constexpr std::string_view kJbRootTools[] = {
-          "/var/jb/usr/bin/apt-get",      "/private/var/jb/usr/bin/apt-get",
-          "/var/jb/usr/bin/apt",          "/private/var/jb/usr/bin/apt",
-          "/var/jb/usr/bin/dpkg",         "/private/var/jb/usr/bin/dpkg",
-          "/var/jb/usr/bin/dpkg-deb",     "/private/var/jb/usr/bin/dpkg-deb",
-          "/var/jb/usr/bin/dpkg-query",   "/private/var/jb/usr/bin/dpkg-query",
-          "/var/jb/usr/bin/dpkg-divert",  "/private/var/jb/usr/bin/dpkg-divert",
-          "/var/jb/usr/bin/dpkg-trigger", "/private/var/jb/usr/bin/dpkg-trigger",
-          "/var/jb/usr/bin/uicache",      "/private/var/jb/usr/bin/uicache",
-          "/var/jb/usr/bin/launchctl",    "/private/var/jb/usr/bin/launchctl",
-          "/var/jb/usr/bin/sbreload",     "/private/var/jb/usr/bin/sbreload",
-          "/var/jb/usr/bin/ldrestart",    "/private/var/jb/usr/bin/ldrestart",
-          "/var/jb/usr/bin/killall",      "/private/var/jb/usr/bin/killall",
-          "/var/jb/usr/bin/pkill",        "/private/var/jb/usr/bin/pkill",
-      };
-      const std::string_view pv(path_buf, plen);
-      for (std::string_view tool : kJbRootTools) {
-        if (pv == tool) { elevated = true; break; }
-      }
-    }
-    if (elevated) {
-      self().cred.ruid = self().cred.euid = self().cred.svuid = 0;
-      self().cred.rgid = self().cred.egid = self().cred.svgid = 0;
-      self().sandboxed = false;
-      static constexpr const char* kJbPathPrefix = "/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin";
-      int path_idx = -1;
-      for (int i = 0; i < nenv; ++i) {
-        if (strncmp(envp[i], "PATH=", 5) == 0) { path_idx = i; break; }
-      }
-      if (path_idx >= 0) {
-        if (strstr(envp[path_idx] + 5, "/var/jb/usr/bin") == nullptr) {
-          size_t need = 5 + strlen(kJbPathPrefix) + 1 + strlen(envp[path_idx] + 5) + 1;
-          char* updated = static_cast<char*>(malloc(need));
-          snprintf(updated, need, "PATH=%s:%s", kJbPathPrefix, envp[path_idx] + 5);
-          free(envp[path_idx]);
-          envp[path_idx] = updated;
-        }
-      } else {
-        char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
-        if (new_envp) {
-          envp = new_envp;
-          envp[nenv++] = strdup("PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin");
-          envp[nenv] = nullptr;
-        }
-      }
-    }
-  }
-
-  // Support #! shebang scripts (e.g. giveMeRoot, uicache, dpkg maintainer scripts).
+  // Support #! shebang scripts (e.g. dpkg maintainer scripts, /var/jb CLI scripts).
   for (int depth = 0; depth < 4; ++depth) {
     char host_path[path::kMax];
     if (path::resolve(path_buf, true, host_path) != 0) break;
@@ -486,22 +425,23 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
   hold_image(path_buf);
-  // Inject rootless ElleKit / TweakInject into SpringBoard and UIKit apps when enabled,
-  // and inject iDroid's Anisette v3 bridge into akd.
+  // Opt-in rootless ElleKit / TweakInject injection into SpringBoard and UIKit apps,
+  // and iDroid's Anisette v3 bridge into akd.
+  // Tweak injection is disabled by default (bootstrap installation does not enable tweaks);
+  // activated only when explicitly enabled via --tweaks or /private/var/idroid/tweaks-enabled,
+  // and never affects unrelated processes that merely set DYLD_INSERT_LIBRARIES on their own.
   {
     self().tweak_injected = false;
-    bool has_dyld_insert = false;
+    self().anisette_injected = false;
     bool safe_mode_env = false;
     int insert_idx = -1;
     for (int i = 0; i < nenv; ++i) {
       if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
-        has_dyld_insert = true;
         insert_idx = i;
       } else if (strcmp(envp[i], "_SafeMode=1") == 0 || strcmp(envp[i], "_MSSafeMode=1") == 0) {
         safe_mode_env = true;
       }
     }
-    if (has_dyld_insert) self().tweak_injected = true;
 
     auto is_tweak_target = [](const char* p) -> bool {
       if (strcmp(p, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) return true;
@@ -534,10 +474,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       return found;
     };
 
+    const bool tweaks_opt_in = g_tweaks_enabled || host_exists("/private/var/idroid/tweaks-enabled");
     const bool is_springboard =
         strcmp(path_buf, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
     bool sb_safe_mode = false;
-    if (is_springboard && g) {
+    if (tweaks_opt_in && is_springboard && g) {
       const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                  std::chrono::steady_clock::now().time_since_epoch())
                                  .count();
@@ -571,7 +512,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       }
     }
 
-    if (!safe_mode_env && !sb_safe_mode && is_tweak_target(path_buf) &&
+    if (tweaks_opt_in && !safe_mode_env && !sb_safe_mode && is_tweak_target(path_buf) &&
         !host_exists("/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {
@@ -582,14 +523,18 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
         injector = "/var/jb/usr/lib/ellekit/libinjector.dylib";
       if (injector && (dir_has_dylib("/var/jb/usr/lib/TweakInject") ||
                        dir_has_dylib("/var/jb/Library/MobileSubstrate/DynamicLibraries"))) {
+        bool injected = false;
         if (insert_idx >= 0) {
-          if (strstr(envp[insert_idx] + 22, injector) == nullptr) {
+          if (strstr(envp[insert_idx] + 22, injector) != nullptr) {
+            injected = true;
+          } else {
             size_t need = strlen(envp[insert_idx]) + 1 + strlen(injector) + 1;
             char* updated = static_cast<char*>(malloc(need));
             if (updated) {
               snprintf(updated, need, "%s:%s", envp[insert_idx], injector);
               free(envp[insert_idx]);
               envp[insert_idx] = updated;
+              injected = true;
             }
           }
         } else {
@@ -600,12 +545,14 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
             char* entry = static_cast<char*>(malloc(need));
             if (entry) {
               snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", injector);
+              insert_idx = nenv;
               envp[nenv++] = entry;
               envp[nenv] = nullptr;
+              injected = true;
             }
           }
         }
-        self().tweak_injected = true;
+        if (injected) self().tweak_injected = true;
       }
     }
 
@@ -630,14 +577,18 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       }
       if (!anisette_disabled) {
         static constexpr char kAnisetteLib[] = "/usr/libexec/libidroid-anisette.dylib";
+        bool injected = false;
         if (insert_idx >= 0) {
-          if (strstr(envp[insert_idx] + 22, kAnisetteLib) == nullptr) {
+          if (strstr(envp[insert_idx] + 22, kAnisetteLib) != nullptr) {
+            injected = true;
+          } else {
             size_t need = strlen(envp[insert_idx]) + 1 + strlen(kAnisetteLib) + 1;
             char* updated = static_cast<char*>(malloc(need));
             if (updated) {
               snprintf(updated, need, "%s:%s", envp[insert_idx], kAnisetteLib);
               free(envp[insert_idx]);
               envp[insert_idx] = updated;
+              injected = true;
             }
           }
         } else {
@@ -648,12 +599,14 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
             char* entry = static_cast<char*>(malloc(need));
             if (entry) {
               snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", kAnisetteLib);
+              insert_idx = nenv;
               envp[nenv++] = entry;
               envp[nenv] = nullptr;
+              injected = true;
             }
           }
         }
-        self().tweak_injected = true;
+        if (injected) self().anisette_injected = true;
       }
     }
   }
@@ -686,7 +639,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (const char* key : kProfileKeys)
     if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
   if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
-  if (profile && !elevated) set_sandboxed();
+  if (profile) set_sandboxed();
   probes_enable(only_matches(path_buf));
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
@@ -1467,6 +1420,14 @@ bool tweak_injected(int32_t pid) {
   Proc* p = by_pid(pid);
   return p && p->tweak_injected;
 }
+
+bool anisette_injected(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return p && p->anisette_injected;
+}
+
+void set_tweaks_enabled(bool enabled) { g_tweaks_enabled = enabled; }
 
 void set_container(int32_t pid, const char* path) {
   shm::Hold h(g->lock);

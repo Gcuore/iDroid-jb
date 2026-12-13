@@ -170,6 +170,9 @@
     <string name="settings_pip">Picture-in-picture</string>
     <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
     <string name="settings_pip_off">Send the %1$s to the background when you go Home on Android</string>
+    <string name="settings_tweaks">Tweak injection</string>
+    <string name="settings_tweaks_on">Enabled (ElleKit / Sileo tweaks load on next respring or boot)</string>
+    <string name="settings_tweaks_off">Disabled by default for security and stability</string>
     <string name="settings_watch_charger">Watch on its charger</string>
     <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">On the wrist, running on its battery</string>

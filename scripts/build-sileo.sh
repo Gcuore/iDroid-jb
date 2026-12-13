@@ -84,7 +84,8 @@ if [ -f "$DPKG_DIR/status" ]; then
     append_virtual_pkg() {
         local pkg="$1" ver="$2" desc="$3"
         if ! grep -qxF "Package: ${pkg}" "$DPKG_DIR/status"; then
-            printf '\nPackage: %s\nStatus: install ok installed\nPriority: required\nSection: System\nMaintainer: iDroid\nArchitecture: iphoneos-arm64\nVersion: %s\nDescription: %s\n'                 "$pkg" "$ver" "$desc" >> "$DPKG_DIR/status"
+            printf '\nPackage: %s\nStatus: install ok installed\nPriority: required\nSection: System\nMaintainer: iDroid\nArchitecture: iphoneos-arm64\nVersion: %s\nDescription: %s\n' \
+                "$pkg" "$ver" "$desc" >> "$DPKG_DIR/status"
         fi
     }
     append_virtual_pkg "firmware" "27.2.1" "Virtual iOS firmware version package"
@@ -132,26 +133,72 @@ EOF
     chmod 0755 "$JB/usr/bin/uicache"
 fi
 
-# 5a. Replace stock Procursus launchctl with an iOS 27-compatible shim.
-#     Stock Procursus launchctl links _launch_active_user_switch which was removed from
-#     libSystem.B.dylib on iOS 27, causing dyld aborts on Sileo's "Reboot Device" action
-#     and maintainer scripts. Also hold the launchctl package so apt upgrades do not
-#     overwrite the shim.
+# 5a. Replace stock Procursus launchctl, sbreload, ldrestart, and reboot with iOS 27-compatible shims.
+#     Stock Procursus launchctl links _launch_active_user_switch (removed on iOS 27), and stock
+#     sbreload/ldrestart/reboot fail on iOS 27 xpc_pipe_routine / launchd, leaving Sileo stuck on
+#     its black transition screen after installing tweaks like Choicy. Hold and epoch-pin launchctl
+#     so apt upgrades do not overwrite the shim.
+cat > "$JB/usr/bin/sbreload" << 'EOF'
+#!/var/jb/bin/sh
+export PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"
+kill_proc() {
+  name="$1"
+  hit=0
+  if command -v killall >/dev/null 2>&1; then
+    killall -9 "$name" 2>/dev/null && hit=1 || true
+  fi
+  if [ "$hit" = "0" ] && command -v pkill >/dev/null 2>&1; then
+    pkill -9 -x "$name" 2>/dev/null && hit=1 || true
+  fi
+  if [ "$hit" = "0" ]; then
+    for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk -v n="$name" '$2 == n || $2 ~ ("/" n "$") { print $1 }'); do
+      kill -9 "$pid" 2>/dev/null || true
+    done
+  fi
+}
+kill_proc SpringBoard
+exit 0
+EOF
+chmod 0755 "$JB/usr/bin/sbreload"
+
+cat > "$JB/usr/bin/ldrestart" << 'EOF'
+#!/var/jb/bin/sh
+export PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"
+kill_proc() {
+  name="$1"
+  hit=0
+  if command -v killall >/dev/null 2>&1; then
+    killall -9 "$name" 2>/dev/null && hit=1 || true
+  fi
+  if [ "$hit" = "0" ] && command -v pkill >/dev/null 2>&1; then
+    pkill -9 -x "$name" 2>/dev/null && hit=1 || true
+  fi
+  if [ "$hit" = "0" ]; then
+    for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk -v n="$name" '$2 == n || $2 ~ ("/" n "$") { print $1 }'); do
+      kill -9 "$pid" 2>/dev/null || true
+    done
+  fi
+}
+kill_proc Preferences
+kill_proc SpringBoard
+kill_proc Sileo
+exit 0
+EOF
+chmod 0755 "$JB/usr/bin/ldrestart"
+mkdir -p "$JB/sbin"
+cp "$JB/usr/bin/ldrestart" "$JB/sbin/reboot"
+chmod 0755 "$JB/sbin/reboot"
+
 cat > "$JB/usr/bin/launchctl" << 'EOF'
 #!/var/jb/bin/sh
 export PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"
 case "${1:-}" in
-  reboot|kickstart|stop)
-    if [ "${1:-}" = "reboot" ] || printf '%s' "$*" | grep -qi "SpringBoard"; then
-      if command -v killall >/dev/null 2>&1; then
-        killall -9 SpringBoard 2>/dev/null || true
-      elif command -v pkill >/dev/null 2>&1; then
-        pkill -9 SpringBoard 2>/dev/null || true
-      else
-        for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk '$2 == "SpringBoard" || $2 ~ /\/SpringBoard$/ { print $1 }'); do
-          kill -9 "$pid" 2>/dev/null || true
-        done
-      fi
+  reboot)
+    exec /var/jb/usr/bin/ldrestart
+    ;;
+  kickstart|stop)
+    if printf '%s' "$*" | grep -qi "SpringBoard"; then
+      exec /var/jb/usr/bin/sbreload
     fi
     exit 0
     ;;
@@ -172,29 +219,24 @@ if [ -f "$DPKG_DIR/status" ]; then
     ' "$DPKG_DIR/status" > "$DPKG_DIR/status.tmp" && mv "$DPKG_DIR/status.tmp" "$DPKG_DIR/status"
 fi
 
-# 5b. Pre-create APT / Sileo state directories with 0777 so mobile (uid 501) can sync repos
-#     and update lists/cache without setuid-root, and replace giveMeRoot with a direct exec
-#     wrapper because Sileo.app runs from /private/var/containers/Bundle/Application/<UUID>
-#     where the stock giveMeRoot parent-path check and setuid(0) fail.
+# 5b. Pre-create APT / Sileo state directories. Keep dpkg and APT config directories
+#     root-owned (0755); privileged package operations run through the peer-authenticated
+#     idroid-installd service (guest/installer/idroid-pkgclient.c). Only Sileo's unprivileged
+#     Swift repo-index cache (sileolists) and /var/jb/tmp are writable by mobile.
 for d in var/lib/apt/lists/partial var/lib/apt/sileolists/partial var/cache/apt/archives/partial var/log/apt tmp; do
     mkdir -p "$JB/$d"
 done
-chmod 0777 "$JB/var/lib/apt" "$JB/var/lib/apt/lists" "$JB/var/lib/apt/lists/partial" \
-           "$JB/var/lib/apt/sileolists" "$JB/var/lib/apt/sileolists/partial" \
+chmod 0755 "$JB/var/lib/apt" "$JB/var/lib/apt/lists" "$JB/var/lib/apt/lists/partial" \
            "$JB/var/cache/apt" "$JB/var/cache/apt/archives" "$JB/var/cache/apt/archives/partial" \
            "$JB/var/log/apt" "$JB/etc/apt/sources.list.d" "$JB/Library/dpkg" \
-           "$JB/Library/dpkg/info" "$JB/Library/dpkg/updates" "$JB/Library/dpkg/triggers" "$JB/tmp" 2>/dev/null || true
+           "$JB/Library/dpkg/info" "$JB/Library/dpkg/updates" "$JB/Library/dpkg/triggers" 2>/dev/null || true
+chmod 0777 "$JB/var/lib/apt/sileolists" "$JB/var/lib/apt/sileolists/partial" "$JB/tmp" 2>/dev/null || true
 
 # Mark as Dopamine-compatible rootless Procursus so Sileo resolves mv/cp/rm/ln/mkdir/chmod
 # under /var/jb/usr/bin instead of falling back to nonexistent /bin/* paths.
 touch "$JB/.installed_dopamine"
 chmod 0644 "$JB/.installed_dopamine" 2>/dev/null || true
-chmod 0666 "$APT_SOURCES_D"/*.sources 2>/dev/null || true
-
-if [ -f "$JB/Applications/Sileo.app/giveMeRoot" ]; then
-    printf '#!/var/jb/bin/sh\nexport PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"\nexec "$@"\n' > "$JB/Applications/Sileo.app/giveMeRoot"
-    chmod 0755 "$JB/Applications/Sileo.app/giveMeRoot"
-fi
+chmod 0644 "$APT_SOURCES_D"/*.sources 2>/dev/null || true
 
 # 6. On macOS, ensure Sileo's main binary carries ad-hoc XML+DER signature if unsigned.
 if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
