@@ -1053,6 +1053,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_vm_region_recurse:
+    case gen::MIG_vm_region_recurse_64:
     case gen::MIG_mach_vm_region:
     case gen::MIG_vm_region_64: {
       // (address, flavor/depth, infoCnt) -> address, size, [depth,] info, [object_name]:
@@ -1061,7 +1062,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t want = arg<uint64_t>(rq, 0);
       int32_t flavor = arg<int32_t>(rq, 8);
       uint32_t cnt = arg<uint32_t>(rq, 12);
-      bool recurse = rq.id == gen::MIG_mach_vm_region_recurse;
+      bool recurse = rq.id == gen::MIG_mach_vm_region_recurse || rq.id == gen::MIG_vm_region_recurse_64;
       if (recurse && ((kind != Kobj::kTask && kind != Kobj::kTaskInfo) || rq.data_size < 16 || cnt < 12)) {
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
@@ -1175,83 +1176,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       memcpy(info, v32, 20);
       if (flavor == 9) memcpy(info + 20, &off, 8);
       else { uint32_t o32 = static_cast<uint32_t>(off); memcpy(info + 20, &o32, 4); }
-      sp.u32(words);
-      sp.append(info, words * 4);
-      n = r.spec(sp);
-      return 0;
-    }
-    case gen::MIG_mach_vm_region_recurse:
-    case gen::MIG_vm_region_recurse_64: {
-      // (address, nesting_depth, infoCnt) -> (address, size, nesting_depth, infoCnt, info[])
-      // Used by ElleKit / Substitute / dyld to query page protections and CoW/submap status.
-      uint64_t want = arg<uint64_t>(rq, 0);
-      uint32_t cnt = arg<uint32_t>(rq, 12);
-      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
-        ILOG(kMissing, "vm_region_recurse task %llu: not self", (unsigned long long)rq.kobj_data);
-        n = r.simple(KERN_INVALID_ARGUMENT);
-        return 0;
-      }
-      uint64_t lo = 0, hi = 0, off = 0;
-      int prot = 0;
-      bool shared = false;
-      int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-      if (fd >= 0) {
-        static thread_local char text[1 << 16];
-        static thread_local char line[512];
-        size_t have = 0, ll = 0;
-        bool found = false;
-        while (!found) {
-          ssize_t got = read(fd, text, sizeof text);
-          if (got <= 0) break;
-          have = static_cast<size_t>(got);
-          for (size_t i = 0; i < have && !found; ++i) {
-            if (text[i] != '\n') { if (ll < sizeof line - 1) line[ll++] = text[i]; continue; }
-            line[ll] = 0;
-            ll = 0;
-            unsigned long long a = 0, b2 = 0, o = 0;
-            char perm[8] = {};
-            if (sscanf(line, "%llx-%llx %7s %llx", &a, &b2, perm, &o) != 4) continue;
-            if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::guest_hi()) continue;
-            if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
-            lo = a < vm::kGuestLo ? vm::kGuestLo : a;
-            hi = b2;
-            off = o;
-            prot = (perm[0] == 'r' ? 1 : 0) | (perm[1] == 'w' ? 2 : 0) | (perm[2] == 'x' ? 4 : 0);
-            prot = memobj::logical_prot(lo, prot);
-            shared = perm[3] == 's';
-            found = true;
-          }
-        }
-        close(fd);
-      }
-      if (!hi) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS
-      ReplySpec sp;
-      sp.u64(lo);
-      sp.u64(hi - lo);
-      sp.u32(0);  // nesting_depth (leaf host mapping, not a submap)
-      uint8_t info[76] = {};
-      auto put32 = [&](size_t o, uint32_t v) { memcpy(info + o, &v, 4); };
-      auto put64 = [&](size_t o, uint64_t v) { memcpy(info + o, &v, 8); };
-      put32(0, static_cast<uint32_t>(prot));  // protection
-      put32(4, 7);                            // max_protection (VM_PROT_ALL)
-      put32(8, 1);                            // inheritance (VM_INHERIT_COPY)
-      put64(12, off);                         // offset
-      put32(20, 0);                           // user_tag
-      const uint8_t share_mode = shared ? 4 /*SM_SHARED*/ : 2 /*SM_PRIVATE*/;
-      uint32_t words;
-      if (cnt <= 12) {
-        // vm_region_submap_short_info_64 (12 natural_t = 48 bytes, pack(4))
-        words = cnt < 12 ? cnt : 12;
-        put32(24, 1);           // ref_count
-        info[31] = share_mode;  // share_mode
-      } else {
-        // vm_region_submap_info_64 (19 natural_t = 76 bytes, pack(4))
-        words = cnt < 19 ? cnt : 19;
-        uint32_t pages = static_cast<uint32_t>((hi - lo) / vm::kPage);
-        put32(24, pages);       // pages_resident
-        put32(40, 1);           // ref_count
-        info[47] = share_mode;  // share_mode
-      }
       sp.u32(words);
       sp.append(info, words * 4);
       n = r.spec(sp);

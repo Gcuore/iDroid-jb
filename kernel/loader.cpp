@@ -812,7 +812,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     const uint64_t ceiling = g_cache.base ? g_cache.base : vm::guest_hi();
     if (lo < hi && hi + vm::kPage <= ceiling) {
       uint32_t r = 0;
-      getrandom(&r, sizeof r, 0);
+      if (getrandom(&r, sizeof r, 0) != sizeof r) r = static_cast<uint32_t>(getpid());
       uint64_t max_pages = (ceiling - hi) / vm::kPage;
       uint64_t cap = max_pages < 0x400ull ? max_pages : 0x400ull;  // up to 16 MiB
       slide = (1ull + (r % cap)) * vm::kPage;
