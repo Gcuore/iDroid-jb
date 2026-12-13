@@ -484,17 +484,31 @@ final class Gpu {
                 ZipEntry e = all.nextElement();
                 if (e.isDirectory() || !e.getName().startsWith(from)) continue;
                 any = true;
-                File f = new File(to, e.getName().substring(from.length()));
+                String rel = e.getName().substring(from.length());
+                File f = new File(to, rel);
                 if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
                 f.getParentFile().mkdirs();
+                // Ensure every directory and file in the Metal driver bundle is readable (and
+                // executable for the Mach-O binary) by all guest UIDs (mobile/501, root/0):
+                // Android's default umask creates 0700/0600, which causes ikernel's access_guest
+                // check to reject bundle loading with EACCES.
+                for (File d = f.getParentFile(); d != null; d = d.getParentFile()) {
+                    GuestFiles.chmod(d, 0755);
+                    if (d.equals(to)) break;
+                }
+                int mode = f.getName().equals("reims-graphics") ? 0755 : 0644;
                 try (InputStream in = apk.getInputStream(e)) {
                     byte[] bytes = readAll(in);
-                    if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) continue;
+                    if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) {
+                        GuestFiles.chmod(f, mode);
+                        continue;
+                    }
                     // A new file, not the old one written over: a process that has it mapped keeps its own.
                     File fresh = new File(f.getPath() + ".new");
                     try (OutputStream out = new FileOutputStream(fresh)) {
                         out.write(bytes);
                     }
+                    GuestFiles.chmod(fresh, mode);
                     if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
                 }
             }
