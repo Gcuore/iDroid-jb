@@ -1080,8 +1080,8 @@ void read_battery(Value& props) {
 timespec g_nvram_mtime{};
 
 std::string nvram_path() {
-  char hbuf[4096];
-  if (!path::translate("/private/var/idroid/nvram.conf", hbuf, sizeof hbuf)) return {};
+  char hbuf[path::kMax];
+  if (path::resolve("/private/var/idroid/nvram.conf", true, hbuf) != 0) return {};
   return hbuf;
 }
 
@@ -1118,7 +1118,7 @@ void nvram_reload_if_changed(Node& nv) {
       v.num = strtoull(hex, nullptr, 16);
     } else if (kind == 'b') {
       v.t = Value::kBool;
-      v.num = (hex[0] == '1') ? 1 : 0;
+      v.b = (hex[0] == '1');
     } else {
       continue;
     }
@@ -1148,7 +1148,7 @@ void nvram_save(const Node& nv) {
     } else if (kv.second.t == Value::kNumber) {
       fprintf(f, "%s=n:%llx\n", kv.first.c_str(), static_cast<unsigned long long>(kv.second.num));
     } else if (kv.second.t == Value::kBool) {
-      fprintf(f, "%s=b:%d\n", kv.first.c_str(), kv.second.num ? 1 : 0);
+      fprintf(f, "%s=b:%d\n", kv.first.c_str(), kv.second.b ? 1 : 0);
     }
   }
   fclose(f);
