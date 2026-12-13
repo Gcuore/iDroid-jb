@@ -54,7 +54,8 @@ final class HomeReady {
             @Override
             public void onEvent(int event, String path) {
                 if (NAME.equals(path)) check();
-                else if (SafeModeNotice.NAME.equals(path)) SafeModeNotice.checkAndShow(activity);
+                else if (SafeModeNotice.NAME.equals(path) && (event & (FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE)) != 0)
+                    SafeModeNotice.checkAndShow(activity);
             }
         };
         observer.startWatching();

@@ -690,18 +690,28 @@ final class GuestFiles {
                 File f = new File(to, e.getName().substring(prefix.length()));
                 if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
                 f.getParentFile().mkdirs();
+                for (File d = f.getParentFile(); d != null; d = d.getParentFile()) {
+                    d.setReadable(true, false);
+                    d.setExecutable(true, false);
+                    if (d.equals(to)) break;
+                }
                 byte[] bytes;
                 try (InputStream in = apk.getInputStream(e)) {
                     bytes = readAll(in);
                 }
-                if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) continue;
+                if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) {
+                    f.setReadable(true, false);
+                    f.setExecutable(true, false);
+                    continue;
+                }
                 // A new file, not the old one written over: a process that has it mapped keeps its own.
                 File fresh = new File(f.getPath() + ".new");
                 try (OutputStream out = new FileOutputStream(fresh)) {
                     out.write(bytes);
                 }
+                fresh.setReadable(true, false);
+                fresh.setExecutable(true, false);
                 if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
-                f.setExecutable(true, false);
             }
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);

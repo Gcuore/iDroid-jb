@@ -130,7 +130,11 @@ final class LocationLink {
         buf.putDouble(ts);
 
         File dir = target.getParentFile();
-        if (dir != null && !dir.isDirectory()) dir.mkdirs();
+        if (dir != null) {
+            if (!dir.isDirectory()) dir.mkdirs();
+            dir.setReadable(true, false);
+            dir.setExecutable(true, false);
+        }
         File tmp = new File(dir, ".location.bin.tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(buf.array());
@@ -139,6 +143,7 @@ final class LocationLink {
             Log.w(TAG, "location write failed", e);
             return;
         }
+        tmp.setReadable(true, false);
         if (!tmp.renameTo(target)) {
             tmp.delete();
         }
