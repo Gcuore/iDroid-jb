@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #include "../../kernel/ipc.h"
 #include "../../kernel/isa_compat.h"
@@ -267,6 +268,54 @@ int main() {
   sa.sa_sigaction = segv_handler;
   sa.sa_flags = SA_SIGINFO;
   sigaction(SIGSEGV, &sa, nullptr);
+
+  // 0. What mach_vm_region answers of memory ikernel made for a message, as it is shared in part,
+  // copied on write, protected and unmapped: the host's map at each step, met once.
+  {
+    const uint64_t at = 0x400000000ull, len = 4 * vm::kPage;
+    void* m = mmap(reinterpret_cast<void*>(at), 2 * len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (m == MAP_FAILED) fatal("mmap noted memory failed");
+    // The regions met from `at` on: each begins at or after the end of the one before.
+    const auto regions = [&](std::initializer_list<memobj::Region> want) {
+      uint64_t next = at;
+      for (const memobj::Region& w : want) {
+        memobj::Region r{};
+        if (!memobj::region(next, &r) || r.lo != w.lo || r.hi != w.hi || r.prot != w.prot || r.shared != w.shared) {
+          printf("at %#llx: %#llx-%#llx prot %d shared %d\n", (unsigned long long)next, (unsigned long long)r.lo,
+                 (unsigned long long)r.hi, r.prot, r.shared);
+          return false;
+        }
+        next = r.hi;
+      }
+      return true;
+    };
+    const uint64_t page = vm::kPage;
+    constexpr int kRw = PROT_READ | PROT_WRITE;
+    memobj::note_region(at, len);
+    check(regions({{at, at + len, 0, kRw, false}, {at + len, at + 2 * len, 0, kRw, false}}),
+          "a noted block, then the rest of the host's mapping");
+    memobj::on_protect(at, 2 * len, PROT_READ);  // (which the host then refuses)
+    check(regions({{at, at + 2 * len, 0, kRw, false}}), "a refused protection is not answered");
+    memobj::note_region(at, len);
+    check(mprotect(reinterpret_cast<void*>(at), page, PROT_READ) == 0, "protect the first page");
+    memobj::on_protect(at, page, PROT_READ);
+    check(regions({{at, at + page, 0, PROT_READ, false}, {at + page, at + 2 * len, 0, kRw, false}}),
+          "protected in part: the host's map answers");
+    mprotect(reinterpret_cast<void*>(at), page, kRw);
+    memobj::note_region(at, len);
+    uint64_t size = page;
+    uint32_t port = 0;
+    check(memobj::make_entry(&size, at + page, kRw | 0x400000u /*VM_SHARE*/, 0, &port) == 0, "share its second page");
+    check(regions({{at, at + page, 0, kRw, false},
+                   {at + page, at + 2 * page, 0, kRw, true},
+                   {at + 2 * page, at + 2 * len, 0, kRw, false}}),
+          "shared in part: three regions, the middle one shared");
+    ipc::port_deallocate(port);
+    vm::release(at, 2 * len);
+    memobj::Region r{};
+    check(!memobj::region(at, &r) || r.lo >= at + 2 * len, "nothing is there once it is unmapped");
+  }
 
   // 1. Prefix partial deallocation: unmap page 0 of [0..4), keep pages [1..4).
   {

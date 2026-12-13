@@ -64,11 +64,36 @@ bool take_child_exited();          // lock-free check-and-clear of child-exited 
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
 uint64_t memorystatus_available_memory();
+// True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
+bool is_protected_daemon(const char* path);
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
+inline constexpr int kMaxProcs = 512;
+// Snapshot the live guest PIDs for proc_listpids(PROC_ALL_PIDS).
+int guest_pids(int32_t (&out)[kMaxProcs]);
+
+struct Transfers {
+  std::atomic<uint64_t> reads, writes, read_bytes, written_bytes;
+  std::atomic<uint64_t> received, sent, packets_in, packets_out;
+  std::atomic<uint64_t> lo_received, lo_sent, lo_packets_in, lo_packets_out;
+};
+Transfers& transfers();
+
+// Record a guest TCP/UDP socket transfer for interface counters (en0 vs lo0) and per-process stats.
+void record_net(bool tcp, bool send, bool loopback, uint64_t bytes, uint64_t packets);
+
+struct NetSnapshot {
+  int32_t pid;
+  uint32_t uid;
+  char comm[17];
+  uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
+  uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+};
+int snapshot_net(NetSnapshot* out, int max_out);
+uint64_t start_abstime_of(int32_t pid);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {

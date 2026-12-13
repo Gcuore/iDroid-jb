@@ -487,7 +487,9 @@ void patch_shared_cache_fast_svc() {
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
-                   strcmp(name, "/usr/lib/dyld") == 0);
+                   strcmp(name, "/usr/lib/dyld") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/IOKit") == 0);
     bool do_tpidr = do_svc ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
@@ -807,7 +809,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       }
       off += size;
     }
-    const uint64_t ceiling = g_cache.base ? g_cache.base : vm::kGuestHi;
+    const uint64_t ceiling = g_cache.base ? g_cache.base : vm::guest_hi();
     if (lo < hi && hi + vm::kPage <= ceiling) {
       uint32_t r = 0;
       getrandom(&r, sizeof r, 0);

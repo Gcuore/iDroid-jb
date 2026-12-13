@@ -50,7 +50,6 @@ const char* g_panel_env = nullptr;
 namespace {
 
 namespace d = idroid::darwin;
-constexpr int kMaxProcs = 512;
 
 pid_t fork_guest() {
   battery::before_fork();
@@ -102,9 +101,13 @@ struct Proc {
   uint64_t all_image_info_addr;   // dyld_all_image_infos address (TASK_DYLD_INFO)
   uint64_t all_image_info_size;   // dyld_all_image_infos size
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
+  uint64_t start_abstime;         // mach_absolute_time when this process started
+  uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
+  uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
 
 struct Table {
+  Transfers transfers;
   shm::Lock lock;
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
@@ -286,10 +289,12 @@ void init_first(int32_t pid) {
   p.task = 0;
   p.persona = kNoPersona;
   p.asid = 100000;
+  p.start_abstime = commpage::absolute_time();
   g_self = 0;
 }
 
 int32_t self_pid() { return self().pid; }
+Transfers& transfers() { return g->transfers; }
 
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
 
@@ -305,6 +310,7 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 }
 
 int task_of_pid(int32_t pid) {
+  shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p && !p->exited ? p->task : -1;
 }
@@ -607,6 +613,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
   th->host_tid = static_cast<int32_t>(gettid());
+  if (th->thread_port && ipc::kobject_of(th->thread_port) == mig::Kobj::kThread) {
+    ipc::kobject_destroy(th->thread_port);
+    ipc::port_deallocate(th->thread_port);
+  }
   th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
   th->reply_port = 0;
   // An execve's call does not return to the old image: the thread is in no call.
@@ -713,9 +723,8 @@ uint64_t memorystatus_available_memory() {
   return bytes;
 }
 
-namespace {
-
-bool protected_daemon(const char* path) {
+bool is_protected_daemon(const char* path) {
+  if (!path || !*path) return false;
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
@@ -725,8 +734,8 @@ bool protected_daemon(const char* path) {
   const std::string_view p(path);
   for (std::string_view prot : kProtectedPaths)
     if (p == prot) return true;
-  // Core system daemons matching fwprep's launchdCoreKeepLabels set, matched by
-  // full executable basename rather than 16-byte truncated p.comm (which would
+  // Core system daemons matching fwprep's launchdCoreKeepLabels and macCoreDaemons sets,
+  // matched by full executable basename rather than 16-byte truncated p.comm (which would
   // truncate containermanagerd, iconservicesagent, MobileFileIntegrity, etc.).
   const size_t slash = p.rfind('/');
   const std::string_view base = slash == std::string_view::npos ? p : p.substr(slash + 1);
@@ -742,11 +751,18 @@ bool protected_daemon(const char* path) {
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
       "idroid-dns",           "idroid-locationd",    "cameracaptured",
+      // macOS core session, input, display, directory, and sandbox daemons.
+      "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
+      "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
+      "launchservicesd",      "coreservicesd",       "secinitd",         "coreauthd",
+      "amfid",                "pboard",              "xpcproxy",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;
   return false;
 }
+
+namespace {
 
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
@@ -793,7 +809,7 @@ void shed_under_pressure() {
       int tier;
       if (gp.find(".appex/") != std::string_view::npos)
         tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !protected_daemon(p.path) &&
+      else if (severe && !is_protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
                (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
@@ -1062,6 +1078,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.start_abstime = commpage::absolute_time();
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -1182,8 +1199,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&oflag, act + 8, 4);
           memcpy(&mode, act + 12, 2);
           char hp[path::kMax];
-          if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
-            int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
+          const char* gpth = reinterpret_cast<const char*>(act + 14);
+          if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
+            int lflags = d::open_flags_to_linux(oflag, hp);
+            if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
+            int nfd = open(hp, lflags, mode);
             if (nfd >= 0 && nfd != fd) {
               if (dup2(nfd, fd) >= 0) {
                 if (setexec) kevent::socket_gone(fd);
@@ -1258,6 +1278,7 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     p.asid = self().asid ? self().asid : 100000;
+    p.start_abstime = commpage::absolute_time();
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -1454,10 +1475,72 @@ int host_pids(int32_t* out, int cap) {
   return n;
 }
 
+int guest_pids(int32_t (&out)[kMaxProcs]) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (auto& p : g->procs)
+    if (p.used && !p.exited && p.host_pid > 0) out[n++] = p.pid;
+  return n;
+}
+
 int32_t host_pid_of(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p ? p->host_pid : -1;
+}
+
+void record_net(bool tcp, bool send, bool loopback, uint64_t bytes, uint64_t packets) {
+  if (!g) return;
+  auto& t = g->transfers;
+  if (loopback) {
+    (send ? t.lo_sent : t.lo_received).fetch_add(bytes, std::memory_order_relaxed);
+    (send ? t.lo_packets_out : t.lo_packets_in).fetch_add(packets, std::memory_order_relaxed);
+  } else {
+    (send ? t.sent : t.received).fetch_add(bytes, std::memory_order_relaxed);
+    (send ? t.packets_out : t.packets_in).fetch_add(packets, std::memory_order_relaxed);
+  }
+  Proc& p = self();
+  if (tcp) {
+    __atomic_fetch_add(send ? &p.tcp_tx_bytes : &p.tcp_rx_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(send ? &p.tcp_tx_packets : &p.tcp_rx_packets, packets, __ATOMIC_RELAXED);
+  } else {
+    __atomic_fetch_add(send ? &p.udp_tx_bytes : &p.udp_rx_bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(send ? &p.udp_tx_packets : &p.udp_rx_packets, packets, __ATOMIC_RELAXED);
+  }
+}
+
+int snapshot_net(NetSnapshot* out, int max_out) {
+  if (!g || max_out <= 0) return 0;
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (const auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0) continue;
+    uint64_t trxb = __atomic_load_n(&p.tcp_rx_bytes, __ATOMIC_RELAXED);
+    uint64_t ttxb = __atomic_load_n(&p.tcp_tx_bytes, __ATOMIC_RELAXED);
+    uint64_t urxb = __atomic_load_n(&p.udp_rx_bytes, __ATOMIC_RELAXED);
+    uint64_t utxb = __atomic_load_n(&p.udp_tx_bytes, __ATOMIC_RELAXED);
+    if (!(trxb | ttxb | urxb | utxb)) continue;
+    if (n >= max_out) break;
+    auto& s = out[n++];
+    s.pid = p.pid;
+    s.uid = p.cred.euid;
+    memcpy(s.comm, p.comm, sizeof s.comm);
+    s.tcp_rx_bytes = trxb;
+    s.tcp_tx_bytes = ttxb;
+    s.tcp_rx_packets = __atomic_load_n(&p.tcp_rx_packets, __ATOMIC_RELAXED);
+    s.tcp_tx_packets = __atomic_load_n(&p.tcp_tx_packets, __ATOMIC_RELAXED);
+    s.udp_rx_bytes = urxb;
+    s.udp_tx_bytes = utxb;
+    s.udp_rx_packets = __atomic_load_n(&p.udp_rx_packets, __ATOMIC_RELAXED);
+    s.udp_tx_packets = __atomic_load_n(&p.udp_tx_packets, __ATOMIC_RELAXED);
+  }
+  return n;
+}
+
+uint64_t start_abstime_of(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return (p && !p->exited) ? p->start_abstime : 0;
 }
 
 trap::Sys setsid() {

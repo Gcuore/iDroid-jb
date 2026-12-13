@@ -74,8 +74,22 @@ bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
 // was unprotected.
 bool prepare_write(uint64_t addr, uint64_t len);
 
+// What mach_vm_region answers: the first region of the guest's that ends above `at`, with its
+// logical protection. False: nothing above.
+struct Region {
+  uint64_t lo, hi, offset;
+  int prot;
+  bool shared;
+};
+bool region(uint64_t at, Region* out);
+
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);
+// [addr, addr + len) is private anonymous memory ikernel has just made for the guest, readable and
+// writable (region_notes.h).
+void note_region(uint64_t addr, uint64_t len);
+// Its mapping becomes another, with the same bytes at the same place (vm::make_shareable).
+void forget_region(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);
 void reset_local();
 void reset_lock_after_fork();

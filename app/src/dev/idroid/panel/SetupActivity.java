@@ -37,7 +37,7 @@ import java.util.Locale;
  * like. MainActivity opens it while Setup.needed says so.
  */
 public final class SetupActivity extends Activity {
-    private enum Step { WELCOME, DEVICE, GPU, BACKGROUND, FIRMWARE, FIRST_BOOT }
+    private enum Step { WELCOME, DEVICE, GPU, BACKGROUND, FIRMWARE, NOTICE, FIRST_BOOT }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
@@ -94,7 +94,11 @@ public final class SetupActivity extends Activity {
         bar.setPadding(0, dp(12), 0, 0);
         back = new Button(this);
         back.setText(R.string.back);
-        back.setOnClickListener(v -> go(Step.values()[step.ordinal() - 1]));
+        back.setOnClickListener(v -> {
+            java.util.List<Step> steps = steps();
+            int at = steps.indexOf(step);
+            if (at > 0) go(steps.get(at - 1));
+        });
         flat(back);
         bar.addView(back);
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
@@ -156,19 +160,29 @@ public final class SetupActivity extends Activity {
     private void render() {
         body.removeAllViews();
         progress = null;
-        int n = step.ordinal(), of = Step.values().length - 1;
-        stepLabel.setText(n == 0 ? "" : getString(R.string.setup_step, n, of));
-        stepLabel.setVisibility(n == 0 ? View.GONE : View.VISIBLE);  // the welcome step has none: no empty line
-        back.setVisibility(n == 0 ? View.INVISIBLE : View.VISIBLE);
+        java.util.List<Step> steps = steps();
+        int n = steps.indexOf(step), of = steps.size() - 1;
+        stepLabel.setText(n <= 0 ? "" : getString(R.string.setup_step, n, of));
+        stepLabel.setVisibility(n <= 0 ? View.GONE : View.VISIBLE);  // the welcome step has none: no empty line
+        back.setVisibility(n <= 0 ? View.INVISIBLE : View.VISIBLE);
         next.setText(R.string.next);
         next.setEnabled(true);
-        next.setOnClickListener(v -> go(Step.values()[step.ordinal() + 1]));
+        next.setOnClickListener(v -> {
+            java.util.List<Step> now = steps();
+            int at = now.indexOf(step);
+            if (at >= 0 && at + 1 < now.size()) go(now.get(at + 1));
+        });
         switch (step) {
             case WELCOME: welcome(); break;
             case DEVICE: device(); break;
             case GPU: gpu(); break;
             case BACKGROUND: background(); break;
             case FIRMWARE: firmware(); break;
+            case NOTICE:
+                // The GPU answered, for a device it was asked for after all, that iOS draws
+                // with it: with memory fine too there is nothing to say.
+                if (!noticeApplies()) { go(Step.FIRST_BOOT); return; }
+                notice(); break;
             case FIRST_BOOT: firstBoot(); break;
         }
         next.setAlpha(next.isEnabled() ? 1 : 0.4f);
@@ -294,14 +308,7 @@ public final class SetupActivity extends Activity {
                     Setup.kernelMinVersion(cpu.pauth));
         item(R.string.device_kernel, kernelText, kernel ? GREEN : RED);
 
-        long mem = Setup.totalMemory(this);
-        double gib = mem / (double) (1L << 30);
-        int sold = 32;  // as sold: the size the device's memory is sold as, above what the system reports
-        for (int g : new int[] {2, 3, 4, 6, 8, 10, 12, 16, 18, 20, 24}) if (g >= gib) { sold = g; break; }
-        String memText = sold + " GB";
-        boolean memOk = mem >= Setup.MEMORY_RECOMMENDED;
-        item(R.string.device_memory, getString(memOk ? R.string.device_memory_ok : R.string.device_memory_low, memText),
-                memOk ? GREEN : AMBER);
+        memory();
 
         // Enough for a download, or only for an IPSW already on the phone (amber), or neither.
         boolean storage = Setup.storageOk(this), storageLocal = Setup.storageOkLocal(this);
@@ -326,6 +333,88 @@ public final class SetupActivity extends Activity {
         next.setEnabled(ok);
     }
 
+    /** The device's memory as sold: what Android reports, rounded up to the nearest size sold. */
+    private int soldMemory() {
+        long total = Setup.totalMemory(this);
+        for (int gb : new int[] {2, 3, 4, 6, 8, 10, 12, 16, 18, 20, 24})
+            if (total <= ((long) gb << 30)) return gb;
+        return 32;
+    }
+
+    /** Whether memory is at what the guide recommends: 8 GB (6 GB is supported on the iPhone). */
+    private boolean memoryOk() {
+        int sold = soldMemory();
+        return sold >= 8 || (sold == 6 && Device.current(this) == Device.PHONE);
+    }
+
+    /** Below the 8 GB the guide recommends. 6 GB is supported on the iPhone: the notice's reason, not the step's. */
+    private boolean memoryBelowRecommended() {
+        return soldMemory() < 8;
+    }
+
+    /** The device step's memory line, the same words on the notice. */
+    private String memoryText() {
+        int sold = soldMemory();
+        String size = sold + " GB";
+        boolean phone = Device.current(this) == Device.PHONE;
+        if (sold >= 8) return size;
+        if (phone && sold == 6) return getString(R.string.device_memory_supported, size);
+        return getString(phone && sold == 4 ? R.string.device_memory_experimental : R.string.device_memory_low, size);
+    }
+
+    /** Memory is advisory. Android reports less than the capacity sold, so use the same
+     * rounded size for the check and its label. Only the iPhone has been tested at 6 GB. */
+    private void memory() {
+        item(R.string.device_memory, memoryText(), memoryOk() ? GREEN : AMBER);
+    }
+
+    /**
+     * The steps this device's guide has: the notice before the start only where it has
+     * something to say (noticeApplies).
+     */
+    private java.util.List<Step> steps() {
+        java.util.List<Step> steps = new java.util.ArrayList<>(java.util.Arrays.asList(Step.values()));
+        if (!noticeApplies()) steps.remove(Step.NOTICE);
+        return steps;
+    }
+
+    /**
+     * Whether the step before iOS starts has something to say: memory below what the guide
+     * recommends, or iOS drawing on the CPU. Where the GPU has not answered yet it may have
+     * to: the step asks, and goes on at once where there is nothing to say.
+     */
+    private boolean noticeApplies() {
+        if (!Device.current(this).ios()) return false;  // the phone's and the iPad's guide
+        Boolean cpu = cpuRendering();
+        return memoryBelowRecommended() || cpu == null || cpu;
+    }
+
+    /** Whether iOS will draw on the CPU; null while the GPU has not answered for this device. */
+    private Boolean cpuRendering() {
+        if (gpu == null || gpuFor != Device.current(this)) return null;
+        return gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED;
+    }
+
+    /** Asks the GPU for its answer, as the GPU step does, where it has not been asked for this device. */
+    private void askGpu() {
+        if (gpuFor != Device.current(this) && !probing) gpu = null;
+        if (gpu != null || probing) return;
+        probing = true;
+        final android.content.Context app = getApplicationContext();
+        final Device asked = Device.current(this);
+        new Thread(() -> {
+            Gpu.Probe p = Gpu.probe(app);
+            main.post(() -> {
+                gpu = p;
+                gpuFor = asked;
+                probing = false;
+                if (!isFinishing()
+                        && (step == Step.GPU || step == Step.NOTICE || step == Step.FIRMWARE))
+                    render();
+            });
+        }, "gpu probe").start();
+    }
+
     private void gpu() {
         title.setText(words(getText(R.string.gpu_title)));
         text(body, getString(R.string.gpu_body), 16, WHITE);
@@ -333,27 +422,13 @@ public final class SetupActivity extends Activity {
             item(R.string.gpu_title, getString(R.string.gpu_old_android), AMBER);
             return;
         }
-        if (gpuFor != Device.current(this) && !probing) gpu = null;
-        if (gpu == null) {
+        askGpu();
+        if (gpu == null || gpuFor != Device.current(this)) {
             ProgressBar spinner = new ProgressBar(this);
             spinner.setIndeterminateTintList(ColorStateList.valueOf(GREEN));
             body.addView(spinner, wrap(dp(16)));
             text(body, getString(R.string.gpu_checking), 15, GREY);
             next.setEnabled(false);
-            if (!probing) {
-                probing = true;
-                final android.content.Context app = getApplicationContext();
-                final Device asked = Device.current(this);
-                new Thread(() -> {
-                    Gpu.Probe p = Gpu.probe(app);
-                    main.post(() -> {
-                        gpu = p;
-                        gpuFor = asked;
-                        probing = false;
-                        if (step == Step.GPU && !isFinishing()) render();
-                    });
-                }, "gpu probe").start();
-            }
             return;
         }
         int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
@@ -609,6 +684,67 @@ public final class SetupActivity extends Activity {
         }
         progressDetail.setText(detail);
         progressDetail.setTextColor(color);
+    }
+
+    /**
+     * The step before the start, where this device is below what iDroid recommends: less
+     * memory than the guide asks for, or iOS drawing on the CPU. One framed card, its head
+     * the warning and its rows what to expect, so that stutter and screens that do not draw
+     * right read as this device's behaviour rather than as bugs.
+     */
+    private void notice() {
+        title.setText(words(getText(R.string.notice_title)));
+        Boolean cpu = cpuRendering();
+        LinearLayout card = ui.card(body, null, AMBER);
+        noticeHead(card);
+        if (Boolean.TRUE.equals(cpu))
+            ui.noteRow(card, getString(R.string.gpu_title), getString(R.string.notice_cpu));
+        if (memoryBelowRecommended())
+            ui.noteRow(card, getString(R.string.device_memory),
+                    getString(R.string.notice_memory, soldMemory() + " GB"));
+        ui.footer(card, getText(R.string.notice_expected));
+        if (cpu == null) {
+            // The GPU step was not gone through (a guide reopened with the firmware installed):
+            // asked for here, a moment, then the step says all it has to or goes on.
+            askGpu();
+            ProgressBar spinner = new ProgressBar(this);
+            spinner.setIndeterminateTintList(ColorStateList.valueOf(GREEN));
+            body.addView(spinner, wrap(dp(16)));
+            text(body, getString(R.string.gpu_checking), 15, GREY);
+            next.setEnabled(false);
+        }
+        next.setText(getString(R.string.notice_continue));
+    }
+
+    /** The notice card's head: the mark, what the device is below, and what that means. */
+    private void noticeHead(LinearLayout card) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.TOP);
+        row.setPadding(dp(16), dp(16), dp(16), dp(12));
+        TextView mark = new TextView(this);
+        mark.setText("!");
+        mark.setTextColor(AMBER);
+        mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        mark.setTypeface(Typeface.DEFAULT_BOLD);
+        mark.setMinWidth(dp(28));
+        row.addView(mark);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(words(getText(R.string.notice_banner_title)));
+        t.setTextColor(WHITE);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        texts.addView(t);
+        TextView b = new TextView(this);
+        b.setText(words(getText(R.string.notice_banner_body)));
+        b.setTextColor(GREY);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        b.setLineSpacing(0, 1.2f);
+        b.setPadding(0, dp(2), 0, 0);
+        texts.addView(b);
+        row.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        card.addView(row);
     }
 
     private void firstBoot() {

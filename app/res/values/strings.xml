@@ -32,7 +32,8 @@
     <string name="device_kernel_bad">%1$s: %2$s or later is needed. A system update may bring one.</string>
     <string name="device_kernel_bad_pac">A kernel with the required PAC features was not found.</string>
     <string name="device_memory">Memory</string>
-    <string name="device_memory_ok">%1$s</string>
+    <string name="device_memory_supported">%1$s is supported. We recommend 8 GB.</string>
+    <string name="device_memory_experimental">Support for %1$s is experimental. Enable memory expansion if available. Android may stop iOS when memory runs low.</string>
     <string name="device_memory_low">%1$s: 8 GB is recommended. iOS may be slow, or Android may stop it.</string>
     <string name="device_storage">Free storage</string>
     <string name="device_storage_ok">%1$s free</string>
@@ -110,6 +111,14 @@
     <string name="time_left">about %1$s left</string>
     <string name="notification_title_install">Preparing the iOS firmware</string>
     <string name="firmware_delete">Delete the download</string>
+
+    <string name="notice_title">Expect a slow iPhone</string>
+    <string name="notice_banner_title">This device is below what iDroid recommends</string>
+    <string name="notice_banner_body">iOS will start and can be used, but it will be slow in places. That is expected on this device.</string>
+    <string name="notice_cpu">iOS draws on the processor instead of the GPU: animations and scrolling will stutter, and some screens or apps may not draw correctly.</string>
+    <string name="notice_memory">%1$s. 8 GB is recommended: apps may close when several are open, and Android may stop iOS when memory runs low.</string>
+    <string name="notice_expected">These are expected on this device, not bugs. If you report a problem, mention the device\'s model and memory, so that a real bug can be told apart from them.</string>
+    <string name="notice_continue">I understand</string>
 
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
@@ -242,4 +251,7 @@
     <string name="exit_launch">Kernel launch failed</string>
     <string name="exit_status">Guest exited after %1$d s (status %2$d)\nLast log category (may be unrelated) — %3$s</string>
     <string-array name="exit_categories"><item>unknown</item><item>guest breakpoint</item><item>panic</item><item>abort</item><item>exit</item></string-array>
+    <string name="running_channel">System running</string>
+    <string name="running_title">iOS is running</string>
+    <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
 </resources>

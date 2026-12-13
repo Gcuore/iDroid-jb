@@ -466,7 +466,7 @@ struct Client {
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
-  uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
+  uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0;
   // The delivery of completions, as the record's own times say: from the GPU ending a command
   // buffer to this process reading its completion record. 1 ms buckets to 255, the rest in the
   // last one: the distribution says whether the wait is the GPU or the delivery.
@@ -976,7 +976,7 @@ class Host {
             std::lock_guard<std::mutex> hold(present_lock_);
             auto pending = copies_.find(h.seqno);
             if (pending != copies_.end()) {
-              pending->second = true;
+              pending->second = CopyState::kDrawn;
               copy_changed_.notify_all();
             }
             continue;
@@ -2566,21 +2566,28 @@ class Host {
 
   // -v: once a second while a client's command buffers complete, how many did and how long
   // the GPU ran for them (as the device says: its clock's start and end of each).
+  //
+  // The window is the host's clock, as it is for the delivery above. The device's start and end
+  // say how long a buffer ran, not when this process read its completion, and the two can be far
+  // apart: an old submit reaped late, or the service thread catching up after a stall, hands over
+  // a start from well before. Latched from such a start the window is already past a second at its
+  // first sample, so the line fires at once on a handful of buffers and reports that buffer's age
+  // as the span it covers - "4 command buffers in 8079.96 s" for about a second of observing them.
   void note_gpu_time(Client& c, uint64_t start_ns, uint64_t end_ns) {
     if (!start_ns || end_ns < start_ns) return;
-    if (!c.gpu_first_ns) c.gpu_first_ns = start_ns;
+    const uint64_t now = record_now_ns();
     ++c.gpu_buffers;
     c.gpu_ns += end_ns - start_ns;
     if (end_ns - start_ns > c.gpu_longest_ns) c.gpu_longest_ns = end_ns - start_ns;
-    if (end_ns > c.gpu_last_ns) c.gpu_last_ns = end_ns;
-    if (c.gpu_last_ns - c.gpu_first_ns < 1000000000ull) return;
+    if (!c.gpu_first_ns) c.gpu_first_ns = now;
+    if (now - c.gpu_first_ns < 1000000000ull) return;
     VERBOSE("the GPU: %s: %llu command buffers in %.2f s, %.1f ms of the GPU's time (longest %.1f); posted %llu "
             "(%llu KiB): %llu render passes, %llu draws, %llu blit and %llu compute encoders, %llu dispatches",
-            c.name.c_str(), (unsigned long long)c.gpu_buffers, (c.gpu_last_ns - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
+            c.name.c_str(), (unsigned long long)c.gpu_buffers, (now - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
             c.gpu_longest_ns / 1e6, (unsigned long long)c.posted_buffers, (unsigned long long)(c.posted_bytes >> 10),
             (unsigned long long)c.passes, (unsigned long long)c.draws, (unsigned long long)c.blits,
             (unsigned long long)c.computes, (unsigned long long)c.dispatches);
-    c.gpu_buffers = c.gpu_ns = c.gpu_longest_ns = c.gpu_first_ns = c.gpu_last_ns = 0;
+    c.gpu_buffers = c.gpu_ns = c.gpu_longest_ns = c.gpu_first_ns = 0;
     c.posted_buffers = c.posted_bytes = c.passes = c.computes = c.blits = c.draws = c.dispatches = 0;
   }
 
@@ -3100,16 +3107,19 @@ class Host {
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
     const uint64_t seqno = post_present(surface);
-    auto pending = copies_.emplace(seqno, false).first;
+    auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     display_out_->note_presented();
-    const bool drawn =
-        copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; });
+    copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
+                           [&] { return pending->second != CopyState::kPending; });
+    const CopyState state = pending->second;
+    copies_.erase(pending);
+    if (state == CopyState::kRefused) return kIOReturnUnsupported;
+    const bool drawn = state == CopyState::kDrawn;
     if (drawn)
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
-    copies_.erase(pending);
     hold.unlock();
     if (drawn && since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
@@ -3175,6 +3185,10 @@ class Host {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
+      if (auto pending = copies_.find(seqno); pending != copies_.end()) {
+        pending->second = CopyState::kRefused;
+        copy_changed_.notify_all();
+      }
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
             presents_refused_);
@@ -3295,9 +3309,10 @@ class Host {
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
+  enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
-  std::map<uint64_t, bool> copies_;  // one entry per caller waiting for its own draw
+  std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;

@@ -14,6 +14,7 @@
 
 #include <mutex>
 
+#include "identity.h"
 #include "log.h"
 #include "memobj.h"
 #include "shm.h"
@@ -21,8 +22,8 @@
 namespace idroid::vm {
 namespace {
 
-constexpr uint64_t kPages = (kGuestHi - kGuestLo) / kPage;
-uint64_t g_bits[kPages / 64];  // 1 = used
+constexpr uint64_t kMaxPages = (kGuestHiMax - kGuestLo) / kPage;
+uint64_t g_bits[kMaxPages / 64];  // 1 = used
 std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
@@ -149,21 +150,22 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 }  // namespace
 
 void reserve_all() {
-  void* r = mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
+  if (identity::mac()) g_guest_hi = kGuestHiMac;
+  void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
   if (r != reinterpret_cast<void*>(kGuestLo))
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
-          (unsigned long long)kGuestHi, strerror(errno));
+          (unsigned long long)g_guest_hi, strerror(errno));
   // Keep the commpage nesting area out of the allocator.
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
 }
 
 void reset() {
   memobj::reset_local();
-  mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
+  mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
-  clear_outside_nesting(kGuestLo, kGuestHi);
+  clear_outside_nesting(kGuestLo, g_guest_hi);
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -183,12 +185,12 @@ void reset_keeping(const Range* kept, int nkept) {
     }
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
-  if (cur < kGuestHi) {
-    if (any_used(cur, kGuestHi)) {
-      mmap(reinterpret_cast<void*>(cur), kGuestHi - cur, PROT_NONE,
+  if (cur < g_guest_hi) {
+    if (any_used(cur, g_guest_hi)) {
+      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     }
-    clear_outside_nesting(cur, kGuestHi);
+    clear_outside_nesting(cur, g_guest_hi);
   }
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -263,7 +265,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
     return UINT64_MAX;
   };
   uint64_t h = hint < kGuestLo ? 0 : (round_down(hint) - kGuestLo) / kPage;
-  uint64_t top = kPages;
+  uint64_t top = (g_guest_hi - kGuestLo) / kPage;
   uint64_t* cur = hint == kAllocHint ? &g_alloc_cur : (hint == kHeapRangeLo ? &g_heap_cur : nullptr);
   // Keep default-range allocations in [kAllocHint, kDefaultRangeEnd) before spilling above,
   // and heap-range allocations in [kHeapRangeLo, kHeapRangeHi) before spilling.
@@ -334,7 +336,9 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
-  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+  int lflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+  if (len >= (256ull << 20)) lflags |= MAP_NORESERVE;
+  if (mmap(reinterpret_cast<void*>(addr), len, prot, lflags, -1, 0) == MAP_FAILED)
     return 3;
   mark(addr, len, true);
   *addr_io = addr;
@@ -426,6 +430,7 @@ int64_t monotonic_ns() {
 
 bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   memobj::prepare_write(addr, len);
+  memobj::forget_region(addr, len);
   note_ro_cache_write(addr, len);
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
   if (fd < 0) return false;

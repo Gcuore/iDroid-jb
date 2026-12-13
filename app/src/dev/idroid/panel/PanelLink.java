@@ -22,6 +22,7 @@ final class PanelLink {
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
+    private static final int POINTER = 0x54504449;  // 'IDPT'
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
     private static final int TIME = 0x4D544449;   // 'IDTM'
@@ -37,7 +38,7 @@ final class PanelLink {
             STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
     static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
             STYLUS_FLAG_ERASER = 4, STYLUS_FLAG_BARREL = 8;
-
+    static final int POINTER_ABSOLUTE = 1;
     /** HID usage pages. */
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
     /** HID consumer page usages of the phone's buttons. */
@@ -142,6 +143,12 @@ final class PanelLink {
         if (ms != null) ms.resyncOrientation();
     }
 
+    /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
+    synchronized void pointer(long nanos, int buttons, int flags, float x, float y) {
+        time(nanos);
+        send(packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
+    }
+
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
         // A stalled writer must not build a backlog of samples ahead of touches. The
@@ -188,9 +195,13 @@ final class PanelLink {
         send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
     }
 
-    /** A wheel's turn (a watch's Digital Crown), in a scroll event's units: positive scrolls down. */
+    /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
     void wheel(float turn) {
-        send(packet(WHEEL).putFloat(turn).putInt(0).putInt(0).putInt(0));
+        wheel(turn, 0f);
+    }
+
+    void wheel(float dy, float dx) {
+        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0));
     }
 
     private static ByteBuffer packet(int magic) {

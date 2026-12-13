@@ -4,7 +4,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
@@ -46,6 +48,7 @@ type codePatch struct {
 	addr   uint64
 	expect []uint32
 	words  []uint32
+	sum    string // the SHA-256, in hex, of the bytes that words replaces
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
@@ -56,7 +59,8 @@ func cbz64(from uint64, n uint32, to uint64) uint32 {
 }
 
 // Code patches, by unslid address (a patch already made is left; expect, where given, is
-// what must be there otherwise). New ones go here; `fwprep cache -patch-only` adds them to
+// what must be there otherwise, and so is what sum is of: the way to check the firmware's
+// instructions without having them here). New ones go here; `fwprep cache -patch-only` adds them to
 // a prepared cache.
 var codePatches = []codePatch{
 	// QuartzCore: no Metal device exists, so the window server composites in software.
@@ -64,9 +68,9 @@ var codePatches = []codePatch{
 	// (the CPU renderer every server carries); render_update/render_surface take whatever
 	// renderer() returns. (Where the GPU's host runs, ikernel undoes this at load:
 	// kernel/loader.cpp.)
-	{0x184301BB4, []uint32{0xD503237F}, []uint32{branch(0x184301BB4, 0x1846713D8)}},
+	{addr: 0x184301BB4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x184301BB4, 0x1846713D8)}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
-	{0x1846BA540, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	{addr: 0x1846BA540, words: []uint32{0xD2800000, 0xD65F03C0}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:] makes a handler
 	// even for a nil device, and the handler's block then builds its compute pipelines from
 	// functions a nil device never made: Metal aborts on "computeFunction must not be nil".
@@ -77,7 +81,29 @@ var codePatches = []codePatch{
 	// cbz x1 to -[PKSelectionView editingInteractionConfiguration], whose body is
 	// mov x0, #0; ret: no device, no handler. A device goes on as before, so where the GPU's
 	// host runs nothing is put back.
-	{0x1CADFADFC, []uint32{0xD503237F}, []uint32{cbz64(0x1CADFADFC, 1, 0x1CAE33654)}},
+	{addr: 0x1CADFADFC, expect: []uint32{0xD503237F}, words: []uint32{cbz64(0x1CADFADFC, 1, 0x1CAE33654)}},
+	// CA::OGL::Context::push_surface asserts (ogl-context.cpp:1309) on a surface missing from
+	// the context's lists; the software context's IOSurface wrapper never adds its surface
+	// (the Metal one does), which ends backboardd at the app-to-home zoom. The not-found
+	// branch adds it instead (mov x0, x21; mov x1, x20; bl Context::add_surface; b found).
+	// Harmless where Metal runs: only a surface that used to assert goes this way.
+	{addr: 0x18434F8C4, sum: "f783863af5fa4cb48aa0e3fcba49ef2d8018c10b258a43a90c3eccf467d8e7c6",
+		words: []uint32{0xAA1503E0, 0xAA1403E1, 0x9402997F, branch(0x18434F8D0, 0x18434F8FC)}},
+	// NeutrinoCore: -[NUDevice_iOS _newRendererWithOptions:error:] asserts "Software renderer
+	// is unsupported" without a Metal device (SBRendererService: black wallpaper; widget
+	// renderers). Its failing branch returns [[NUSoftwareRenderer alloc] initWithOptions:]
+	// instead (a NURenderer over a software_renderer CIContext): adrp/ldr the class from the
+	// superref at 0x1E16A4FF0, bl objc_alloc, mov x2, x19, bl initWithOptions:, b to the
+	// Metal branch's tail.
+	{addr: 0x1BFA6F470, sum: "ce774756cd4460c0715aaca6b741e78a0cf8531e26db1b27cf893ed8ec1a56c6",
+		words: []uint32{0xB010E1A8, 0xF947F900, 0x941A8FDA, 0xAA1303E2, 0x94173010, branch(0x1BFA6F484, 0x1BFA6F44C)}},
+	// CoreImage: -[CIContext initWithOptions:] without a Metal device falls back to the GL
+	// context (nil on iOS 27): make it the CPU one (CI::SWContext) instead, and drop the nil
+	// exit for "GLES 3 but no Metal".
+	{addr: 0x1A59AD2A8, sum: "ea1794906f8138adfa4c443d8d0d618e1c5f49a2cbbfbe613433a9ff0e4beca6",
+		words: []uint32{0x949AE3BA}}, // bl internalSWContextWithOptions:
+	{addr: 0x1A59AD100, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65",
+		words: []uint32{0xD503201F}}, // tbz -> nop
 }
 
 var le = binary.LittleEndian
@@ -397,8 +423,8 @@ func installName(b []byte, cmds [][3]uint64) string {
 // where the GPU's host runs (kernel/loader.cpp).
 var watchCodePatches = []codePatch{
 	// The window server's two (windowServerPatches below counts them).
-	{0x183ACA964, []uint32{0xD503237F}, []uint32{branch(0x183ACA964, 0x183DB7730)}},
-	{0x183E08B14, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	{addr: 0x183ACA964, expect: []uint32{0xD503237F}, words: []uint32{branch(0x183ACA964, 0x183DB7730)}},
+	{addr: 0x183E08B14, words: []uint32{0xD2800000, 0xD65F03C0}},
 	// NanoTimeKit: without a Metal device every face is unavailable (NTKFaceStyleIsAvailable
 	// asks NTKGPUIsEnabled first), and the face gallery's loading is not written for that: a
 	// bundle's default face is nil, an array is made of its options, and ClockFace ends on
@@ -406,7 +432,7 @@ var watchCodePatches = []codePatch{
 	// that loads one bundle's gallery faces (-[NTKFacesBundleArrayGalleryCollection
 	// loadFaces]'s) returns at once: the gallery is empty where no face could be added
 	// anyway.
-	{0x1C3C03CFC, []uint32{0xD503237F}, []uint32{0xD65F03C0}},
+	{addr: 0x1C3C03CFC, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
 }
 
 // macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
@@ -415,7 +441,7 @@ var watchCodePatches = []codePatch{
 // strict-abort flag lets libmalloc take its built-in fallback cleanly. Unlike
 // watchCodePatches, this patch is required with and without a GPU and is never restored.
 var macCodePatches = []codePatch{
-	{0x181E8C00C, []uint32{0x39556108}, []uint32{0x52800008}},
+	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
@@ -605,6 +631,9 @@ func applyCodePatches(b []byte) (int, error) {
 					if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
 						return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
+				}
+				if have := sha256.Sum256(b[off : off+uint64(len(p.words))*4]); p.sum != "" && hex.EncodeToString(have[:]) != p.sum {
+					return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
 				}
 				todo = append(todo, located{p, off})
 			}

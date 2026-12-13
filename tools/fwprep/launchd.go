@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v15\n"
+const launchdPruneVersion = "p1-2-v16\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -121,7 +121,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
-	"com.apple.duetexpertd",
 	"com.apple.suggestd",
 	"com.apple.siriknowledged",
 	"com.apple.modelcatalogd",
@@ -214,7 +213,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
-	"com.apple.mobileassetd",
 	"com.apple.analyticsd",
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
@@ -298,6 +296,12 @@ var launchdDisabledLabels = []string{
 //	com.apple.jetpackassetd: the App Store's. It looks up com.apple.xpc.amsaccountsd as it
 //	opens, and with these disabled the lookup fails ("No such process") and the store shows
 //	only that it cannot connect (issue #804). They start only when asked for.
+//	com.apple.duetexpertd: Settings' and the Lock Screen's wallpaper gallery (Add New
+//	Wallpaper) is the poster suggestions it serves: with the daemon gone the gallery waits on
+//	its spinner for good (issue #847).
+//	com.apple.mobileassetd: duetexpertd has it make the data vault of its
+//	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
+//	mobileassetd duetexpertd ends on a breakpoint each time it starts.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -319,6 +323,8 @@ var launchdReenabledLabels = []string{
 	"com.apple.appstored",
 	"com.apple.itunesstored",
 	"com.apple.jetpackassetd",
+	"com.apple.duetexpertd",
+	"com.apple.mobileassetd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -671,13 +677,17 @@ func jobCmd(args []string) error {
 		usage()
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
-	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, and the
-	// login background and password hint for older roots.
+	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, the DNS bridge
+	// job (after cache repairs, which may re-prune launchd from .orig), and the login
+	// background and password hint for older roots.
 	if isMac(*root) {
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
 		if err := refreshMacCachePatches(*root); err != nil {
+			return err
+		}
+		if err := ensureMacDNSJob(*root); err != nil {
 			return err
 		}
 		if err := preferMacLoginJPEG(*root); err != nil {

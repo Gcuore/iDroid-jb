@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -13,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -175,6 +177,7 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),
 		service("IOUserServer", "IOUserServer", base, nil, id),
+		batteryService(id),
 	}
 
 	// APFS storage hierarchy for macOS (System sealed + Data RW + Preboot + VM + iSC).
@@ -841,6 +844,115 @@ func refreshMacLaunchd(root string) error {
 	return applyMacLaunchdPruning(root)
 }
 
+// ensureMacDNSJob registers dev.idroid.dns in macOS's launchd cache and LaunchDaemons
+// directory when /usr/libexec/idroid-dns is installed, taking com.apple.dnssd.service
+// over from mDNSResponder (mirroring ownJobs on iOS). Removing the binary restores
+// mDNSResponder's service cleanly.
+func ensureMacDNSJob(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	const service = "com.apple.dnssd.service"
+	dnsPlistPath := filepath.Join(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist")
+	mdnsPlistPath := filepath.Join(root, "System/Library/LaunchDaemons/com.apple.mDNSResponder.plist")
+
+	_, binErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	if binErr != nil && !os.IsNotExist(binErr) {
+		return binErr
+	}
+	_, plistErr := os.Stat(dnsPlistPath)
+	if plistErr != nil && !os.IsNotExist(plistErr) {
+		return plistErr
+	}
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	// Fast path: when neither the binary nor its daemon plist exists and launchd.plist
+	// does not reference dev.idroid.dns, leave launchd.plist untouched.
+	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+		return nil
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	if lds == nil {
+		return nil
+	}
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
+	if services == nil {
+		return nil
+	}
+
+	changed := false
+	installed := false
+	if binErr == nil {
+		installed = true
+		job := map[string]any{
+			"Label":            "dev.idroid.dns",
+			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+			"UserName":         "root",
+			"MachServices":     map[string]any{service: true},
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
+		}
+		if services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job) || plistErr != nil {
+			delete(services, service)
+			lds[dnsJobKey] = job
+			changed = true
+		}
+	} else {
+		if lds[dnsJobKey] != nil || services[service] == nil || plistErr == nil {
+			delete(lds, dnsJobKey)
+			services[service] = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return err
+	}
+	_ = os.Chmod(cachePath, 0o444)
+
+	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
+	if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
+		if b, err := plist.Marshal(mdns, plist.XMLFormat); err == nil {
+			if err := writeFileAtomic(mdnsPlistPath, b); err != nil {
+				return err
+			}
+			_ = os.Chmod(mdnsPlistPath, 0o444)
+		}
+		if installed {
+			b, err := plist.Marshal(lds[dnsJobKey], plist.XMLFormat)
+			if err != nil {
+				return err
+			}
+			if err := writeFileAtomic(dnsPlistPath, b); err != nil {
+				return err
+			}
+			_ = os.Chmod(dnsPlistPath, 0o444)
+		} else {
+			if err := os.Remove(dnsPlistPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // pruneMacLaunchd trims hardware- and cloud-only Apple daemons from the offline system
 // image's launchd cache and LaunchDaemons/LaunchAgents directories so boot stays responsive.
 func pruneMacLaunchd(root string) error {
@@ -1343,9 +1455,9 @@ func prepareMacOSData(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
-	// 1. Seed Data volume templates (/private, /Library, /Users) from SSV.
+	// 1. Seed Data volume templates (/Applications, /private, /Library, /Users) from SSV.
 	tmpl := filepath.Join(root, "System/Library/Templates/Data")
-	for _, sub := range []string{"private", "Library", "Users"} {
+	for _, sub := range []string{"Applications", "private", "Library", "Users"} {
 		src := filepath.Join(tmpl, sub)
 		if info, err := os.Stat(src); err == nil && info.IsDir() {
 			if err := copyTreeIfMissing(src, filepath.Join(root, sub)); err != nil {
@@ -1359,6 +1471,7 @@ func prepareMacOSData(root string) error {
 		".resolve",
 		"System/Volumes/Data",
 		"System/Volumes/Preboot/Cryptexes/OS",
+		"System/Volumes/Preboot/Cryptexes/App",
 		"System/Volumes/VM",
 		"System/Library/Caches/idroid",
 		"System/Library/LaunchAgents",
@@ -1390,8 +1503,14 @@ func prepareMacOSData(root string) error {
 			return err
 		}
 	}
-	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged.
-	for _, d := range []string{"", ".resolve", "System", "System/Library", "System/Library/xpc", "Library", "private", "private/var", "private/var/db", "Users"} {
+	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged,
+	// and non-root users need execute permission on Preboot/Cryptexes to launch Safari and WebKit.
+	for _, d := range []string{
+		"", ".resolve", "System", "System/Library", "System/Library/xpc",
+		"System/Volumes", "System/Volumes/Preboot", "System/Volumes/Preboot/Cryptexes",
+		"System/Volumes/Preboot/Cryptexes/OS", "System/Volumes/Preboot/Cryptexes/App",
+		"Library", "private", "private/var", "private/var/db", "Users",
+	} {
 		_ = os.Chmod(filepath.Join(root, d), 0o755)
 	}
 	for _, d := range []string{"private/tmp", "private/var/tmp"} {
@@ -1527,6 +1646,7 @@ func prepareMacOSData(root string) error {
 	}
 
 	dockApps := [][2]string{
+		{"Safari", "file:///Applications/Safari.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
 		{"Calculator", "file:///System/Applications/Calculator.app"},
