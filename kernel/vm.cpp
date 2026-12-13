@@ -27,6 +27,7 @@ uint64_t g_bits[kMaxPages / 64];  // 1 = used
 std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
+std::atomic<uint64_t> g_used_pages{0};  // total 1-bits in g_bits (includes nesting range)
 
 constexpr int kMaxRoRanges = 256;
 Range g_ro_ranges[kMaxRoRanges];
@@ -70,7 +71,13 @@ bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
 }
 
 struct Guard {
-  Guard() { while (g_lock.test_and_set(std::memory_order_acquire)) {} }
+  Guard() {
+    while (g_lock.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
+    }
+  }
   ~Guard() { g_lock.clear(std::memory_order_release); }
 };
 
@@ -104,25 +111,43 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
   if (!n) return;
   uint64_t end = p + n;
   uint64_t w = p >> 6, w_end = end >> 6;
+  uint64_t delta = 0;
+  auto apply = [&](uint64_t idx, uint64_t mask) {
+    uint64_t old = g_bits[idx];
+    if (v) {
+      uint64_t added = mask & ~old;
+      if (added) {
+        g_bits[idx] = old | mask;
+        delta += static_cast<uint64_t>(__builtin_popcountll(added));
+      }
+    } else {
+      uint64_t removed = mask & old;
+      if (removed) {
+        g_bits[idx] = old & ~mask;
+        delta += static_cast<uint64_t>(__builtin_popcountll(removed));
+      }
+    }
+  };
   if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    if (v) { if ((g_bits[w] & mask) != mask) g_bits[w] |= mask; }
-    else { if (g_bits[w] & mask) g_bits[w] &= ~mask; }
-    return;
+    apply(w, ((1ull << (end - p)) - 1) << (p & 63));
+  } else {
+    if (p & 63) {
+      apply(w, ~0ull << (p & 63));
+      ++w;
+    }
+    const uint64_t fill = v ? ~0ull : 0ull;
+    for (; w < w_end; ++w) {
+      uint64_t old = g_bits[w];
+      if (old != fill) {
+        g_bits[w] = fill;
+        delta += static_cast<uint64_t>(__builtin_popcountll(v ? ~old : old));
+      }
+    }
+    if (end & 63) apply(w_end, (1ull << (end & 63)) - 1);
   }
-  if (p & 63) {
-    uint64_t mask = ~0ull << (p & 63);
-    if (v) { if ((g_bits[w] & mask) != mask) g_bits[w] |= mask; }
-    else { if (g_bits[w] & mask) g_bits[w] &= ~mask; }
-    ++w;
-  }
-  const uint64_t fill = v ? ~0ull : 0ull;
-  for (; w < w_end; ++w)
-    if (g_bits[w] != fill) g_bits[w] = fill;
-  if (end & 63) {
-    uint64_t mask = (1ull << (end & 63)) - 1;
-    if (v) { if ((g_bits[w_end] & mask) != mask) g_bits[w_end] |= mask; }
-    else { if (g_bits[w_end] & mask) g_bits[w_end] &= ~mask; }
+  if (delta) {
+    if (v) g_used_pages.fetch_add(delta, std::memory_order_relaxed);
+    else g_used_pages.fetch_sub(delta, std::memory_order_relaxed);
   }
 }
 
@@ -224,6 +249,12 @@ bool is_free(uint64_t addr, uint64_t len) {
   Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
+}
+
+uint64_t mapped_bytes() {
+  constexpr uint64_t kNestingPages = (kNestingEnd - kNestingStart) / kPage;
+  uint64_t used = g_used_pages.load(std::memory_order_relaxed);
+  return (used > kNestingPages ? used - kNestingPages : 0) * kPage;
 }
 
 uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {

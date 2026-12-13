@@ -9,6 +9,7 @@
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -1258,31 +1260,102 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
-  bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
+  bool policy = false;       // advisory int Darwin options: set is accepted, get answers 0
+  bool uuid_policy = false;  // NECP / delegation uuid_t (16-byte) options
+  bool bytes_policy = false; // variable-length NECP attributes option
   bool is_timeval = false;
+  bool is_linger_ticks = false;  // Darwin SO_LINGER (0x80): 1/100 s ticks <-> Linux seconds
+  bool is_linger_sec = false;    // Darwin SO_LINGER_SEC (0x1080): seconds
+  unsigned long ioctl_q = 0;  // FIONREAD / TIOCOUTQ for SO_NREAD / SO_NWRITE
   if (level == 0xffff) {
+    // Darwin SOL_SOCKET option numbers (XNU bsd/sys/socket.h & bsd/sys/socket_private.h).
+    constexpr int kSoReuseAddr = 0x0004;
+    constexpr int kSoKeepAlive = 0x0008;
+    constexpr int kSoBroadcast = 0x0020;
+    constexpr int kSoLinger = 0x0080;
+    constexpr int kSoOobInline = 0x0100;
+    constexpr int kSoReusePort = 0x0200;
+    constexpr int kSoSndBuf = 0x1001;
+    constexpr int kSoRcvBuf = 0x1002;
+    constexpr int kSoSndLowat = 0x1003;
+    constexpr int kSoRcvLowat = 0x1004;
+    constexpr int kSoSndTimeo = 0x1005;
+    constexpr int kSoRcvTimeo = 0x1006;
+    constexpr int kSoError = 0x1007;
+    constexpr int kSoType = 0x1008;
+    constexpr int kSoNread = 0x1020;
+    constexpr int kSoNoSigPipe = 0x1022;
+    constexpr int kSoNoAddrErr = 0x1023;
+    constexpr int kSoNwrite = 0x1024;
+    constexpr int kSoLingerSec = 0x1080;
+    constexpr int kSoRestrictions = 0x1081;
+    constexpr int kSoTrafficClass = 0x1086;
+    constexpr int kSoRecvTrafficClass = 0x1087;
+    constexpr int kSoOpportunistic = 0x1102;
+    constexpr int kSoRecvAnyIf = 0x1104;
+    constexpr int kSoTrafficMgtBackground = 0x1105;
+    constexpr int kSoDelegated = 0x1107;
+    constexpr int kSoDelegatedUuid = 0x1108;
+    constexpr int kSoNecpAttributes = 0x1109;
+    constexpr int kSoNecpClientUuid = 0x1111;
+    constexpr int kSoExtBkIdle = 0x1114;
+    constexpr int kSoNetServiceType = 0x1116;
+    constexpr int kSoNetSvcMarkingLevel = 0x1119;
+    constexpr int kSoNecpListenUuid = 0x1120;
+    constexpr int kSoNoWakeFromSleep = 0x10000;
+    constexpr int kSoNoApnFallbk = 0x20000;
     level = SOL_SOCKET;
     switch (opt) {
-      case 4: opt = SO_REUSEADDR; break;
-      case 8: opt = SO_KEEPALIVE; break;
-      case 0x20: opt = SO_BROADCAST; break;
-      case 0x200: opt = SO_REUSEPORT; break;
-      case 0x1001: opt = SO_SNDBUF; break;
-      case 0x1002: opt = SO_RCVBUF; break;
-      case 0x1005: opt = SO_SNDTIMEO; is_timeval = true; break;
-      case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
-      case 0x1007: opt = SO_ERROR; break;
-      case 0x1008: opt = SO_TYPE; break;
-      case 0x1022:
+      case kSoReuseAddr: opt = SO_REUSEADDR; break;
+      case kSoKeepAlive: opt = SO_KEEPALIVE; break;
+      case kSoBroadcast: opt = SO_BROADCAST; break;
+      case kSoLinger: opt = SO_LINGER; is_linger_ticks = true; break;
+      case kSoLingerSec: opt = SO_LINGER; is_linger_sec = true; break;
+      case kSoOobInline: opt = SO_OOBINLINE; break;
+      case kSoReusePort: opt = SO_REUSEPORT; break;
+      case kSoSndBuf: opt = SO_SNDBUF; break;
+      case kSoRcvBuf: opt = SO_RCVBUF; break;
+      case kSoSndLowat: opt = SO_SNDLOWAT; break;
+      case kSoRcvLowat: opt = SO_RCVLOWAT; break;
+      case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
+      case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
+      case kSoError: opt = SO_ERROR; break;
+      case kSoType: opt = SO_TYPE; break;
+      case kSoNread:
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        ioctl_q = FIONREAD;
+        break;
+      case kSoNoSigPipe:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
         break;
-      // SO_RESTRICTIONS (interfaces a socket may not use) and SO_OPPORTUNISTIC (traffic
-      // that yields to others): Darwin's network policy, which the one interface here has
-      // nothing to apply to. lockdownd closes its listener where SO_RESTRICTIONS fails.
-      case 0x1081: case 0x1102:
+      case kSoNwrite:
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        ioctl_q = TIOCOUTQ;
+        break;
+      case kSoNoAddrErr:
+      case kSoRestrictions:
+      case kSoTrafficClass:
+      case kSoRecvTrafficClass:
+      case kSoOpportunistic:
+      case kSoRecvAnyIf:
+      case kSoTrafficMgtBackground:
+      case kSoDelegated:
+      case kSoExtBkIdle:
+      case kSoNetServiceType:
+      case kSoNetSvcMarkingLevel:
+      case kSoNoWakeFromSleep:
+      case kSoNoApnFallbk:
         if (!get) return Sys::ok();
         policy = true;
+        break;
+      case kSoDelegatedUuid:
+      case kSoNecpClientUuid:
+      case kSoNecpListenUuid:
+        uuid_policy = true;
+        break;
+      case kSoNecpAttributes:
+        bytes_policy = true;
         break;
       default: return Sys::fail(d::ENOPROTOOPT_);
     }
@@ -1294,6 +1367,60 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     opt = IPV6_V6ONLY;
   } else if (!out_if) {
     return Sys::fail(d::ENOPROTOOPT_);
+  }
+  if (is_linger_ticks || is_linger_sec) {
+    if (!get) {
+      if (a[4] != sizeof(linger)) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], sizeof(linger))) return Sys::fail(d::EFAULT_);
+      linger l{};
+      memcpy(&l, gp<void>(a[3]), sizeof l);
+      if (l.l_onoff) {
+        if (l.l_linger < 0) return Sys::fail(d::EINVAL_);
+        if (is_linger_ticks && l.l_linger > 0) {
+          l.l_linger = (l.l_linger / 100) + ((l.l_linger % 100) ? 1 : 0);
+        }
+      } else {
+        l.l_linger = 0;
+      }
+      return host(setsockopt(fd, level, opt, &l, sizeof l));
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < sizeof(linger)) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], sizeof(linger))) return Sys::fail(d::EFAULT_);
+    linger l{};
+    socklen_t llen = sizeof l;
+    if (getsockopt(fd, level, opt, &l, &llen) < 0) return Sys::fail(d::err(errno));
+    if (is_linger_ticks && l.l_linger > 0) {
+      l.l_linger = l.l_linger > INT_MAX / 100 ? INT_MAX : l.l_linger * 100;
+    }
+    memcpy(gp<void>(a[3]), &l, sizeof l);
+    *len = sizeof l;
+    return Sys::ok();
+  }
+  if (uuid_policy) {
+    constexpr socklen_t kUuidSize = 16;
+    if (!get) {
+      if (a[4] != kUuidSize) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[3], kUuidSize)) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    auto* len = gp<socklen_t>(a[4]);
+    if (*len < kUuidSize) return Sys::fail(d::EINVAL_);
+    if (!vm::range_in_guest(a[3], kUuidSize)) return Sys::fail(d::EFAULT_);
+    memset(gp<void>(a[3]), 0, kUuidSize);
+    *len = kUuidSize;
+    return Sys::ok();
+  }
+  if (bytes_policy) {
+    if (!get) {
+      if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    *gp<socklen_t>(a[4]) = 0;
+    return Sys::ok();
   }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
   struct DarwinTimeval { int64_t sec; int32_t usec; int32_t pad; };
@@ -1325,12 +1452,14 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (out_if || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (out_if || nosigpipe || policy || ioctl_q || (level == SOL_SOCKET && opt == SO_ERROR)) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
     *len = sizeof value;
-    if (nosigpipe) {
+    if (ioctl_q) {
+      if (ioctl(fd, ioctl_q, &value) < 0) return Sys::fail(d::err(errno));
+    } else if (nosigpipe) {
       value = 1;
     } else if (policy) {
       value = 0;
