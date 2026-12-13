@@ -210,10 +210,11 @@ int main(int argc, char** argv) {
   battery::init();  // before the first fork: every guest process reads the same report
   {
     const auto& id = identity::get();
-    logf("ikernel: boot %s (%s, %s %s) panel %ux%u@%uppi refresh %dHz gpu %s prog %s",
+    const auto& sb = identity::smbios();
+    logf("ikernel: boot %s (%s, %s %s) panel %ux%u@%uppi refresh %dHz gpu %s serial %s uuid %s prog %s",
          id.machine, id.board, id.os_version, id.os_build,
          id.panel_width, id.panel_height, id.panel_ppi, hostlink::g_refresh_hz,
-         gpu_host ? "host" : (gpu_record ? "record" : "cpu"), program);
+         gpu_host ? "host" : (gpu_record ? "record" : "cpu"), sb.serial, sb.uuid_str, program);
   }
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())

@@ -21,12 +21,33 @@ struct Identity {
   uint32_t panel_width = 1170, panel_height = 2532, panel_ppi = 460;
 };
 
+// Per-device hardware identity (SMBIOS / DeviceTree / MAC / UUID / ECID), generated once
+// with CSPRNG and persisted at /private/var/idroid/smbios.conf so every installation has a
+// unique, internally consistent Apple hardware identity across IOKit, sysctl, gethostuuid,
+// and BSD network interfaces. Users may also customize /private/var/idroid/smbios.conf.
+struct Smbios {
+  char serial[24] = {};             // 12-char Apple serial (IOPlatformSerialNumber / serial-number)
+  char mlb[32] = {};                // 17-char MLB serial (mlb-serial-number)
+  char uuid_str[40] = {};           // uppercase UUIDv4 (IOPlatformUUID / kern.uuid)
+  uint8_t uuid_bytes[16] = {};      // raw UUID bytes (gethostuuid)
+  char boot_session_uuid[40] = {};  // per-boot random UUIDv4 (kern.bootsessionuuid)
+  uint64_t ecid = 0;                // unique-chip-id (ECID)
+  uint8_t mac_wifi[6] = {};         // en0 / mac-address-wifi0 (globally administered unicast)
+  uint8_t mac_bt[6] = {};           // mac-address-bluetooth0
+  uint8_t mac_eth[6] = {};          // mac-address-ethernet0
+  char model_number[16] = {};       // model-number (e.g. MNXP3, MK7M3, MPUX3)
+  char regulatory_model[16] = {};   // regulatory-model-number (e.g. A2436, A2567, A2649)
+  char region_info[16] = {};        // region-info (e.g. LL/A)
+};
+
 // Optional phone display for this boot. The dimensions are backing pixels.
 bool configure_display(const char* spec);
 unsigned display_scale();
 
 // Read once a process, from the root set at start.
 const Identity& get();
+// Persistent per-device SMBIOS identity (initialized before fork in PID 1).
+const Smbios& smbios();
 // Whether the root is a phone's (the firmware iDroid was made for), a watch's, or a Mac's.
 bool phone();
 bool watch();

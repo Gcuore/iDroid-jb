@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v16\n"
+const launchdPruneVersion = "p1-2-v17\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -158,20 +158,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
-	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
-	"com.apple.cloudd",
-	"com.apple.apsd",
-	"com.apple.syncdefaultsd",
+	// Store / TV / Books / GameCenter / Wallet / Finance.
+	// Note: iCloud / Apple Account daemons (akd, adid, appleaccountd, appleidsetupd,
+	// cdpd, apsd, cloudd, syncdefaultsd, ind, followupd, devicecheckd) are kept on-demand
+	// (with RunAtLoad/KeepAlive/LaunchEvents stripped) so Apple Account / iCloud sign-in works.
 	"com.apple.backupd",
-	"com.apple.appleaccountd",
-	"com.apple.appleidsetupd",
-	"com.apple.akd",
-	"com.apple.cdpd",
-	"com.apple.ind",
-	"com.apple.followupd",
 	"com.apple.ndoagent",
-	"com.apple.devicecheckd",
-	"com.apple.adid",
 	"com.apple.amsengagementd",
 	"com.apple.bookassetd",
 	"com.apple.watchlistd",

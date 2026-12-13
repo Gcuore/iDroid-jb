@@ -253,9 +253,14 @@ var watchAdded = map[string][]kv{
 	"chosen": {{"display-scale", vData(u32(2))}},
 }
 
-// iPad Pro M2 (T8112, @2x 264 ppi): M2 chip-id fill with iPad @2x display scale.
+// iPad Pro M2 (T8112, @2x 264 ppi): M2 chip-id and iPad Pro model fills.
 var ipadProM2Fills = map[string][]byte{
-	"chip-id": u32(0x8112),
+	"serial-number":           []byte("DMQJ6200J620\x00"),
+	"mlb-serial-number":       []byte("DMQ2400000000J620\x00"),
+	"region-info":             []byte("LL/A\x00"),
+	"model-number":            []byte("MNXP3\x00"),
+	"regulatory-model-number": []byte("A2436\x00"),
+	"chip-id":                 u32(0x8112),
 }
 
 // What differs on an iPad (iPad14,1, the iPad mini of the 6th generation, Wi-Fi: the phone's
@@ -563,7 +568,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		compatible, board = c, cstr(c)
 	}
 	platform := &regNode{name: board, class: "AppleARMPE",
-		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
+		chain: []string{"AppleARMPE", "IOPlatformExpertDevice", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
 		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
 			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
 			{"model", vData(model)}, {"compatible", vData(compatible)},

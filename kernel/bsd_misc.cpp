@@ -615,9 +615,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_gethostuuid: {
       // (uuid_t, timespec*): the platform UUID (IOPlatformUUID)
-      static const uint8_t kUuid[16] = {0x6B, 0x0E, 0x3C, 0x9A, 0x1D, 0x27, 0x4F, 0x2A,
-                                        0x9C, 0x11, 0xD2, 0x7A, 0x00, 0x00, 0x00, 0x01};
-      memcpy(gp<uint8_t>(a[0]), kUuid, 16);
+      memcpy(gp<uint8_t>(a[0]), identity::smbios().uuid_bytes, 16);
       *out = Sys::ok();
       return true;
     }

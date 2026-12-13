@@ -499,14 +499,98 @@ void add_virtual_services() {
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
+
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  auto data_cstr = [](const char* s) {
+    Value v;
+    v.t = Value::kData;
+    v.s.assign(s, strlen(s) + 1);
+    return v;
+  };
+  auto data_bytes = [](const void* p, size_t n) {
+    Value v;
+    v.t = Value::kData;
+    v.s.assign(reinterpret_cast<const char*>(p), n);
+    return v;
+  };
+  auto set_prop = [](Node& node, const char* key, Value val) {
+    node.props.t = Value::kDict;
+    for (auto& kv : node.props.dict) {
+      if (kv.first == key) {
+        kv.second = std::move(val);
+        return;
+      }
+    }
+    node.props.dict.emplace_back(key, std::move(val));
+  };
+
+  // Ensure AppleARMPE conforms to IOPlatformExpertDevice so akd, apsd, Security, and
+  // MobileGestalt matching IOServiceMatching("IOPlatformExpertDevice") find it.
+  {
+    auto& ch = g_nodes[platform].chain;
+    bool has_ped = false;
+    for (const auto& c : ch) if (c == "IOPlatformExpertDevice") { has_ped = true; break; }
+    if (!has_ped) ch.insert(ch.begin() + (ch.empty() ? 0 : 1), "IOPlatformExpertDevice");
+  }
+
+  // Overlay persistent per-device SMBIOS / DeviceTree identity across AppleARMPE and
+  // IODeviceTree so every installation has a unique, internally consistent serial, MLB,
+  // ECID, UUID, and MAC address matching sysctl, gethostuuid(), and en0.
+  const auto& sb = identity::smbios();
+  set_prop(g_nodes[platform], "IOPlatformSerialNumber", str(sb.serial));
+  set_prop(g_nodes[platform], "IOPlatformUUID", str(sb.uuid_str));
+  if (g_dt_root >= 0) {
+    set_prop(g_nodes[g_dt_root], "serial-number", data_cstr(sb.serial));
+    set_prop(g_nodes[g_dt_root], "mlb-serial-number", data_cstr(sb.mlb));
+    set_prop(g_nodes[g_dt_root], "model-number", data_cstr(sb.model_number));
+    set_prop(g_nodes[g_dt_root], "regulatory-model-number", data_cstr(sb.regulatory_model));
+    set_prop(g_nodes[g_dt_root], "region-info", data_cstr(sb.region_info));
+    for (size_t i = 0; i < g_nodes.size(); ++i) {
+      if ((g_nodes[i].planes & 2) && g_nodes[i].name == "chosen") {
+        set_prop(g_nodes[i], "unique-chip-id", data_bytes(&sb.ecid, sizeof sb.ecid));
+        set_prop(g_nodes[i], "mac-address-wifi0", data_bytes(sb.mac_wifi, 6));
+        set_prop(g_nodes[i], "mac-address-bluetooth0", data_bytes(sb.mac_bt, 6));
+        set_prop(g_nodes[i], "mac-address-ethernet0", data_bytes(sb.mac_eth, 6));
+        set_prop(g_nodes[i], "local-mac-address", data_bytes(sb.mac_wifi, 6));
+        break;
+      }
+    }
+  }
+
   auto publish = [&](Node n) {
     n.id = ++top;
-    n.planes = 1;
+    if (!n.planes) n.planes = 1;
     n.props.t = Value::kDict;
     n.parent = platform;
     g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
     g_nodes.push_back(std::move(n));
   };
+
+  // Publish IODTNVRAM ("options") so apsd, akd, and MobileGestalt NVRAM lookups/writes succeed.
+  bool have_nvram = false;
+  for (const auto& nd : g_nodes) {
+    if (nd.cls == "IODTNVRAM") { have_nvram = true; break; }
+  }
+  if (!have_nvram) {
+    Node nv;
+    nv.name = "options";
+    nv.cls = "IODTNVRAM";
+    nv.chain = {"IODTNVRAM", "IONVRAMController", "IOService", "IORegistryEntry", "OSObject"};
+    nv.planes = 3;  // IOService + IODeviceTree
+    nv.props.t = Value::kDict;
+    nv.props.dict = {{"auto-boot", data_cstr("true")},
+                     {"boot-args", data_cstr("")},
+                     {"7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args", data_cstr("")}};
+    nv.id = ++top;
+    nv.parent = platform;
+    g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(nv));
+  }
 
   Node hid;
   hid.name = hid.cls = "IOHIDResource";
@@ -522,12 +606,6 @@ void add_virtual_services() {
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
-  auto str = [](const char* s) {
-    Value v;
-    v.t = Value::kString;
-    v.s = s;
-    return v;
-  };
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -605,7 +683,7 @@ void add_network_stack() {
     // IOService parents: interface (IOEthernetInterface "en0") -> controller
     // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
     // so launchd does not spawn wifid (which hangs clients when no Wi-Fi hardware exists).
-    static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+    const uint8_t* en0_mac = identity::smbios().mac_wifi;
     int bus_idx = static_cast<int>(g_nodes.size());
     Node bus;
     bus.name = "idroid-net";
@@ -628,7 +706,7 @@ void add_network_stack() {
     ctl.props.t = Value::kDict;
     ctl.props.dict = {{"IOClass", str("IOEthernetController")},
                       {"IOProviderClass", str("IOService")},
-                      {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)},
+                      {"IOMACAddress", bytes(en0_mac, 6)},
                       {"IOBuiltin", flag(true)}};
     ctl.parent = bus_idx;
     g_nodes[bus_idx].children.push_back(ctl_idx);
@@ -650,7 +728,7 @@ void add_network_stack() {
                         {"IOInterfaceType", num(6)},
                         {"IOBuiltin", flag(true)},
                         {"IOPrimaryInterface", flag(true)},
-                        {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)}};
+                        {"IOMACAddress", bytes(en0_mac, 6)}};
     iface.parent = ctl_idx;
     g_nodes[ctl_idx].children.push_back(if_idx);
     g_nodes.push_back(std::move(iface));
@@ -2912,7 +2990,31 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const int n = rq.id == 2828 ? node
                       : (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size()) ? g_conns[rq.kobj_data].node
                                                                                     : -1;
-        if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) motion_properties(n, rq);
+        if (n >= 0 && conforms(g_nodes[n], "IOHIDEventService")) {
+          motion_properties(n, rq);
+        } else if (n >= 0 && g_nodes[n].cls == "IODTNVRAM") {
+          uint32_t count = 0;
+          if (rq.bits & 0x80000000u) memcpy(&count, rq.body, 4);
+          if (count && rq.size >= 24 + 4 + 16 && rq.body[4 + 11] == 1) {
+            uint64_t addr = 0;
+            uint32_t size = 0;
+            memcpy(&addr, rq.body + 4, 8);
+            memcpy(&size, rq.body + 4 + 12, 4);
+            Value v;
+            if (vm::range_in_guest(addr, size) &&
+                parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v) &&
+                v.t == Value::kDict) {
+              for (const auto& kv : v.dict) {
+                if (kv.first == "IONVRAM-SYNCNOW-PROPERTY") continue;
+                bool updated = false;
+                for (auto& ex : g_nodes[n].props.dict) {
+                  if (ex.first == kv.first) { ex.second = kv.second; updated = true; break; }
+                }
+                if (!updated) g_nodes[n].props.dict.push_back(kv);
+              }
+            }
+          }
+        }
         out.u32(0);  // result
       }
       return true;
