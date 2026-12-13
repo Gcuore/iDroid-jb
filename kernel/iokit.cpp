@@ -542,14 +542,35 @@ void add_virtual_services() {
   // IODeviceTree so every installation has a unique, internally consistent serial, MLB,
   // ECID, UUID, and MAC address matching sysctl, gethostuuid(), and en0.
   const auto& sb = identity::smbios();
+  const auto& id = identity::get();
+  const char* plat_name = "t8110";
+  if (strcmp(id.machine, "iPad14,5") == 0 || strcmp(id.machine, "iPad14,6") == 0 ||
+      strcmp(id.machine, "iPad14,3") == 0 || strcmp(id.machine, "iPad14,4") == 0) {
+    plat_name = "t8112";
+  } else if (strncmp(id.machine, "Mac", 3) == 0) {
+    plat_name = "t8103";
+  } else if (strncmp(id.machine, "Watch", 5) == 0) {
+    plat_name = "t8301";
+  }
   set_prop(g_nodes[platform], "IOPlatformSerialNumber", str(sb.serial));
   set_prop(g_nodes[platform], "IOPlatformUUID", str(sb.uuid_str));
+  set_prop(g_nodes[platform], "serial-number", data_cstr(sb.serial));
+  set_prop(g_nodes[platform], "mlb-serial-number", data_cstr(sb.mlb));
+  set_prop(g_nodes[platform], "model-number", data_cstr(sb.model_number));
+  set_prop(g_nodes[platform], "regulatory-model-number", data_cstr(sb.regulatory_model));
+  set_prop(g_nodes[platform], "region-info", data_cstr(sb.region_info));
+  if (!g_nodes[platform].props.get("platform-name")) {
+    set_prop(g_nodes[platform], "platform-name", data_cstr(plat_name));
+  }
   if (g_dt_root >= 0) {
     set_prop(g_nodes[g_dt_root], "serial-number", data_cstr(sb.serial));
     set_prop(g_nodes[g_dt_root], "mlb-serial-number", data_cstr(sb.mlb));
     set_prop(g_nodes[g_dt_root], "model-number", data_cstr(sb.model_number));
     set_prop(g_nodes[g_dt_root], "regulatory-model-number", data_cstr(sb.regulatory_model));
     set_prop(g_nodes[g_dt_root], "region-info", data_cstr(sb.region_info));
+    if (!g_nodes[g_dt_root].props.get("platform-name")) {
+      set_prop(g_nodes[g_dt_root], "platform-name", data_cstr(plat_name));
+    }
     for (size_t i = 0; i < g_nodes.size(); ++i) {
       if ((g_nodes[i].planes & 2) && g_nodes[i].name == "chosen") {
         set_prop(g_nodes[i], "unique-chip-id", data_bytes(&sb.ecid, sizeof sb.ecid));
@@ -557,6 +578,10 @@ void add_virtual_services() {
         set_prop(g_nodes[i], "mac-address-bluetooth0", data_bytes(sb.mac_bt, 6));
         set_prop(g_nodes[i], "mac-address-ethernet0", data_bytes(sb.mac_eth, 6));
         set_prop(g_nodes[i], "local-mac-address", data_bytes(sb.mac_wifi, 6));
+        if (!g_nodes[i].props.get("software-behavior")) {
+          uint8_t sb_mask[16] = {0x01};
+          set_prop(g_nodes[i], "software-behavior", data_bytes(sb_mask, sizeof sb_mask));
+        }
         break;
       }
     }
@@ -596,6 +621,19 @@ void add_virtual_services() {
   hid.name = hid.cls = "IOHIDResource";
   hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
   publish(std::move(hid));
+
+  // Publish com_apple_driver_FairPlayIOKit so adid can open its user client and we can
+  // service/observe its device-identity requests.
+  bool have_fp = false;
+  for (const auto& nd : g_nodes) {
+    if (nd.cls == "com_apple_driver_FairPlayIOKit") { have_fp = true; break; }
+  }
+  if (!have_fp) {
+    Node fp;
+    fp.name = fp.cls = "com_apple_driver_FairPlayIOKit";
+    fp.chain = {"com_apple_driver_FairPlayIOKit", "IOService", "IORegistryEntry", "OSObject"};
+    publish(std::move(fp));
+  }
 
   if (identity::mac()) {
     Node disk;
@@ -1037,7 +1075,95 @@ void read_battery(Value& props) {
   if (r.cycles >= 0) set(data, "CycleCount", r.cycles);
 }
 
+// Persistent NVRAM backing file so writes from one daemon (e.g. apsd, akd) are visible to
+// other processes and survive reboots.
+timespec g_nvram_mtime{};
+
+std::string nvram_path() {
+  char hbuf[4096];
+  if (!path::translate("/private/var/idroid/nvram.conf", hbuf, sizeof hbuf)) return {};
+  return hbuf;
+}
+
+void nvram_reload_if_changed(Node& nv) {
+  std::string p = nvram_path();
+  if (p.empty()) return;
+  struct stat st{};
+  if (stat(p.c_str(), &st) != 0) return;
+  if (st.st_mtim.tv_sec == g_nvram_mtime.tv_sec && st.st_mtim.tv_nsec == g_nvram_mtime.tv_nsec)
+    return;
+  g_nvram_mtime = st.st_mtim;
+  FILE* f = fopen(p.c_str(), "r");
+  if (!f) return;
+  char line[8192];
+  while (fgets(line, sizeof line, f)) {
+    size_t n = strlen(line);
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    char* eq = strchr(line, '=');
+    if (!eq || eq == line || !eq[1] || eq[2] != ':') continue;
+    std::string key(line, static_cast<size_t>(eq - line));
+    char kind = eq[1];
+    const char* hex = eq + 3;
+    Value v;
+    if (kind == 'd' || kind == 's') {
+      v.t = kind == 'd' ? Value::kData : Value::kString;
+      size_t hlen = strlen(hex);
+      v.s.reserve(hlen / 2);
+      for (size_t i = 0; i + 1 < hlen; i += 2) {
+        unsigned b = 0;
+        if (sscanf(hex + i, "%2x", &b) == 1) v.s.push_back(static_cast<char>(b));
+      }
+    } else if (kind == 'n') {
+      v.t = Value::kNumber;
+      v.num = strtoull(hex, nullptr, 16);
+    } else if (kind == 'b') {
+      v.t = Value::kBool;
+      v.num = (hex[0] == '1') ? 1 : 0;
+    } else {
+      continue;
+    }
+    bool updated = false;
+    for (auto& ex : nv.props.dict) {
+      if (ex.first == key) { ex.second = std::move(v); updated = true; break; }
+    }
+    if (!updated) nv.props.dict.emplace_back(std::move(key), std::move(v));
+  }
+  fclose(f);
+}
+
+void nvram_save(const Node& nv) {
+  std::string p = nvram_path();
+  if (p.empty()) return;
+  std::string tmp = p + ".tmp";
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) return;
+  FILE* f = fdopen(fd, "w");
+  if (!f) { close(fd); return; }
+  for (const auto& kv : nv.props.dict) {
+    if (kv.first.find('=') != std::string::npos || kv.first.find('\n') != std::string::npos) continue;
+    if (kv.second.t == Value::kData || kv.second.t == Value::kString) {
+      fprintf(f, "%s=%c:", kv.first.c_str(), kv.second.t == Value::kData ? 'd' : 's');
+      for (unsigned char c : kv.second.s) fprintf(f, "%02x", c);
+      fputc('\n', f);
+    } else if (kv.second.t == Value::kNumber) {
+      fprintf(f, "%s=n:%llx\n", kv.first.c_str(), static_cast<unsigned long long>(kv.second.num));
+    } else if (kv.second.t == Value::kBool) {
+      fprintf(f, "%s=b:%d\n", kv.first.c_str(), kv.second.num ? 1 : 0);
+    }
+  }
+  fclose(f);
+  chmod(tmp.c_str(), 0644);
+  if (rename(tmp.c_str(), p.c_str()) == 0) {
+    struct stat st{};
+    if (stat(p.c_str(), &st) == 0) g_nvram_mtime = st.st_mtim;
+  }
+}
+
 const Value& node_properties(int node, Value& snapshot) {
+  if (g_nodes[node].cls == "IODTNVRAM") {
+    nvram_reload_if_changed(g_nodes[node]);
+    return g_nodes[node].props;
+  }
   const Value& props = g_nodes[node].props;
   if (g_nodes[node].cls == "IOBlockStorageDriver") {
     auto& io = proc::transfers();
@@ -2535,7 +2661,7 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
          cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
-         cls == "IOHIDSystem";
+         cls == "IOHIDSystem" || cls == "com_apple_driver_FairPlayIOKit";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -3004,14 +3130,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             if (vm::range_in_guest(addr, size) &&
                 parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v) &&
                 v.t == Value::kDict) {
+              nvram_reload_if_changed(g_nodes[n]);
+              bool dirty = false;
               for (const auto& kv : v.dict) {
                 if (kv.first == "IONVRAM-SYNCNOW-PROPERTY") continue;
+                if (kv.first == "IONVRAM-DELETE-PROPERTY" && kv.second.t == Value::kString) {
+                  auto& d = g_nodes[n].props.dict;
+                  for (auto it = d.begin(); it != d.end(); ++it) {
+                    if (it->first == kv.second.s) { d.erase(it); dirty = true; break; }
+                  }
+                  continue;
+                }
                 bool updated = false;
                 for (auto& ex : g_nodes[n].props.dict) {
-                  if (ex.first == kv.first) { ex.second = kv.second; updated = true; break; }
+                  if (ex.first == kv.first) { ex.second = kv.second; updated = true; dirty = true; break; }
                 }
-                if (!updated) g_nodes[n].props.dict.push_back(kv);
+                if (!updated) { g_nodes[n].props.dict.push_back(kv); dirty = true; }
               }
+              if (dirty) nvram_save(g_nodes[n]);
             }
           }
         }
@@ -3347,6 +3483,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
+      } else if (cls == "com_apple_driver_FairPlayIOKit") {
+        char hex[145] = {};
+        size_t n = inband.size() < 48 ? inband.size() : 48;
+        for (size_t i = 0; i < n; ++i)
+          snprintf(hex + i * 3, 4, "%02x ", static_cast<unsigned char>(inband[i]));
+        logf("ikernel: FairPlayIOKit type=%u sel=%u sc_in=%zu in=%zu sc_out=%u out=%u ool_out=%llu hex=[%s]",
+             cn.type, selector, scalars.size(), inband.size(), scalar_out, inband_out,
+             static_cast<unsigned long long>(ool_out), hex);
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;

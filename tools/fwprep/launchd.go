@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v17\n"
+const launchdPruneVersion = "p1-2-v18\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -317,6 +317,18 @@ var launchdReenabledLabels = []string{
 	"com.apple.jetpackassetd",
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
+	// Apple Account / iCloud sign-in daemons re-enabled on demand.
+	"com.apple.adid",
+	"com.apple.akd",
+	"com.apple.appleaccountd",
+	"com.apple.appleidsetupd",
+	"com.apple.cdpd",
+	"com.apple.apsd",
+	"com.apple.cloudd",
+	"com.apple.syncdefaultsd",
+	"com.apple.ind",
+	"com.apple.followupd",
+	"com.apple.devicecheckd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
