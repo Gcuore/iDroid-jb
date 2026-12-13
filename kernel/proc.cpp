@@ -477,7 +477,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     const bool tweaks_opt_in = g_tweaks_enabled || host_exists("/private/var/idroid/tweaks-enabled");
     const bool is_springboard =
         strcmp(path_buf, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
-    bool sb_safe_mode = false;
+    const bool safe_mode_active =
+        tweaks_opt_in && g && g->sb_tweak_crashes.load(std::memory_order_acquire) >= 2;
     if (tweaks_opt_in && is_springboard && g) {
       const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                  std::chrono::steady_clock::now().time_since_epoch())
@@ -485,7 +486,6 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       g->sb_last_exec_ns.store(now_ns, std::memory_order_release);
       uint32_t crashes = g->sb_tweak_crashes.load(std::memory_order_acquire);
       if (crashes >= 2) {
-        sb_safe_mode = true;
         char culprit[256] = {};
         bool exact = false;
         {
@@ -512,7 +512,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       }
     }
 
-    if (tweaks_opt_in && !safe_mode_env && !sb_safe_mode && is_tweak_target(path_buf) &&
+    if (tweaks_opt_in && !safe_mode_env && !safe_mode_active && is_tweak_target(path_buf) &&
         !host_exists("/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {

@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <linux/futex.h>

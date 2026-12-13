@@ -173,6 +173,13 @@ final class GuestFiles {
                 skipTarPayload(in, size);
                 continue;
             }
+            // On upgrades over an existing user dpkg database, never overwrite already-present
+            // files or symlinks (which may have been upgraded via apt/dpkg); only populate missing
+            // entries. Compatibility shims and giveMeRoot are updated explicitly afterwards.
+            if (preserveUserState && type != '5' && Files.exists(dst.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                skipTarPayload(in, size);
+                continue;
+            }
             boolean isAptOrSileoUserFile = name.equals("etc/apt/sources.list")
                     || name.startsWith("etc/apt/sources.list.d/")
                     || name.startsWith("etc/apt/sileo.list.d/")

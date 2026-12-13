@@ -363,15 +363,47 @@ static NSString* installEntry(NSString* entry, NSString** name, NSSet* blocked, 
   return res;
 }
 
+static NSString* const kJBRegisteredApps = @"/private/var/idroid/jb-apps.plist";
+
+// Ensures Sileo's giveMeRoot helper is our peer-authenticated idroid-pkgclient binary so a
+// Sileo self-update via apt/dpkg cannot overwrite it with the stock setuid binary.
+static void ensureSileoPkgClient(NSString* appPath) {
+  if (!appPath.length) return;
+  NSData* client = [NSData dataWithContentsOfFile:@"/usr/libexec/idroid-pkgclient"];
+  if (!client.length) return;
+  NSString* gmr = [appPath stringByAppendingPathComponent:@"giveMeRoot"];
+  NSData* existing = [NSData dataWithContentsOfFile:gmr];
+  if (existing && [existing isEqualToData:client]) {
+    chmod(gmr.fileSystemRepresentation, 0755);
+    return;
+  }
+  NSString* tmp = [gmr stringByAppendingString:@".new"];
+  if ([client writeToFile:tmp atomically:NO]) {
+    chmod(tmp.fileSystemRepresentation, 0755);
+    if (rename(tmp.fileSystemRepresentation, gmr.fileSystemRepresentation) != 0) {
+      unlink(tmp.fileSystemRepresentation);
+    }
+  }
+}
+
 // Registers Sileo and any other .app bundles installed in /private/var/jb/Applications into
-// MCMAppContainer + LaunchServices so they appear on the Home Screen and launch under iOS 27.
+// MCMAppContainer + LaunchServices so they appear on the Home Screen and launch under iOS 27,
+// and unregisters bundles whose source .app was removed by apt/dpkg.
 static void registerJBApps(void) {
   NSFileManager* fm = NSFileManager.defaultManager;
-  NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:kJBApps error:nil];
-  if (!items.count) return;
+  NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:kJBApps error:nil] ?: @[];
 
   pthread_mutex_lock(&g_install_lock);
+  NSDictionary<NSString*, NSString*>* prevTracked =
+      [NSDictionary dictionaryWithContentsOfFile:kJBRegisteredApps];
+  if (![prevTracked isKindOfClass:NSDictionary.class]) prevTracked = @{};
+  if (!items.count && !prevTracked.count) {
+    pthread_mutex_unlock(&g_install_lock);
+    return;
+  }
+
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+  NSMutableDictionary<NSString*, NSString*>* tracked = [NSMutableDictionary dictionary];
   bool needRebuild = false;
 
   for (NSString* item in items) {
@@ -389,44 +421,108 @@ static void registerJBApps(void) {
       struct stat srcSt;
       if (stat([srcApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &srcSt) != 0) continue;
 
+      const BOOL isSileo = [bundleID isEqualToString:@"org.coolstar.SileoStore"];
+      if (isSileo) ensureSileoPkgClient(srcApp);
+
       NSError* err = nil;
       NSURL* bundle = container(@"MCMAppContainer", bundleID, &err);
       if (!bundle || !container(@"MCMAppDataContainer", bundleID, &err)) {
         NSLog(@"JB app %@: container failed: %@", bundleID, err.localizedDescription);
         continue;
       }
+      tracked[bundleID] = bundle.path;
 
       NSString* dstApp = [bundle.path stringByAppendingPathComponent:item];
       struct stat dstSt;
       bool upToDate = (stat([dstApp stringByAppendingPathComponent:exe].fileSystemRepresentation, &dstSt) == 0 &&
                        dstSt.st_size == srcSt.st_size && dstSt.st_mtime >= srcSt.st_mtime);
-      if (upToDate && [ws applicationIsInstalled:bundleID]) continue;
+      if (upToDate) {
+        if (isSileo) ensureSileoPkgClient(dstApp);
+        if ([ws applicationIsInstalled:bundleID]) continue;
+      }
 
       if (!upToDate) {
-        for (NSString* old in [fm contentsOfDirectoryAtPath:bundle.path error:nil]) {
-          if ([old.pathExtension isEqualToString:@"app"])
-            [fm removeItemAtPath:[bundle.path stringByAppendingPathComponent:old] error:nil];
-        }
-        if (![fm copyItemAtPath:srcApp toPath:dstApp error:&err]) {
+        // Stage and sign into a temporary sibling directory before swapping so a copy or
+        // move failure never destroys the previously working app bundle.
+        NSString* stagingApp = [bundle.path stringByAppendingPathComponent:[item stringByAppendingString:@".staging"]];
+        NSString* backupDir = [bundle.path stringByAppendingPathComponent:@".jb-backup"];
+        [fm removeItemAtPath:stagingApp error:nil];
+        [fm removeItemAtPath:backupDir error:nil];
+
+        if (![fm copyItemAtPath:srcApp toPath:stagingApp error:&err]) {
           NSLog(@"JB app %@: copy failed: %@", bundleID, err.localizedDescription);
+          [fm removeItemAtPath:stagingApp error:nil];
           continue;
         }
-        chmod(dstApp.fileSystemRepresentation, 0755);
+        chmod(stagingApp.fileSystemRepresentation, 0755);
         NSMutableDictionary<NSString*, id>* infoCache = [NSMutableDictionary dictionary];
-        infoCache[dstApp] = info;
+        infoCache[stagingApp] = info;
         unsigned signedCount = 0;
-        for (NSString* rel in [[fm enumeratorAtPath:dstApp] allObjects]) {
+        for (NSString* rel in [[fm enumeratorAtPath:stagingApp] allObjects]) {
           @autoreleasepool {
-            NSString* full = [dstApp stringByAppendingPathComponent:rel];
+            NSString* full = [stagingApp stringByAppendingPathComponent:rel];
             chmod(full.fileSystemRepresentation, 0755);
             if (signBinary(full, infoCache) == ADHOC_SIGN_SIGNED) ++signedCount;
           }
         }
+        if (isSileo) ensureSileoPkgClient(stagingApp);
+
+        // Move existing .app bundle(s) into backupDir, install stagingApp, and roll back on error.
+        NSMutableArray<NSString*>* backedUp = [NSMutableArray array];
+        BOOL backupOk = YES;
+        for (NSString* old in [fm contentsOfDirectoryAtPath:bundle.path error:nil]) {
+          if (![old.pathExtension isEqualToString:@"app"]) continue;
+          if (!backedUp.count && ![fm createDirectoryAtPath:backupDir withIntermediateDirectories:YES attributes:nil error:&err]) {
+            backupOk = NO;
+            break;
+          }
+          if (![fm moveItemAtPath:[bundle.path stringByAppendingPathComponent:old]
+                           toPath:[backupDir stringByAppendingPathComponent:old] error:&err]) {
+            backupOk = NO;
+            break;
+          }
+          [backedUp addObject:old];
+        }
+        BOOL swapOk = backupOk && [fm moveItemAtPath:stagingApp toPath:dstApp error:&err];
+        if (!swapOk) {
+          NSLog(@"JB app %@: atomic swap failed: %@", bundleID, err.localizedDescription);
+          [fm removeItemAtPath:stagingApp error:nil];
+          for (NSString* old in backedUp) {
+            [fm moveItemAtPath:[backupDir stringByAppendingPathComponent:old]
+                        toPath:[bundle.path stringByAppendingPathComponent:old] error:nil];
+          }
+          [fm removeItemAtPath:backupDir error:nil];
+          continue;
+        }
+        [fm removeItemAtPath:backupDir error:nil];
         if (signedCount > 0) NSLog(@"JB app %@: ad-hoc signed %u Mach-O file(s)", bundleID, signedCount);
       }
       needRebuild = true;
       NSLog(@"JB app %@ staged from %@", bundleID, srcApp);
     }
+  }
+
+  // Remove bundle copies for previously registered /var/jb/Applications apps that were uninstalled.
+  for (NSString* oldID in prevTracked) {
+    if (tracked[oldID]) continue;
+    NSString* oldContainer = prevTracked[oldID];
+    if (![oldContainer isKindOfClass:NSString.class] || !oldContainer.length) continue;
+    BOOL removedAny = NO;
+    for (NSString* entry in [fm contentsOfDirectoryAtPath:oldContainer error:nil]) {
+      if ([entry.pathExtension isEqualToString:@"app"]) {
+        if ([fm removeItemAtPath:[oldContainer stringByAppendingPathComponent:entry] error:nil])
+          removedAny = YES;
+      }
+    }
+    if (removedAny) {
+      needRebuild = true;
+      NSLog(@"JB app %@ removed from %@", oldID, oldContainer);
+    }
+  }
+
+  if (![tracked isEqualToDictionary:prevTracked]) {
+    mkdir("/private/var/idroid", 0755);
+    [tracked writeToFile:kJBRegisteredApps atomically:YES];
   }
 
   if (needRebuild) {
@@ -1057,6 +1153,10 @@ static void handlePkgClient(int cfd) {
       argv[0] = binPath;
       pkgRunAllowedBinary(cfd, binPath, argv);
       argv[0] = orig0;
+      // Preserve our peer-authenticated giveMeRoot client if apt/dpkg updated Sileo.
+      @autoreleasepool {
+        ensureSileoPkgClient(@"/private/var/jb/Applications/Sileo.app");
+      }
       goto done;
     }
   }
