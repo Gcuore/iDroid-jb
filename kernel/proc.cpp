@@ -556,9 +556,34 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       }
     }
 
-    // Inject iDroid's clean-room Anisette v3 bridge into AuthKit's akd so Apple Account /
-    // iCloud sign-in can obtain valid Anisette headers without a physical SEP / FairPlay kext.
-    if (strcmp(path_buf, "/System/Library/PrivateFrameworks/AuthKit.framework/akd") == 0 &&
+    // Inject iDroid's clean-room Anisette v3 bridge into AuthKit's akd (provider mode) and
+    // Apple Account / AuthKitUI / iCloud / Store client processes (lightweight header-alignment
+    // mode) so 2FA (/auth/verify/trusteddevice) and iCloud/App Store requests send matching
+    // X-Mme-Device-Id and X-MMe-Client-Info without a physical SEP / FairPlay kext.
+    auto is_anisette_target = [](const char* p) -> bool {
+      static const char* const kTargets[] = {
+          "/System/Library/PrivateFrameworks/AuthKit.framework/akd",
+          "/Applications/Preferences.app/Preferences",
+          "/Applications/AuthKitUIService.app/AuthKitUIService",
+          "/Applications/AppleIDSetupUIService.app/AppleIDSetupUIService",
+          "/Applications/AccountAuthenticationDialog.app/AccountAuthenticationDialog",
+          "/Applications/AMSUIAuthenticationViewService.app/AMSUIAuthenticationViewService",
+          "/Applications/AppStore.app/AppStore",
+          "/System/Library/Frameworks/Accounts.framework/accountsd",
+          "/usr/libexec/appleaccountd",
+          "/System/Library/PrivateFrameworks/CoreCDP.framework/cdpd",
+          "/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
+          "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
+          "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
+          "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
+          "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd",
+      };
+      for (const char* t : kTargets) {
+        if (strcmp(p, t) == 0) return true;
+      }
+      return false;
+    };
+    if (is_anisette_target(path_buf) &&
         host_exists("/usr/libexec/libidroid-anisette.dylib")) {
       bool anisette_disabled = false;
       char conf_hp[path::kMax];

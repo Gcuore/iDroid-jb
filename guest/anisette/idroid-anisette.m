@@ -19,6 +19,7 @@
 
 static NSString *const kConfPath = @"/private/var/idroid/anisette.conf";
 static NSString *const kStatePath = @"/private/var/idroid/anisette-state.json";
+static NSString *const kMetaPath = @"/private/var/idroid/anisette-meta.json";
 static NSString *const kSmbiosPath = @"/private/var/idroid/smbios.conf";
 static NSString *const kLogPath = @"/private/var/idroid/anisette.log";
 static NSString *const kDefaultServerURL = @"https://ani.sidestore.io";
@@ -27,6 +28,10 @@ static NSLock *gLock = nil;
 static NSURLSession *gInternalSession = nil;
 static NSDictionary<NSString *, NSString *> *gCachedHeaders = nil;
 static NSTimeInterval gCachedAt = 0;
+static NSDictionary<NSString *, NSString *> *gCachedMeta = nil;
+static time_t gCachedMetaMtime = 0;
+static BOOL gIsProvider = NO;
+static NSString *gProcName = nil;
 static BOOL gEnabled = YES;
 static NSString *gServerURL = nil;
 
@@ -39,12 +44,14 @@ static void alog(NSString *fmt, ...) {
   NSDateFormatter *df = [[NSDateFormatter alloc] init];
   df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
   df.dateFormat = @"HH:mm:ss.SSS";
-  NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
+  NSString *proc = gProcName ?: [NSProcessInfo processInfo].processName ?: @"?";
+  NSString *line = [NSString stringWithFormat:@"[%@] [%@] %@\n", [df stringFromDate:[NSDate date]], proc, msg];
   NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
   if (!data) return;
 
-  int fd = open(kLogPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  int fd = open(kLogPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
   if (fd >= 0) {
+    if (gIsProvider) (void)fchmod(fd, 0666);
     (void)write(fd, data.bytes, data.length);
     close(fd);
   }
@@ -261,11 +268,61 @@ static NSDictionary *loadPersistedV3State(void) {
   return nil;
 }
 
+static void writePublicMetaFromState(NSDictionary *state) {
+  if (!state) return;
+  NSMutableDictionary<NSString *, NSString *> *meta = [NSMutableDictionary dictionary];
+  if ([state[@"device_id"] isKindOfClass:[NSString class]]) meta[@"device_id"] = state[@"device_id"];
+  meta[@"client_info"] = [state[@"client_info"] isKindOfClass:[NSString class]]
+                             ? state[@"client_info"]
+                             : @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+  meta[@"user_agent"] = [state[@"user_agent"] isKindOfClass:[NSString class]]
+                            ? state[@"user_agent"]
+                            : @"akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
+  if ([state[@"routing_info"] isKindOfClass:[NSString class]]) {
+    meta[@"rinfo"] = state[@"routing_info"];
+  }
+  NSData *md = [NSJSONSerialization dataWithJSONObject:meta options:0 error:nil];
+  if (md) {
+    [md writeToFile:kMetaPath atomically:YES];
+    chmod(kMetaPath.UTF8String, 0644);
+  }
+}
+
+static NSDictionary<NSString *, NSString *> *loadPublicMeta(void) {
+  struct stat st;
+  if (stat(kMetaPath.UTF8String, &st) != 0) return nil;
+  [gLock lock];
+  if (gCachedMeta && st.st_mtime == gCachedMetaMtime) {
+    NSDictionary<NSString *, NSString *> *copy = gCachedMeta;
+    [gLock unlock];
+    return copy;
+  }
+  [gLock unlock];
+
+  NSData *d = [NSData dataWithContentsOfFile:kMetaPath];
+  if (!d) return nil;
+  id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+  if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+  NSMutableDictionary<NSString *, NSString *> *m = [NSMutableDictionary dictionary];
+  [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+    if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
+      m[k] = v;
+    }
+  }];
+  NSDictionary<NSString *, NSString *> *frozen = [m copy];
+  [gLock lock];
+  gCachedMeta = frozen;
+  gCachedMetaMtime = st.st_mtime;
+  [gLock unlock];
+  return frozen;
+}
+
 static void savePersistedV3State(NSDictionary *state) {
   NSData *d = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
   if (!d) return;
   [d writeToFile:kStatePath atomically:YES];
   chmod(kStatePath.UTF8String, 0600);
+  writePublicMetaFromState(state);
 }
 
 static NSString *wsURLStringFromHTTP(NSString *httpBase) {
@@ -683,8 +740,12 @@ static NSString *hooked_publicAPSTokenString(id self, SEL _cmd) {
 
 static IMP gOrigDataTaskWithReqComp = NULL;
 static IMP gOrigDataTaskWithReq = NULL;
+static IMP gOrigUploadTaskWithReqData = NULL;
+static IMP gOrigUploadTaskWithReqDataComp = NULL;
 static IMP gOrigBeginDataTask = NULL;
 static IMP gOrigBeginAuthDataTask = NULL;
+static IMP gOrigWKLoadRequest = NULL;
+static IMP gOrigSignCommonHeaders = NULL;
 
 static NSLock *gRespLock = nil;
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBodies = nil;
@@ -697,11 +758,30 @@ static NSMutableDictionary<NSString *, NSValue *> *gOrigDelCompMap = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDelChalMap = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDelTaskChalMap = nil;
 
+static NSString *safeURLString(NSURL *url) {
+  if (!url) return @"";
+  NSString *host = url.host ?: @"";
+  NSString *path = url.path ?: @"";
+  return [NSString stringWithFormat:@"%@://%@%@", url.scheme ?: @"https", host, path];
+}
+
+static NSString *headerValueCI(NSDictionary<NSString *, NSString *> *hdrs, NSString *name) {
+  for (NSString *k in hdrs) {
+    if ([k caseInsensitiveCompare:name] == NSOrderedSame) return hdrs[k];
+  }
+  return nil;
+}
+
 static BOOL isGSATrackedURL(NSURL *url) {
   NSString *host = url.host.lowercaseString;
   if (!host.length) return NO;
-  return [host containsString:@"gsa.apple.com"] || [host containsString:@"idmsa.apple.com"] ||
-         [host containsString:@"setup.icloud.com"];
+  return [host containsString:@"gsa.apple.com"] ||
+         [host containsString:@"idmsa.apple.com"] ||
+         [host containsString:@"setup.icloud.com"] ||
+         [host containsString:@"appleid.apple.com"] ||
+         [host containsString:@"auth.itunes.apple.com"] ||
+         [host containsString:@"buy.itunes.apple.com"] ||
+         [host containsString:@"init.ess.apple.com"];
 }
 
 static void logRedactedGSAResponse(NSString *urlStr, NSInteger statusCode, NSData *body, NSError *err) {
@@ -753,48 +833,70 @@ static BOOL isGSAAuthEndpoint(NSURL *url) {
   return YES;
 }
 
-static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
-  if (!req) return req;
-  NSDictionary<NSString *, NSString *> *reqHdrs = req.allHTTPHeaderFields;
+static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
+  if (!mreq) return;
+  NSDictionary<NSString *, NSString *> *reqHdrs = mreq.allHTTPHeaderFields;
   BOOL hasAnisette = requestHasAnisetteHeader(reqHdrs);
-  BOOL isAuth = isGSAAuthEndpoint(req.URL);
-  if (!hasAnisette && !isAuth) return req;
+  BOOL isAuth = isGSAAuthEndpoint(mreq.URL);
+  if (!hasAnisette && !isAuth) return;
 
-  NSDictionary<NSString *, NSString *> *snap = nil;
-  BOOL stale = NO;
-  [gLock lock];
-  NSTimeInterval age = [NSDate timeIntervalSinceReferenceDate] - gCachedAt;
-  if (gCachedHeaders && age < 15.0) {
-    snap = [gCachedHeaders copy];
-  } else {
-    stale = YES;
-  }
-  [gLock unlock];
-  if (stale || !snap) {
-    snap = fetchAnisetteHeaders(NO);
-  }
-  if (!snap) return req;
-
+  NSString *origDev = headerValueCI(reqHdrs, @"X-Mme-Device-Id");
   NSString *freshTime = iso8601NowUTC();
-  NSMutableURLRequest *mreq = [req mutableCopy];
-  if (snap[@"X-Apple-I-MD"]) [mreq setValue:snap[@"X-Apple-I-MD"] forHTTPHeaderField:@"X-Apple-I-MD"];
-  if (snap[@"X-Apple-I-MD-M"]) [mreq setValue:snap[@"X-Apple-I-MD-M"] forHTTPHeaderField:@"X-Apple-I-MD-M"];
-  if (snap[@"X-Apple-I-MD-RINFO"]) [mreq setValue:snap[@"X-Apple-I-MD-RINFO"] forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
-  // Preserve akd's genuine X-Apple-I-MD-LU if already populated; only fill if missing.
-  if (!reqHdrs[@"X-Apple-I-MD-LU"] && snap[@"X-Apple-I-MD-LU"]) {
-    [mreq setValue:snap[@"X-Apple-I-MD-LU"] forHTTPHeaderField:@"X-Apple-I-MD-LU"];
-  }
-  if (snap[@"X-Mme-Device-Id"]) [mreq setValue:snap[@"X-Mme-Device-Id"] forHTTPHeaderField:@"X-Mme-Device-Id"];
-  [mreq setValue:freshTime forHTTPHeaderField:@"X-Apple-I-Client-Time"];
-  // Apple's GrandSlam (GsService2 & fetchAuthMode) returns ec=-22410 when X-MMe-Client-Info
-  // does not match the client class with which adi_pb was provisioned (or requests SEP BAA
-  // for iPad/iPhone OS). Align X-MMe-Client-Info and User-Agent on GrandSlam auth requests.
-  if (isAuth) {
-    if (snap[@"X-MMe-Client-Info"]) {
-      [mreq setValue:snap[@"X-MMe-Client-Info"] forHTTPHeaderField:@"X-MMe-Client-Info"];
+
+  NSString *md = nil, *mdm = nil, *rinfo = nil, *lu = nil, *devID = nil, *ci = nil, *ua = nil;
+  if (gIsProvider) {
+    NSDictionary<NSString *, NSString *> *snap = nil;
+    BOOL stale = NO;
+    [gLock lock];
+    NSTimeInterval age = [NSDate timeIntervalSinceReferenceDate] - gCachedAt;
+    if (gCachedHeaders && age < 15.0) {
+      snap = [gCachedHeaders copy];
+    } else {
+      stale = YES;
     }
-    if (snap[@"User-Agent"]) {
-      [mreq setValue:snap[@"User-Agent"] forHTTPHeaderField:@"User-Agent"];
+    [gLock unlock];
+    if (stale || !snap) {
+      snap = fetchAnisetteHeaders(NO);
+    }
+    if (!snap) return;
+    md = snap[@"X-Apple-I-MD"];
+    mdm = snap[@"X-Apple-I-MD-M"];
+    rinfo = snap[@"X-Apple-I-MD-RINFO"];
+    lu = snap[@"X-Apple-I-MD-LU"];
+    devID = snap[@"X-Mme-Device-Id"];
+    ci = snap[@"X-MMe-Client-Info"];
+    ua = snap[@"User-Agent"];
+  } else {
+    NSDictionary<NSString *, NSString *> *meta = loadPublicMeta();
+    if (!meta) return;
+    rinfo = meta[@"rinfo"];
+    devID = meta[@"device_id"];
+    ci = meta[@"client_info"];
+    ua = meta[@"user_agent"];
+  }
+
+  if (md) [mreq setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
+  if (mdm) [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-I-MD-M"];
+  if (rinfo && (gIsProvider || hasAnisette || headerValueCI(reqHdrs, @"X-Apple-I-MD-RINFO"))) {
+    [mreq setValue:rinfo forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
+  }
+  if (!headerValueCI(reqHdrs, @"X-Apple-I-MD-LU") && lu) {
+    [mreq setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+  }
+  if (devID && (gIsProvider || hasAnisette || isAuth || origDev)) {
+    [mreq setValue:devID forHTTPHeaderField:@"X-Mme-Device-Id"];
+  }
+  if (gIsProvider || hasAnisette) {
+    [mreq setValue:freshTime forHTTPHeaderField:@"X-Apple-I-Client-Time"];
+  }
+  // Apple's GrandSlam (GsService2, fetchAuthMode, /auth/verify/trusteddevice) and
+  // idmsa/setup endpoints reject iPad/iPhone X-MMe-Client-Info paired with Mac-provisioned
+  // Anisette (ec=-22410 / verification failure). Align X-MMe-Client-Info and User-Agent.
+  if (isAuth || hasAnisette) {
+    if (ci) [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+    NSString *host = mreq.URL.host.lowercaseString ?: @"";
+    if (ua && ([host containsString:@"gsa.apple.com"] || [host containsString:@"idmsa.apple.com"])) {
+      [mreq setValue:ua forHTTPHeaderField:@"User-Agent"];
     }
   }
 
@@ -814,12 +916,12 @@ static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
       NSMutableDictionary *cpd =
           [reqDict[@"cpd"] isKindOfClass:[NSMutableDictionary class]] ? reqDict[@"cpd"] : nil;
       if (cpd) {
-        NSString *origDev = [cpd[@"X-Mme-Device-Id"] isKindOfClass:[NSString class]] ? cpd[@"X-Mme-Device-Id"] : @"";
-        NSString *origRinfo = cpd[@"X-Apple-I-MD-RINFO"] ? [NSString stringWithFormat:@"%@", cpd[@"X-Apple-I-MD-RINFO"]] : @"";
-        if (snap[@"X-Apple-I-MD"]) cpd[@"X-Apple-I-MD"] = snap[@"X-Apple-I-MD"];
-        if (snap[@"X-Apple-I-MD-M"]) cpd[@"X-Apple-I-MD-M"] = snap[@"X-Apple-I-MD-M"];
-        if (snap[@"X-Apple-I-MD-RINFO"]) cpd[@"X-Apple-I-MD-RINFO"] = snap[@"X-Apple-I-MD-RINFO"];
-        if (snap[@"X-Mme-Device-Id"]) cpd[@"X-Mme-Device-Id"] = snap[@"X-Mme-Device-Id"];
+        NSString *cpdOrigDev = [cpd[@"X-Mme-Device-Id"] isKindOfClass:[NSString class]] ? cpd[@"X-Mme-Device-Id"] : @"";
+        NSString *cpdOrigRinfo = cpd[@"X-Apple-I-MD-RINFO"] ? [NSString stringWithFormat:@"%@", cpd[@"X-Apple-I-MD-RINFO"]] : @"";
+        if (md) cpd[@"X-Apple-I-MD"] = md;
+        if (mdm) cpd[@"X-Apple-I-MD-M"] = mdm;
+        if (rinfo) cpd[@"X-Apple-I-MD-RINFO"] = rinfo;
+        if (devID) cpd[@"X-Mme-Device-Id"] = devID;
         if (cpd[@"X-Apple-I-Client-Time"]) cpd[@"X-Apple-I-Client-Time"] = freshTime;
         // Strip failed SEP BAA attestation fields that do not apply to the provisioned Mac client.
         [cpd removeObjectForKey:@"x-apple-baa-error"];
@@ -832,18 +934,26 @@ static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
         if (newBody) mreq.HTTPBody = newBody;
         NSArray *keys = [[cpd allKeys] sortedArrayUsingSelector:@selector(compare:)];
         cpdSummary = [NSString stringWithFormat:@"origDev=%@ origRinfo=%@ keys=%@",
-                                                origDev, origRinfo, [keys componentsJoinedByString:@","]];
+                                                cpdOrigDev, cpdOrigRinfo, [keys componentsJoinedByString:@","]];
       }
     }
   }
 
   if (isGSATrackedURL(mreq.URL)) {
     NSDictionary<NSString *, NSString *> *ah = mreq.allHTTPHeaderFields;
-    alog(@"GSA REQ %@ %@ rinfo=%@ dev=%@ origDev=%@ luLen=%lu ci=%@ cpd=[%@]",
-         mreq.HTTPMethod ?: @"GET", mreq.URL.absoluteString,
-         ah[@"X-Apple-I-MD-RINFO"], ah[@"X-Mme-Device-Id"], reqHdrs[@"X-Mme-Device-Id"],
-         (unsigned long)ah[@"X-Apple-I-MD-LU"].length, ah[@"X-MMe-Client-Info"], cpdSummary);
+    alog(@"GSA REQ %@ %@ rinfo=%@ dev=%@ origDev=%@ hasMD=%d ci=%@ cpd=[%@]",
+         mreq.HTTPMethod ?: @"GET", safeURLString(mreq.URL),
+         headerValueCI(ah, @"X-Apple-I-MD-RINFO"), headerValueCI(ah, @"X-Mme-Device-Id"), origDev,
+         requestHasAnisetteHeader(ah), headerValueCI(ah, @"X-MMe-Client-Info"), cpdSummary);
   }
+}
+
+static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
+  if (!req) return req;
+  NSDictionary<NSString *, NSString *> *reqHdrs = req.allHTTPHeaderFields;
+  if (!requestHasAnisetteHeader(reqHdrs) && !isGSAAuthEndpoint(req.URL)) return req;
+  NSMutableURLRequest *mreq = [req mutableCopy];
+  alignMutableURLRequestInPlace(mreq);
   return mreq;
 }
 
@@ -855,10 +965,10 @@ static NSURLSessionDataTask *hooked_dataTaskWithReqComp(
         self, _cmd, request, completionHandler);
   }
   NSURLRequest *aligned = alignAnisetteHeaders(request);
-  BOOL logReq = (aligned.allHTTPHeaderFields[@"X-Apple-I-MD-M"] != nil);
-  NSString *u = aligned.URL.absoluteString;
+  BOOL logReq = isGSATrackedURL(aligned.URL) || requestHasAnisetteHeader(aligned.allHTTPHeaderFields);
+  NSString *u = safeURLString(aligned.URL);
   if (logReq) {
-    alog(@"AKD HTTP %@ %@", aligned.HTTPMethod ?: @"GET", u);
+    alog(@"HTTP %@ %@", aligned.HTTPMethod ?: @"GET", u);
   }
   void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completionHandler;
   if (logReq && completionHandler) {
@@ -867,7 +977,7 @@ static NSURLSessionDataTask *hooked_dataTaskWithReqComp(
       if (isGSATrackedURL(aligned.URL)) {
         logRedactedGSAResponse(u, sc, data, err);
       } else {
-        alog(@"AKD RESP %ld %@ len=%lu err=%@", (long)sc, u, (unsigned long)data.length, err.localizedDescription);
+        alog(@"HTTP RESP %ld %@ len=%lu err=%@", (long)sc, u, (unsigned long)data.length, err.localizedDescription);
       }
       completionHandler(data, resp, err);
     };
@@ -1075,6 +1185,72 @@ static NSURLSessionDataTask *hooked_dataTaskWithReq(NSURLSession *self, SEL _cmd
   return task;
 }
 
+static NSURLSessionUploadTask *hooked_uploadTaskWithReqData(
+    NSURLSession *self, SEL _cmd, NSURLRequest *request, NSData *bodyData) {
+  if (self == gInternalSession) {
+    return ((NSURLSessionUploadTask *(*)(id, SEL, id, id))gOrigUploadTaskWithReqData)(
+        self, _cmd, request, bodyData);
+  }
+  NSURLRequest *aligned = alignAnisetteHeaders(request);
+  BOOL track = isGSATrackedURL(aligned.URL) || requestHasAnisetteHeader(aligned.allHTTPHeaderFields);
+  if (track && self.delegate) hookDelegateClassIfNeeded([self.delegate class]);
+  NSURLSessionUploadTask *task =
+      ((NSURLSessionUploadTask *(*)(id, SEL, id, id))gOrigUploadTaskWithReqData)(
+          self, _cmd, aligned, bodyData);
+  if (task && track) {
+    NSString *u = safeURLString(aligned.URL);
+    alog(@"HTTP UPLOAD(delegate=%@ tid=%lu) %@ %@",
+         NSStringFromClass([self.delegate class]), (unsigned long)task.taskIdentifier,
+         aligned.HTTPMethod ?: @"POST", u);
+    if (isGSATrackedURL(aligned.URL)) {
+      NSNumber *tid = @(task.taskIdentifier);
+      [gRespLock lock];
+      gTaskURLs[tid] = u;
+      gTaskBodies[tid] = [NSMutableData data];
+      gTaskStatus[tid] = @(0);
+      [gRespLock unlock];
+    }
+  }
+  return task;
+}
+
+static NSURLSessionUploadTask *hooked_uploadTaskWithReqDataComp(
+    NSURLSession *self, SEL _cmd, NSURLRequest *request, NSData *bodyData,
+    void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
+  if (self == gInternalSession) {
+    return ((NSURLSessionUploadTask *(*)(id, SEL, id, id, id))gOrigUploadTaskWithReqDataComp)(
+        self, _cmd, request, bodyData, completionHandler);
+  }
+  NSURLRequest *aligned = alignAnisetteHeaders(request);
+  BOOL logReq = isGSATrackedURL(aligned.URL) || requestHasAnisetteHeader(aligned.allHTTPHeaderFields);
+  NSString *u = safeURLString(aligned.URL);
+  if (logReq) alog(@"HTTP UPLOAD %@ %@", aligned.HTTPMethod ?: @"POST", u);
+  void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completionHandler;
+  if (logReq && completionHandler) {
+    wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+      NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+      if (isGSATrackedURL(aligned.URL)) {
+        logRedactedGSAResponse(u, sc, data, err);
+      } else {
+        alog(@"HTTP UPLOAD RESP %ld %@ len=%lu err=%@", (long)sc, u, (unsigned long)data.length, err.localizedDescription);
+      }
+      completionHandler(data, resp, err);
+    };
+  }
+  return ((NSURLSessionUploadTask *(*)(id, SEL, id, id, id))gOrigUploadTaskWithReqDataComp)(
+      self, _cmd, aligned, bodyData, wrapped);
+}
+
+static id hooked_wkLoadRequest(id self, SEL _cmd, NSURLRequest *request) {
+  NSURLRequest *aligned = alignAnisetteHeaders(request);
+  return ((id (*)(id, SEL, id))gOrigWKLoadRequest)(self, _cmd, aligned);
+}
+
+static void hooked_signCommonHeaders(id self, SEL _cmd, NSMutableURLRequest *request) {
+  ((void (*)(id, SEL, id))gOrigSignCommonHeaders)(self, _cmd, request);
+  alignMutableURLRequestInPlace(request);
+}
+
 static void replaceMethodIfPresent(Class cls, const char *selName, IMP newImp) {
   SEL sel = sel_registerName(selName);
   Method m = class_getInstanceMethod(cls, sel);
@@ -1087,6 +1263,10 @@ static void replaceMethodIfPresent(Class cls, const char *selName, IMP newImp) {
 __attribute__((constructor))
 static void idroid_anisette_init(void) {
   @autoreleasepool {
+    gProcName = [[NSProcessInfo processInfo].processName copy] ?: @"?";
+    Class nativeCls = NSClassFromString(@"AKNativeAnisetteService");
+    gIsProvider = (nativeCls != nil);
+
     loadConfig();
     if (!gEnabled) return;
 
@@ -1101,16 +1281,21 @@ static void idroid_anisette_init(void) {
     gOrigDelCompMap = [NSMutableDictionary dictionary];
     gOrigDelChalMap = [NSMutableDictionary dictionary];
     gOrigDelTaskChalMap = [NSMutableDictionary dictionary];
-    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    cfg.timeoutIntervalForRequest = 15.0;
-    cfg.timeoutIntervalForResource = 30.0;
-    gInternalSession = [NSURLSession sessionWithConfiguration:cfg];
 
-    alog(@"idroid-anisette loaded in %@ server=%@",
-         [NSProcessInfo processInfo].processName, gServerURL);
+    Class sessCls = [NSURLSession class];
+    if (gIsProvider) {
+      NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+      cfg.timeoutIntervalForRequest = 15.0;
+      cfg.timeoutIntervalForResource = 30.0;
+      gInternalSession = [NSURLSession sessionWithConfiguration:cfg];
+      if (gInternalSession) sessCls = [gInternalSession class];
 
-    Class nativeCls = NSClassFromString(@"AKNativeAnisetteService");
-    if (nativeCls) {
+      // Ensure non-secret client alignment metadata is published immediately for client processes.
+      NSDictionary *existing = loadPersistedV3State();
+      if (existing) writePublicMetaFromState(existing);
+
+      alog(@"idroid-anisette loaded in %@ (provider) server=%@", gProcName, gServerURL);
+
       replaceMethodIfPresent(nativeCls, "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:",
                              (IMP)hooked_fetchAnisette);
       replaceMethodIfPresent(nativeCls, "legacyAnisetteDataForDSID:withCompletion:",
@@ -1125,22 +1310,26 @@ static void idroid_anisette_init(void) {
                              (IMP)hooked_syncAnisette);
       replaceMethodIfPresent(nativeCls, "eraseAnisetteWithCompletion:",
                              (IMP)hooked_eraseAnisette);
-    } else {
-      alog(@"AKNativeAnisetteService not found in process %@",
-           [NSProcessInfo processInfo].processName);
-    }
 
-    Class pushCls = NSClassFromString(@"AKAppleIDPushHelperService");
-    if (pushCls) {
-      replaceMethodIfPresent(pushCls, "publicAPSTokenString", (IMP)hooked_publicAPSTokenString);
+      Class pushCls = NSClassFromString(@"AKAppleIDPushHelperService");
+      if (pushCls) {
+        replaceMethodIfPresent(pushCls, "publicAPSTokenString", (IMP)hooked_publicAPSTokenString);
+      }
+    } else {
+      NSURLSession *shared = [NSURLSession sharedSession];
+      if (shared) sessCls = [shared class];
+      alog(@"idroid-anisette loaded in %@ (client)", gProcName);
     }
 
     // NSURLSession is a class cluster (__NSURLSessionLocal); swizzle the concrete class.
-    Class sessCls = gInternalSession ? [gInternalSession class] : [NSURLSession class];
     Method m1 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:completionHandler:));
     if (m1) gOrigDataTaskWithReqComp = method_setImplementation(m1, (IMP)hooked_dataTaskWithReqComp);
     Method m2 = class_getInstanceMethod(sessCls, @selector(dataTaskWithRequest:));
     if (m2) gOrigDataTaskWithReq = method_setImplementation(m2, (IMP)hooked_dataTaskWithReq);
+    Method m3 = class_getInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:));
+    if (m3) gOrigUploadTaskWithReqData = method_setImplementation(m3, (IMP)hooked_uploadTaskWithReqData);
+    Method m4 = class_getInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:completionHandler:));
+    if (m4) gOrigUploadTaskWithReqDataComp = method_setImplementation(m4, (IMP)hooked_uploadTaskWithReqDataComp);
 
     Class akUrlSess = NSClassFromString(@"AKURLSession");
     if (akUrlSess) {
@@ -1152,8 +1341,21 @@ static void idroid_anisette_init(void) {
           akUrlSess,
           @selector(beginAuthenticationDataTaskWithRequest:serviceErrorHandler:completionHandler:));
       if (mba) gOrigBeginAuthDataTask = method_setImplementation(mba, (IMP)hooked_beginAuthDataTask);
-      alog(@"hooked AKURLSession beginDataTask=%d beginAuthDataTask=%d",
-           mb != NULL, mba != NULL);
+    }
+
+    Class wkCls = NSClassFromString(@"WKWebView");
+    if (wkCls) {
+      Method mwk = class_getInstanceMethod(wkCls, @selector(loadRequest:));
+      if (mwk) gOrigWKLoadRequest = method_setImplementation(mwk, (IMP)hooked_wkLoadRequest);
+    }
+
+    Class rldCls = NSClassFromString(@"AKAppleIDServerResourceLoadDelegate");
+    if (rldCls) {
+      Method ms = class_getInstanceMethod(rldCls, @selector(signRequestWithCommonHeaders:));
+      if (ms) {
+        gOrigSignCommonHeaders = method_setImplementation(ms, (IMP)hooked_signCommonHeaders);
+        alog(@"hooked -[AKAppleIDServerResourceLoadDelegate signRequestWithCommonHeaders:]");
+      }
     }
   }
 }
