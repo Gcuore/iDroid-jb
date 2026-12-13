@@ -475,19 +475,24 @@ func TestStylusServicePresentOnPhoneAndAbsentOnWatch(t *testing.T) {
 }
 
 func TestBacklightEDRClamped(t *testing.T) {
-	light := &dtNode{props: []dtProp{
-		{name: "name", value: []byte("backlight\x00")},
-		{name: "milliAmps2DACTablePart1", value: make([]byte, 512)},
-		{name: "EDRPotentialHeadroom", value: u32(16 << 16)},
-		{name: "EDRReferenceHeadroom", value: u32(10 << 16)},
-		{name: "LmaxProduct", value: u32(1600 << 16)},
-		{name: "LmidProduct", value: u32(140 << 16)},
-		{name: "LminProduct", value: u32(2 << 16)},
-		{name: "user-accessible-max-nits", value: u32(600 << 16)},
-		{name: "has-2dbl", value: u32(1)},
-	}}
+	light := &dtNode{
+		props: []dtProp{
+			{name: "name", value: []byte("backlight\x00")},
+			{name: "milliAmps2DACTablePart1", value: make([]byte, 512)},
+			{name: "EDRPotentialHeadroom", value: u32(16 << 16)},
+			{name: "EDRReferenceHeadroom", value: u32(10 << 16)},
+			{name: "LmaxProduct", value: u32(1600 << 16)},
+			{name: "LmidProduct", value: u32(140 << 16)},
+			{name: "LminProduct", value: u32(2 << 16)},
+			{name: "user-accessible-max-nits", value: u32(600 << 16)},
+			{name: "has-2dbl", value: u32(1)},
+			{name: "supports-edm", value: u32(1)},
+			{name: "dcp-brightness-node", value: u32(1)},
+		},
+		children: []*dtNode{{props: []dtProp{{name: "name", value: []byte("twodbl\x00")}}}},
+	}
 	root := buildRegistry(&dtNode{props: []dtProp{{name: "model", value: []byte("iPad14,5\x00")}}, children: []*dtNode{light}}, false)
-	var bl, drv *regNode
+	var bl, drv, twodbl *regNode
 	var walk func(n *regNode)
 	walk = func(n *regNode) {
 		if n.name == "backlight" {
@@ -496,6 +501,9 @@ func TestBacklightEDRClamped(t *testing.T) {
 		if n.class == "AppleARMBacklight" {
 			drv = n
 		}
+		if n.name == "twodbl" {
+			twodbl = n
+		}
 		for _, c := range n.children {
 			walk(c)
 		}
@@ -503,6 +511,9 @@ func TestBacklightEDRClamped(t *testing.T) {
 	walk(root)
 	if bl == nil || drv == nil {
 		t.Fatalf("missing backlight (%v) or driver (%v)", bl != nil, drv != nil)
+	}
+	if twodbl != nil {
+		t.Error("twodbl child was not dropped")
 	}
 	for _, k := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
 		v, idx := bl.props.get(k)
@@ -513,15 +524,23 @@ func TestBacklightEDRClamped(t *testing.T) {
 			t.Errorf("%s = %#x, want 0x10000", k, got)
 		}
 	}
-	if _, idx := bl.props.get("has-2dbl"); idx >= 0 {
-		t.Error("has-2dbl was not removed")
+	for _, k := range []string{"has-2dbl", "supports-edm", "dcp-brightness-node"} {
+		if _, idx := bl.props.get(k); idx >= 0 {
+			t.Errorf("%s was not removed", k)
+		}
 	}
 	if v, _ := bl.props.get("LmaxProduct"); binary.LittleEndian.Uint32(v.(vData)) != 600<<16 {
 		t.Errorf("LmaxProduct not clamped to user-accessible-max-nits")
 	}
+	if v, _ := bl.props.get("LmidProduct"); binary.LittleEndian.Uint32(v.(vData)) != 600<<16 {
+		t.Errorf("LmidProduct not raised to user-accessible-max-nits")
+	}
 	cal, _ := drv.props.get("backlight-calibration-parameters")
 	if lmax, _ := cal.(vDict).get("lMaxProduct"); uint64(lmax.(vNum)) != 600<<16 {
 		t.Errorf("lMaxProduct = %#x, want %#x", uint64(lmax.(vNum)), uint64(600<<16))
+	}
+	if lmid, _ := cal.(vDict).get("lMidProduct"); uint64(lmid.(vNum)) != 600<<16 {
+		t.Errorf("lMidProduct = %#x, want %#x", uint64(lmid.(vNum)), uint64(600<<16))
 	}
 }
 

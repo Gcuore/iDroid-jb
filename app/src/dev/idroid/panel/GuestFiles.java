@@ -443,6 +443,30 @@ final class GuestFiles {
             } catch (IOException ignored) {
             }
         }
+        File sileoSources = new File(jb, "etc/apt/sources.list.d/sileo.sources");
+        if (sileoSources.isFile()) {
+            try {
+                String txt = new String(readAll(sileoSources), StandardCharsets.UTF_8);
+                StringBuilder add = new StringBuilder();
+                String[] defaultRepos = {
+                    "https://ellekit.space/",
+                    "https://dhinakg.github.io/repo/",
+                };
+                for (String repo : defaultRepos) {
+                    if (!txt.contains(repo)) {
+                        add.append("\nTypes: deb\nURIs: ").append(repo).append("\nSuites: ./\nComponents:\n");
+                    }
+                }
+                if (add.length() > 0) {
+                    String updated = (txt.endsWith("\n") ? txt : txt + "\n") + add;
+                    try (OutputStream out = new FileOutputStream(sileoSources)) {
+                        out.write(updated.getBytes(StandardCharsets.UTF_8));
+                    }
+                    chmod(sileoSources, 0644);
+                }
+            } catch (IOException ignored) {
+            }
+        }
         ensureSileoVirtualPackages(new File(jb, "Library/dpkg/status"));
         normalizeTweakInjectLayout(jb);
 

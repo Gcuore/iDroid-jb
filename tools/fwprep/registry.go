@@ -554,6 +554,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	}
 	if node := find(tree, "backlight"); node != nil {
 		clampBacklightEDR(node)
+		drop(tree, "twodbl")
 		if lcd(dt) {
 			node.children = append(node.children, backlightService(node, id))
 		}
@@ -625,8 +626,13 @@ func clampBacklightEDR(node *regNode) {
 		if lmax, ok := readU32("LmaxProduct"); ok && lmax > userMax {
 			writeU32("LmaxProduct", userMax)
 		}
+		if lmid, ok := readU32("LmidProduct"); ok && lmid < userMax {
+			writeU32("LmidProduct", userMax)
+		}
 	}
 	node.props.del("has-2dbl")
+	node.props.del("supports-edm")
+	node.props.del("dcp-brightness-node")
 }
 
 // The backlight's driver, which an LCD has (AppleARMBacklight), the child of the tree's

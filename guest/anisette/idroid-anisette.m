@@ -474,6 +474,12 @@ static NSDictionary<NSString *, NSString *> *fetchHeadersV3(NSDictionary *state,
   }
   if (!hdrs[@"X-Apple-I-MD-LU"]) hdrs[@"X-Apple-I-MD-LU"] = localUserUUIDHeader(devID);
   if (!hdrs[@"X-Mme-Device-Id"]) hdrs[@"X-Mme-Device-Id"] = devID;
+  if ([state[@"client_info"] isKindOfClass:[NSString class]]) {
+    hdrs[@"X-MMe-Client-Info"] = state[@"client_info"];
+  }
+  if ([state[@"user_agent"] isKindOfClass:[NSString class]]) {
+    hdrs[@"User-Agent"] = state[@"user_agent"];
+  }
   hdrs[@"X-Apple-I-Client-Time"] = iso8601NowUTC();
   return hdrs;
 }
@@ -729,10 +735,30 @@ static void logRedactedGSAResponse(NSString *urlStr, NSInteger statusCode, NSDat
   }
 }
 
+static BOOL requestHasAnisetteHeader(NSDictionary<NSString *, NSString *> *hdrs) {
+  for (NSString *k in hdrs) {
+    if ([k caseInsensitiveCompare:@"X-Apple-I-MD-M"] == NSOrderedSame ||
+        [k caseInsensitiveCompare:@"X-Apple-I-MD"] == NSOrderedSame) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
+static BOOL isGSAAuthEndpoint(NSURL *url) {
+  if (!isGSATrackedURL(url)) return NO;
+  NSString *path = url.path ?: @"";
+  // URL bag lookup does not require Anisette/client-info rewriting.
+  if ([path containsString:@"/lookup"] || [path containsString:@"/fetchGlobalConfigs"]) return NO;
+  return YES;
+}
+
 static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
   if (!req) return req;
   NSDictionary<NSString *, NSString *> *reqHdrs = req.allHTTPHeaderFields;
-  if (!reqHdrs[@"X-Apple-I-MD-M"]) return req;
+  BOOL hasAnisette = requestHasAnisetteHeader(reqHdrs);
+  BOOL isAuth = isGSAAuthEndpoint(req.URL);
+  if (!hasAnisette && !isAuth) return req;
 
   NSDictionary<NSString *, NSString *> *snap = nil;
   BOOL stale = NO;
@@ -760,6 +786,17 @@ static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
   }
   if (snap[@"X-Mme-Device-Id"]) [mreq setValue:snap[@"X-Mme-Device-Id"] forHTTPHeaderField:@"X-Mme-Device-Id"];
   [mreq setValue:freshTime forHTTPHeaderField:@"X-Apple-I-Client-Time"];
+  // Apple's GrandSlam (GsService2 & fetchAuthMode) returns ec=-22410 when X-MMe-Client-Info
+  // does not match the client class with which adi_pb was provisioned (or requests SEP BAA
+  // for iPad/iPhone OS). Align X-MMe-Client-Info and User-Agent on GrandSlam auth requests.
+  if (isAuth) {
+    if (snap[@"X-MMe-Client-Info"]) {
+      [mreq setValue:snap[@"X-MMe-Client-Info"] forHTTPHeaderField:@"X-MMe-Client-Info"];
+    }
+    if (snap[@"User-Agent"]) {
+      [mreq setValue:snap[@"User-Agent"] forHTTPHeaderField:@"User-Agent"];
+    }
+  }
 
   // Also align Request.cpd inside GrandSlam XML/binary plist POST bodies so cpd's
   // Anisette & Device-ID fields match the HTTP headers (never log credentials/A2k/M1).
@@ -784,6 +821,10 @@ static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
         if (snap[@"X-Apple-I-MD-RINFO"]) cpd[@"X-Apple-I-MD-RINFO"] = snap[@"X-Apple-I-MD-RINFO"];
         if (snap[@"X-Mme-Device-Id"]) cpd[@"X-Mme-Device-Id"] = snap[@"X-Mme-Device-Id"];
         if (cpd[@"X-Apple-I-Client-Time"]) cpd[@"X-Apple-I-Client-Time"] = freshTime;
+        // Strip failed SEP BAA attestation fields that do not apply to the provisioned Mac client.
+        [cpd removeObjectForKey:@"x-apple-baa-error"];
+        [cpd removeObjectForKey:@"x-apple-baa-time"];
+        [cpd removeObjectForKey:@"x-apple-baa-version"];
         NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:root
                                                                      format:fmt
                                                                     options:0

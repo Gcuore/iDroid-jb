@@ -117,6 +117,16 @@ Types: deb
 URIs: https://havoc.app/
 Suites: ./
 Components:
+
+Types: deb
+URIs: https://ellekit.space/
+Suites: ./
+Components:
+
+Types: deb
+URIs: https://dhinakg.github.io/repo/
+Suites: ./
+Components:
 EOF
 fi
 
