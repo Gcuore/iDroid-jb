@@ -177,6 +177,26 @@ final class MotionSensors implements SensorEventListener {
             link.sensor(System.nanoTime(), ORIENTATION, orient, 0, 0);
         }
     }
+
+    /**
+     * Re-emits a non-portrait orientation once SpringBoard is ready. Early boot sends the
+     * initial orientation as soon as locationd sets ReportInterval, before SpringBoard is
+     * listening; pulsing portrait -> current orientation lets SpringBoard pick up landscape
+     * on first boot without requiring a physical rotation.
+     */
+    synchronized void resyncOrientation() {
+        if (micros[ORIENTATION] == 0 || displayOrientation == 1) return;
+        held = 1;
+        link.sensor(System.nanoTime(), ORIENTATION, 1, 0, 0);
+        handler.postDelayed(() -> {
+            synchronized (MotionSensors.this) {
+                if (micros[ORIENTATION] == 0) return;
+                int cur = displayOrientation;
+                held = cur;
+                link.sensor(System.nanoTime(), ORIENTATION, cur, 0, 0);
+            }
+        }, 150);
+    }
     private final SensorEventListener orientation = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {

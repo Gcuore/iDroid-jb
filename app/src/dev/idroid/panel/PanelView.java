@@ -952,17 +952,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Whether iOS's Home Screen is up, its boot screen gone (HomeReady). Any thread. */
     void onReady(boolean isReady) {
+        boolean becameReady = false;
         synchronized (lock) {
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
             if (isReady && stats != null) stats.home(android.os.SystemClock.elapsedRealtime());
             if (isReady && !ready) {
+                becameReady = true;
                 readyAt = now;
                 framesAtReady = framesSeen = DisplayLink.frames() + linkFrames;
                 firstFrameAt = 0;
             }
             ready = isReady;
             if (wasUp && !up(now)) downSince = now;
+        }
+        if (becameReady) {
+            postDelayed(() -> {
+                updateQuarterTurns(getWidth(), getHeight());
+                PanelLink target;
+                synchronized (lock) { target = link; }
+                if (target != null) target.resyncOrientation();
+            }, 500);
         }
         draw();
         post(this::keepMoving);

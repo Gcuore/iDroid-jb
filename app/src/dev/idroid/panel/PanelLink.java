@@ -131,6 +131,13 @@ final class PanelLink {
         if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
     }
 
+    /** Re-emits the current display orientation once iOS's Home Screen is up. */
+    void resyncOrientation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.resyncOrientation();
+    }
+
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     synchronized void sensor(long nanos, int sensor, float x, float y, float z) {
         // A stalled writer must not build a backlog of samples ahead of touches. The
