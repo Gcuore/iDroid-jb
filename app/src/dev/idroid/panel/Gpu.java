@@ -410,17 +410,54 @@ final class Gpu {
         // PanelView caps only its own window and layer requests at 60 Hz while saver
         // is on, and lets them back to the guest's rate when saver goes off. While
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
-        // Settings' 60 Hz limit lowers that rate, for this boot, the same way: the guest then
-        // paces its frames at 60 Hz and PanelView asks the panel for its reported rate.
+        // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
+        // paces its frames at the limit and PanelView asks the panel for its reported rate.
         float allowed = allowedRate(c, false);
-        if (capped60(c) && allowed > CAP_HZ) allowed = CAP_HZ;
+        int limit = RefreshMode.current(c).hz;
+        if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
     }
 
-    /** The preference (in "panel") that limits the guest to {@link #CAP_HZ} from the next boot. */
-    static final String CAP_60 = "cap-60hz";
-    static final float CAP_HZ = 60;
+    /**
+     * The refresh rate Settings gives iOS from the next boot: as fast as the screen allows, or
+     * lowered to 60 or 30 Hz (steadier motion and less battery; the least work for a slow
+     * processor). The one source of the guest's --refresh, with allowedRate.
+     */
+    enum RefreshMode {
+        AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
+        HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
+
+        private static final String PREF = "refresh_mode";
+        /** The earlier "Limit to 60 Hz" switch: still read, so that a person who set it keeps it. */
+        private static final String LEGACY_CAP_60 = "cap-60hz";
+        final int label;
+        final int detail;
+        /** The limit in Hz; 0 for none. */
+        final int hz;
+
+        RefreshMode(int label, int detail, int hz) {
+            this.label = label;
+            this.detail = detail;
+            this.hz = hz;
+        }
+
+        static RefreshMode current(Context c) {
+            android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+            String saved = prefs.getString(PREF, null);
+            if (saved == null) {
+                if (prefs.contains(LEGACY_CAP_60)) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
+                return Device.current(c) == Device.PHONE && isMidRangeSoC() ? HZ60 : AUTO;
+            }
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
 
     /** Whether this Android device uses a mid-range SoC (e.g. Snapdragon 6/7-series). */
     static boolean isMidRangeSoC() {
@@ -432,11 +469,13 @@ final class Gpu {
                 || soc.startsWith("S5E88") || soc.startsWith("EXYNOS1");
     }
 
-    /** Whether Settings limits the guest's refresh rate to {@link #CAP_HZ}. */
-    static boolean capped60(Context c) {
-        android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
-        if (prefs.contains(CAP_60)) return prefs.getBoolean(CAP_60, false);
-        return Device.current(c) == Device.PHONE && isMidRangeSoC();
+    /**
+     * ikernel's --refresh for a boot that draws on the CPU, where options() is not used: the
+     * limit where it is under what the screen allows, otherwise 0, nothing to pass.
+     */
+    static int limitedRate(Context c) {
+        int limit = RefreshMode.current(c).hz;
+        return limit > 0 && allowedRate(c, false) > limit ? limit : 0;
     }
 
     /**

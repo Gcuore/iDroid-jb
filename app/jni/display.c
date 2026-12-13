@@ -335,6 +335,64 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   free(shown);
 }
 
+// After a flick, a burst of two frames followed by an empty refresh looks like a
+// stop. Give the compositor half a refresh to latch the previous buffer, without
+// enabling its FIFO: a faster guest (144 on a 120 Hz screen) would fill that queue.
+static pthread_mutex_t g_pace = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_committed = PTHREAD_COND_INITIALIZER;
+static int64_t g_fling_end, g_wait_ns;
+static uintptr_t g_ticket, g_pending;  // late commits must not unblock a newer transaction
+static void (*g_on_commit)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
+
+static void fling(int64_t wait_ns) {
+  pthread_mutex_lock(&g_pace);
+  g_wait_ns = wait_ns;
+  // There is no end-of-scroll event on the link. Cover the fast part, not later animations.
+  g_fling_end = wait_ns ? mono_ns() + 1250000000LL : 0;
+  g_pending = 0;
+  pthread_cond_signal(&g_committed);
+  pthread_mutex_unlock(&g_pace);
+}
+
+static void on_commit(void* context, ASurfaceTransactionStats* stats) {
+  (void)stats;
+  pthread_mutex_lock(&g_pace);
+  if (g_pending == (uintptr_t)context) {
+    g_pending = 0;
+    pthread_cond_signal(&g_committed);
+  }
+  pthread_mutex_unlock(&g_pace);
+}
+
+// Listener only. Neither the UI nor the release callbacks need to wait for a commit.
+static int superseded(int fd) {
+  pthread_mutex_lock(&g_pace);
+  if (!g_fling_end) {
+    pthread_mutex_unlock(&g_pace);
+    return 0;
+  }
+  const int64_t now = mono_ns();
+  if (g_pending && now < g_fling_end) {
+    int64_t limit = now + g_wait_ns;
+    if (limit > g_fling_end) limit = g_fling_end;
+    struct timespec until = {limit / 1000000000, limit % 1000000000};
+    while (g_pending) {
+      if (pthread_cond_timedwait_monotonic_np(&g_committed, &g_pace, &until) != 0) {
+        g_pending = 0;  // one timeout per transaction, even when draining a burst
+        break;
+      }
+    }
+  }
+  if (mono_ns() >= g_fling_end) g_fling_end = 0;
+  int pacing = g_fling_end != 0;
+  pthread_mutex_unlock(&g_pace);
+  // If the next packet is another frame, take the fresher one instead. Never discard
+  // the last frame, and leave buffer handles and acquire fences to recvmsg below.
+  struct DisplayPacket next;
+  return pacing && recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) == sizeof next &&
+         next.magic == kDisplayFrame;
+}
+
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
   int visible = g_shown && g_on_screen && g_alpha > 0;
@@ -349,6 +407,11 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
   if (!g_layer) return;
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   if (buffer) {
+    pthread_mutex_lock(&g_pace);
+    uintptr_t ticket = g_fling_end && mono_ns() < g_fling_end ? ++g_ticket : 0;
+    g_pending = ticket;
+    pthread_mutex_unlock(&g_pace);
+    if (ticket) g_on_commit(t, (void*)ticket, on_commit);
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
@@ -470,14 +533,15 @@ static void serve(int fd) {
         if (fence >= 0) close(fence);
         break;
       }
+      int skip = superseded(fd);
       int64_t t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
-      if (b && g_layer) {
-        ++g_frames;
+      if (b && g_layer) ++g_frames;
+      if (b && g_layer && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
         g_size_changed = 0;
@@ -516,6 +580,7 @@ static void serve(int fd) {
   // Wake workers holding a duplicate of this socket before we close the connection.
   shutdown(fd, SHUT_RDWR);
   pthread_mutex_unlock(&g_client_lock);
+  fling(0);
   if (g_layer && g_on_screen) {
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
@@ -731,8 +796,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     }
     g_rate_set = 0;  // a new layer has no rate yet
   }
+  fling(0);
   send_showing();
   if (!g_started) {
+    g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
     g_started = 1;
     pthread_t t;
     pthread_attr_t attr;
@@ -742,6 +809,12 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     pthread_attr_destroy(&attr);
   }
   pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFling(JNIEnv* env, jclass cls, jlong wait_ns) {
+  (void)env;
+  (void)cls;
+  if (g_on_commit) fling(wait_ns);
 }
 
 // How many pictures a second the host sends at most.
@@ -772,6 +845,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   g_left = left, g_top = top, g_width = width, g_height = height;
   g_transform = transform_for_quarter_turns(quarter_turns);
   g_shown = on;
+  if (!on) fling(0);
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     if (g_on_screen && g_width > 0 && g_height > 0) {

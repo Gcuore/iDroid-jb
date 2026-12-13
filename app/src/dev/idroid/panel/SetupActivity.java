@@ -716,35 +716,42 @@ public final class SetupActivity extends Activity {
         next.setText(getString(R.string.notice_continue));
     }
 
-    /** The notice card's head: the mark, what the device is below, and what that means. */
+    /**
+     * The notice card's head: the mark above what the device is below and what that means,
+     * all on the left edge the card's rows share. The badge is round, so it reads as an icon
+     * rather than a character in a column of its own.
+     */
     private void noticeHead(LinearLayout card) {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.TOP);
-        row.setPadding(dp(16), dp(16), dp(16), dp(12));
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.VERTICAL);
+        head.setPadding(dp(16), dp(16), dp(16), dp(14));
         TextView mark = new TextView(this);
         mark.setText("!");
         mark.setTextColor(AMBER);
-        mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         mark.setTypeface(Typeface.DEFAULT_BOLD);
-        mark.setMinWidth(dp(28));
-        row.addView(mark);
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
+        mark.setGravity(Gravity.CENTER);
+        GradientDrawable badge = new GradientDrawable();
+        badge.setShape(GradientDrawable.OVAL);
+        badge.setColor(Color.argb(0x24, Color.red(AMBER), Color.green(AMBER), Color.blue(AMBER)));
+        mark.setBackground(badge);
+        int size = dp(36);
+        head.addView(mark, new LinearLayout.LayoutParams(size, size));
         TextView t = new TextView(this);
         t.setText(words(getText(R.string.notice_banner_title)));
         t.setTextColor(WHITE);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         t.setTypeface(Typeface.DEFAULT_BOLD);
-        texts.addView(t);
+        t.setPadding(0, dp(10), 0, 0);
+        head.addView(t);
         TextView b = new TextView(this);
         b.setText(words(getText(R.string.notice_banner_body)));
         b.setTextColor(GREY);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         b.setLineSpacing(0, 1.2f);
-        b.setPadding(0, dp(2), 0, 0);
-        texts.addView(b);
-        row.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        card.addView(row);
+        b.setPadding(0, dp(4), 0, 0);
+        head.addView(b);
+        card.addView(head);
     }
 
     private void firstBoot() {

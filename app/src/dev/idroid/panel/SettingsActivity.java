@@ -231,21 +231,10 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
-        float allowed = Gpu.allowedRate(this, false);
-        if (allowed > Gpu.CAP_HZ + 1) {
-            // A screen faster than 60 Hz: iOS draws at its rate unless limited here.
-            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            boolean on = Gpu.capped60(this);
-            LinearLayout rate = group(null);
-            ui.switchRow(rate, getString(R.string.settings_cap60),
-                    on ? getString(R.string.settings_cap60_on)
-                       : getString(R.string.settings_cap60_off, Math.round(allowed)), on,
-                    (button, checked) -> {
-                        prefs.edit().putBoolean(Gpu.CAP_60, checked).apply();
-                        button.post(this::render);
-                    });
-            ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
-        }
+        Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
+        LinearLayout rate = group(null);
+        row(rate, getString(R.string.settings_refresh), getString(refresh.detail), v -> chooseRefreshMode(refresh));
+        ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.carriesTurnip(this)) {
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
             LinearLayout gpu = group(null);
@@ -263,6 +252,10 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
+                    prefs.getBoolean(QuickButton.ENABLED, false),
+                    (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         g = group(null);
@@ -276,6 +269,16 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private void chooseRefreshMode(Gpu.RefreshMode current) {
+        Gpu.RefreshMode[] modes = Gpu.RefreshMode.values();
+        String[] labels = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
+        ui.choose(getString(R.string.settings_refresh), labels, current.ordinal(), which -> {
+            modes[which].save(this);
+            render();
+        });
     }
 
     private void chooseTurnipMode(Gpu.TurnipMode current) {

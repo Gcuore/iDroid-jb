@@ -28,7 +28,9 @@ import android.view.PointerIcon;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.VelocityTracker;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
@@ -419,6 +421,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        endFling();
         boolean hasExternal;
         synchronized (lock) {
             surfaceReady = false;
@@ -561,6 +564,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Every touch iOS has of this view ends, cancelled where it last was; the side button held by one, too. */
     void cancelTouches() {
+        endFling();
         if (link == null) return;
         long now = SystemClock.uptimeMillis() * 1000000L;  // the clock of a touch's own time
         for (int f = 0; f < MAX_FINGERS; f++) {
@@ -1168,6 +1172,50 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- touches ----
 
+    // Android 12 and 13 keep the last MOVE's velocity on UP. Apply the tracker's
+    // stopped-pointer timeout at lift, too.
+    private static final long POINTER_STOPPED_MS = 40;
+    private VelocityTracker velocity;
+    private float startX, startY;
+    private long lastMoveAt;
+
+    private void endFling() {
+        DisplayLink.fling(this, false);
+        if (velocity != null) velocity.recycle();
+        velocity = null;
+    }
+
+    // Only single-finger flings. A tap, holding still before lifting or adding another
+    // finger leaves presentation alone. Never delay a new touch behind a previous fling.
+    private void trackFling(MotionEvent e) {
+        if (mac || watch || !DisplayLink.LOADED || Build.VERSION.SDK_INT < 31) return;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            endFling();
+            velocity = VelocityTracker.obtain();
+            startX = e.getX();
+            startY = e.getY();
+            lastMoveAt = -1;
+        } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN) {
+            endFling();
+        }
+        if (velocity == null) return;
+        velocity.addMovement(e);
+        if (action == MotionEvent.ACTION_MOVE) {
+            lastMoveAt = e.getEventTime();
+        } else if (action == MotionEvent.ACTION_UP) {
+            ViewConfiguration config = ViewConfiguration.get(getContext());
+            velocity.computeCurrentVelocity(1000);
+            double speed = Math.hypot(velocity.getXVelocity(), velocity.getYVelocity());
+            if (lastMoveAt >= 0 && e.getEventTime() - lastMoveAt <= POINTER_STOPPED_MS
+                    && speed >= config.getScaledMinimumFlingVelocity()
+                    && Math.hypot(e.getX() - startX, e.getY() - startY) > config.getScaledTouchSlop())
+                DisplayLink.fling(this, true);
+            velocity.recycle();
+            velocity = null;
+        }
+    }
+
     private int fingerOf(int pointerId, boolean assign) {
         for (int f = 0; f < MAX_FINGERS; ++f)
             if (pointerOfFinger[f] == pointerId) return f;
@@ -1274,6 +1322,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     boolean backStart(float touchX, float touchY) {
         if (!showsIos()) return false;
         if (backFinger >= 0) return true;  // the last one is still ending
+        endFling();
         int f = fingerOf(SYNTHETIC, true);
         if (f < 0) return true;  // every finger down
         backFinger = f;
@@ -1620,6 +1669,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             return true;
         }
         if (zoomButton != null && zoomTouch(e)) return true;
+        trackFling(e);
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {

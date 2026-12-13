@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.os.Build;
+import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceControl;
 import android.view.SurfaceView;
@@ -88,6 +89,16 @@ final class DisplayLink {
     static synchronized void frameRate(PanelView view, float hz) {
         if (view == owner) setFrameRate(hz);
     }
+
+    /** At most half a display period after a flick; none while a finger is down. */
+    static synchronized void fling(PanelView view, boolean start) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display d = start ? view.getDisplay() : null;
+        // Use the screen's rate at lift, not the guest's (which can be higher).
+        setFling(d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate())) / 2);
+    }
+
+    private static native void setFling(long waitNanos);
 
     private static native void setSurface(Surface surface, SurfaceControl parent);
 

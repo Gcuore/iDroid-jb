@@ -134,6 +134,13 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
 else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
 fi
+if [ -f build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio ]; then
+  mkdir -p "$O/assets/audio-mac"
+  cp -R build/guest-audio-mac/iDroidAudio.driver "$O/assets/audio-mac/"
+  (cd "$O" && zip -q -r base.apk assets/audio-mac)
+else
+  echo "build-apk.sh: no build/guest-audio-mac: macOS will have no sound device"
+fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/guest-location/idroid-locationd build/guest-sh/idroid-sh build/guest-anisette/libidroid-anisette.dylib; do
