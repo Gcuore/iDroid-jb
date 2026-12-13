@@ -2422,7 +2422,19 @@ void input_from_host(const hostlink::Input& in) {
     HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
     if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
     if (!s) return;
-    g_stylus.source = in.source;
+    if (in.a == 3) {  // STYLUS_DOWN
+      if (g_stylus.touching || (g_stylus.in_range && g_stylus.source != in.source)) {
+        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
+      }
+      g_stylus.source = in.source;
+    } else if (in.a == 0) {  // STYLUS_HOVER_ENTER
+      if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source != in.source) {
+        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
+      }
+      g_stylus.source = in.source;
+    } else if (g_stylus.source != in.source) {
+      return;
+    }
     stylus_from_host(*s, in.a, in.b, in.x, in.y, in.pressure, in.altitude, in.azimuth, in.time_ns);
   } else if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
     if (in.kind == hostlink::Input::kDisconnected &&
@@ -2577,15 +2589,20 @@ void input_from_host(const hostlink::Input& in) {
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
-      HidService* d = hid_service_for(m.page, m.usage);
-      if (!d) return;
       if (m.sensor == hostlink::kOrientation) {
         uint32_t orient = static_cast<uint32_t>(in.x);
-        if (orient >= 1 && orient <= 6 && g_buttons)
+        const bool synthetic = in.y != 0.f;
+        const bool seed_only = in.z != 0.f;
+        if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
           g_buttons->orientation.store(orient, std::memory_order_release);
-        orientation_from_host(*d, orient, in.time_ns);
+        if (!seed_only) {
+          if (HidService* d = hid_service_for(m.page, m.usage))
+            orientation_from_host(*d, orient, in.time_ns);
+        }
         return;
       }
+      HidService* d = hid_service_for(m.page, m.usage);
+      if (!d) return;
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
     }

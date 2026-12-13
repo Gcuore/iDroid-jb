@@ -229,6 +229,7 @@ final class PanelLink {
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
+                sensors.seedHostOrientation();
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());

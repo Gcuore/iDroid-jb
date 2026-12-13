@@ -722,6 +722,15 @@ final class GuestFiles {
         }
     }
 
+    /** Applies exact POSIX permissions (e.g. 0755 or 0644), propagating errors as IOException. */
+    static void chmodStrict(File f, int mode) throws IOException {
+        try {
+            Os.chmod(f.getPath(), mode);
+        } catch (ErrnoException e) {
+            throw new IOException("chmod " + Integer.toOctalString(mode) + " " + f, e);
+        }
+    }
+
     /**
      * The package's files under `prefix` into `to`, where they differ; none: nothing.
      * Returns how many files the package has there (0 also when it cannot be read).
@@ -737,8 +746,7 @@ final class GuestFiles {
                 if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
                 f.getParentFile().mkdirs();
                 for (File d = f.getParentFile(); d != null; d = d.getParentFile()) {
-                    d.setReadable(true, false);
-                    d.setExecutable(true, false);
+                    chmodStrict(d, 0755);
                     if (d.equals(to)) break;
                 }
                 byte[] bytes;
@@ -746,8 +754,7 @@ final class GuestFiles {
                     bytes = readAll(in);
                 }
                 if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) {
-                    f.setReadable(true, false);
-                    f.setExecutable(true, false);
+                    chmodStrict(f, 0755);
                     continue;
                 }
                 // A new file, not the old one written over: a process that has it mapped keeps its own.
@@ -755,8 +762,7 @@ final class GuestFiles {
                 try (OutputStream out = new FileOutputStream(fresh)) {
                     out.write(bytes);
                 }
-                fresh.setReadable(true, false);
-                fresh.setExecutable(true, false);
+                chmodStrict(fresh, 0755);
                 if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
             }
         } catch (IOException e) {

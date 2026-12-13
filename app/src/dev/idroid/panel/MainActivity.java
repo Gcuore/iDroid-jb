@@ -52,7 +52,10 @@ public final class MainActivity extends Activity {
         @Override public void onDisplayAdded(int displayId) { }
         @Override public void onDisplayRemoved(int displayId) { }
         @Override public void onDisplayChanged(int displayId) {
-            if (panel != null) panel.syncRotation();
+            if (panel == null || mac || watch) return;
+            android.view.Display d = panel.getDisplay();
+            if (d != null && d.getDisplayId() != displayId) return;
+            panel.syncRotation();
         }
     };
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
@@ -496,12 +499,14 @@ public final class MainActivity extends Activity {
         if (small) {
             panel.cancelTouches();
             if (camera != null) { camera.close(); camera = null; }
+            if (location != null) location.stop();
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
             // On while iOS's screen is (PanelView.onPower); off, Android's timeout applies.
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (resumed) {
                 openCameraLink();
+                if (location != null) location.start();
                 applyImmersiveMode();
                 updatePip();
             }
@@ -513,7 +518,10 @@ public final class MainActivity extends Activity {
         super.onResume();
         resumed = true;
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
-        if (panel != null && !isInPictureInPictureMode()) openCameraLink();
+        if (panel != null && !isInPictureInPictureMode()) {
+            openCameraLink();
+            if (location != null) location.start();
+        }
         updatePip();
         WindowBrightness.apply(this);
         applyImmersiveMode();
@@ -580,14 +588,14 @@ public final class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        if (panel != null) panel.syncRotation();
+        if (panel != null && !mac && !watch) panel.syncRotation();
     }
 
     @Override
     protected void onStart() {
         super.onStart();
-        if (displayManager != null) displayManager.registerDisplayListener(displayListener, volumeHandler);
-        if (panel != null) panel.syncRotation();
+        if (displayManager != null && !mac && !watch) displayManager.registerDisplayListener(displayListener, volumeHandler);
+        if (panel != null && !mac && !watch) panel.syncRotation();
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
         // Seed the phone's ringer position before starting the boot thread so
@@ -621,8 +629,10 @@ public final class MainActivity extends Activity {
             else BackgroundService.stop();
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
-        if (!isInPictureInPictureMode()) openCameraLink();
-        if (location != null) location.start();
+        if (!isInPictureInPictureMode()) {
+            openCameraLink();
+            if (location != null) location.start();
+        }
         haptics = HapticLink.open(this);
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : null);
@@ -704,14 +714,23 @@ public final class MainActivity extends Activity {
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
         if (request == REQUEST_NOTIFICATIONS || request == LocationLink.REQUEST) {
+            boolean askedLocation = false;
+            boolean grantedLocation = false;
             for (int i = 0; i < permissions.length && i < results.length; i++) {
-                if (results[i] != android.content.pm.PackageManager.PERMISSION_GRANTED) continue;
-                if (android.Manifest.permission.POST_NOTIFICATIONS.equals(permissions[i]) && Kernel.started()) {
-                    BackgroundService.start(getApplicationContext());
-                } else if ((android.Manifest.permission.ACCESS_FINE_LOCATION.equals(permissions[i])
-                        || android.Manifest.permission.ACCESS_COARSE_LOCATION.equals(permissions[i]))
-                        && location != null) {
-                    location.start();
+                boolean ok = results[i] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                if (android.Manifest.permission.POST_NOTIFICATIONS.equals(permissions[i])) {
+                    if (ok && Kernel.started()) BackgroundService.start(getApplicationContext());
+                } else if (android.Manifest.permission.ACCESS_FINE_LOCATION.equals(permissions[i])
+                        || android.Manifest.permission.ACCESS_COARSE_LOCATION.equals(permissions[i])) {
+                    askedLocation = true;
+                    if (ok) grantedLocation = true;
+                }
+            }
+            if (askedLocation && location != null) {
+                if (grantedLocation) {
+                    if (resumed && !isInPictureInPictureMode()) location.start();
+                } else {
+                    location.invalidate();
                 }
             }
         }

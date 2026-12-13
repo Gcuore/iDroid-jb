@@ -520,16 +520,14 @@ final class Gpu {
                 // Android's default umask creates 0700/0600, which causes ikernel's access_guest
                 // check to reject bundle loading with EACCES.
                 for (File d = f.getParentFile(); d != null; d = d.getParentFile()) {
-                    d.setReadable(true, false);
-                    d.setExecutable(true, false);
+                    GuestFiles.chmodStrict(d, 0755);
                     if (d.equals(to)) break;
                 }
-                boolean isExec = f.getName().equals("reims-graphics");
+                int mode = f.getName().equals("reims-graphics") ? 0755 : 0644;
                 try (InputStream in = apk.getInputStream(e)) {
                     byte[] bytes = readAll(in);
                     if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) {
-                        f.setReadable(true, false);
-                        if (isExec) f.setExecutable(true, false);
+                        GuestFiles.chmodStrict(f, mode);
                         continue;
                     }
                     // A new file, not the old one written over: a process that has it mapped keeps its own.
@@ -537,8 +535,7 @@ final class Gpu {
                     try (OutputStream out = new FileOutputStream(fresh)) {
                         out.write(bytes);
                     }
-                    fresh.setReadable(true, false);
-                    if (isExec) fresh.setExecutable(true, false);
+                    GuestFiles.chmodStrict(fresh, mode);
                     if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
                 }
             }

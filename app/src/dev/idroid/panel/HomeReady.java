@@ -68,7 +68,9 @@ final class HomeReady {
     }
 
     private void check() {
-        panel.onReady(new File(dir, NAME).exists());
+        File f = new File(dir, NAME);
+        boolean exists = f.exists();
+        panel.onReady(exists, exists ? f.lastModified() : 0L);
         SafeModeNotice.checkAndShow(activity);
     }
 }
