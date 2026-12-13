@@ -69,10 +69,10 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..5a6d941eda5da9981df8c845d0aa5641
      /// range its commands may write, named there, is settled before the host sees its progress,
      /// widened to the atom it holds (`crate::coherence`). `None` where the type is host-coherent,
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 2f2a42367be99952701aa3cde3ab5e299d8cefa4..bee4e55bde0c3880dd9c18fd9a5fd13eb79f0a29 100644
+index 9a83373d5df129eec68b51e1f36ae036bba5ab90..49ff76135eafd4cb78eb31e39b4f3639ed06cd96 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
-@@ -2535,6 +2535,7 @@ impl Building {
+@@ -2544,6 +2544,7 @@ impl Building {
          }
          if wrote {
              self.wrote();
