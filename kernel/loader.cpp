@@ -2,6 +2,7 @@
 
 #include "loader.h"
 #include "identity.h"
+#include "isa_compat.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -835,6 +836,10 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             rewrite_tpidrro(vmaddr, filesize);
+            // write_code restores permissions a whole guest page at a time.
+            // A short segment can end on a 4 KiB host boundary inside one.
+            if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
+              isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);

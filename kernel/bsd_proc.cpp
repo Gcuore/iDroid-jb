@@ -80,19 +80,35 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (pid != self && pid != 0) return Sys::fail(d::ESRCH_);
       proc::Cred cr{};
       proc::cred_of_pid(pid, &cr);  // the target's ids
+      // struct proc_bsdinfo (136 bytes) and struct proc_taskinfo (96 bytes), as XNU lays them
+      // out; PROC_PIDTASKALLINFO is the one followed by the other.
+      auto bsdinfo = [&](uint8_t* b) {
+        uint32_t v[12] = {0x10 /*LP64*/, 2 /*SRUN*/, 0, static_cast<uint32_t>(self),
+                          static_cast<uint32_t>(target_ppid), cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid,
+                          cr.svgid};
+        memcpy(b, v, 48);
+        strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
+        strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
+        uint32_t pgid = static_cast<uint32_t>(self);
+        memcpy(b + 100, &pgid, 4);
+        uint64_t start = static_cast<uint64_t>(g_start);
+        memcpy(b + 120, &start, 8);
+      };
+      auto taskinfo = [](uint8_t* b) {  // virtual/resident size; times and counts zero
+        uint64_t vsz = 1ull << 32, rsz = 64ull << 20;
+        memcpy(b, &vsz, 8);
+        memcpy(b + 8, &rsz, 8);
+      };
       switch (flavor) {
+        case 2: {  // PROC_PIDTASKALLINFO: proc_bsdinfo, then proc_taskinfo
+          uint8_t b[136 + 96] = {};
+          bsdinfo(b);
+          taskinfo(b + 136);
+          return copy_out(buf, cap, b, sizeof b);
+        }
         case 3: {  // PROC_PIDTBSDINFO
           uint8_t b[136] = {};
-          uint32_t v[12] = {0x10 /*LP64*/, 2 /*SRUN*/, 0, static_cast<uint32_t>(self),
-                            static_cast<uint32_t>(target_ppid), cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid,
-                            cr.svgid};
-          memcpy(b, v, 48);
-          strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
-          strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
-          uint32_t pgid = static_cast<uint32_t>(self);
-          memcpy(b + 100, &pgid, 4);
-          uint64_t start = static_cast<uint64_t>(g_start);
-          memcpy(b + 120, &start, 8);
+          bsdinfo(b);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 13: {  // PROC_PIDT_SHORTBSDINFO
@@ -132,11 +148,9 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           memcpy(b + 32, &idv, 4);
           return copy_out(buf, cap, b, sizeof b);
         }
-        case 4: {  // PROC_PIDTASKINFO: virtual/resident size, times, counts
+        case 4: {  // PROC_PIDTASKINFO
           uint8_t b[96] = {};
-          uint64_t vsz = 1ull << 32, rsz = 64ull << 20;
-          memcpy(b, &vsz, 8);
-          memcpy(b + 8, &rsz, 8);
+          taskinfo(b);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 30: {  // PROC_PIDPLATFORMINFO: the platform the binary was built for

@@ -14,14 +14,20 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
 #include "loader.h"
 #include "log.h"
 #include "proc.h"
 #include "shm.h"
+#include "signals.h"
+#include "torch.h"
 #include "trap.h"
+#include "vm.h"
 #include "gen/trap_names.inc"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -146,65 +152,37 @@ PersonaTable* personas() {
   return g_personas;
 }
 
-// Fileports: a descriptor sent in a Mach message (xpc_fd_create). The sender keeps a
-// duplicate at a high descriptor; another process takes it over with pidfd_getfd (or, if
-// that is refused, reopens it through /proc, which works for files).
-struct Fileport { int32_t host_pid; int32_t fd; };
-struct FileportTable {
-  shm::Lock lock;
-  uint32_t n;
-  Fileport f[4096];
-};
-FileportTable* fileports() {
-  static FileportTable* t;
-  if (!t) t = static_cast<FileportTable*>(proc::shared_slot("fileports", sizeof(FileportTable)));
-  return t;
-}
-
+// A descriptor carried by a Mach send right (xpc_fd_create).
 Sys fileport_makeport(int fd, uint64_t name_out) {
-  FileportTable* t = fileports();
-  if (!t) return Sys::fail(d::ENOMEM_);
-  int keep = fcntl(fd, F_DUPFD_CLOEXEC, 2000);
-  if (keep < 0) return Sys::fail(d::err(errno));
-  uint32_t idx;
-  {
-    shm::Hold h(t->lock);
-    idx = t->n++ % 4096;
-    t->f[idx] = {static_cast<int32_t>(getpid()), keep};
+  if (torch::is_writable_fd(fd)) return Sys::fail(d::EPERM_);
+  if (!vm::range_in_guest(name_out, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+  uint64_t key = fileport::keep(fd);
+  if (!key) {
+    int error = errno;
+    // A child inherits the warning state, but has its own descriptor table.
+    static std::atomic<pid_t> warned{0};
+    pid_t pid = getpid();
+    if (error != EBADF && warned.exchange(pid) != pid)
+      logf("ikernel: %s: no fileport for fd %d: %s", g_exe_path, fd, strerror(error));
+    return Sys::fail(d::err(error));
   }
-  uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, idx);
-  memcpy(gp<uint8_t>(name_out), &name, 4);
+  uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, key);
+  if (!name || idroid_guest_store32(gp<void>(name_out), name) < 0) {
+    if (name) ipc::port_deallocate(name);
+    else fileport::port_gone(key);
+    return Sys::fail(name ? d::EFAULT_ : d::ENOMEM_);
+  }
   return Sys::ok(0);
 }
 
 Sys fileport_makefd(uint32_t name) {
-  uint64_t idx = 0;
-  if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
-  FileportTable* t = fileports();
-  Fileport fp;
-  {
-    shm::Hold h(t->lock);
-    fp = t->f[idx % 4096];
-  }
-  int fd = -1;
-  if (fp.host_pid == getpid()) {
-    fd = fcntl(fp.fd, F_DUPFD, 0);
-  } else {
-    int pfd = static_cast<int>(syscall(SYS_pidfd_open, fp.host_pid, 0));
-    if (pfd >= 0) {
-      fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
-      close(pfd);
-    }
-    if (fd < 0) {
-      char p[64];
-      snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);
-      fd = open(p, O_RDWR);
-      if (fd < 0) fd = open(p, O_RDONLY);
-    }
-  }
+  uint64_t key;
+  if (ipc::kobject_of(name, &key) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
+  int fd = fileport::copy(key);
   if (fd < 0) {
-    ILOG(kMissing, "fileport_makefd: pid %d fd %d: %s", fp.host_pid, fp.fd, strerror(errno));
-    return Sys::fail(d::err(errno));
+    int error = errno;
+    ILOG(kMissing, "fileport_makefd: %s", strerror(error));
+    return Sys::fail(d::err(error));
   }
   return Sys::ok(static_cast<uint64_t>(fd));
 }
@@ -542,6 +520,24 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(0);
       return true;
     }
+    case B_getauid: {
+      int32_t auid = audit_auid_of(proc::asid());
+      if (!a[0] || !copy_out(a[0], &auid, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_setauid: {
+      if (proc::cred().euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
+      int32_t auid = -1;
+      if (!a[0] || !copy_in(&auid, a[0], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      auto* t = audit_table();
+      shm::Hold h(t->lock);
+      auto* s = audit_alloc_locked(t, proc::asid());
+      if (!s) { *out = Sys::fail(d::ENOMEM_); return true; }
+      s->auid = auid;
+      *out = Sys::ok(0);
+      return true;
+    }
     case B_getaudit_addr:
       if (a[0] && a[1]) {
         auto* t = audit_table();
@@ -551,6 +547,8 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           audit_write_addr(*s, gp<uint8_t>(a[0]), a[1]);
         } else {
           memset(gp<uint8_t>(a[0]), 0, a[1]);
+          int32_t def = -1;
+          if (a[1] >= 4) memcpy(gp<uint8_t>(a[0]), &def, 4);
           if (a[1] >= 40) {
             int32_t id = proc::asid();
             memcpy(gp<uint8_t>(a[0]) + 36, &id, 4);

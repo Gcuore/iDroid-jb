@@ -84,10 +84,10 @@ The in-app setup guide checks your device automatically. See
 | Requirement | Details |
 | --- | --- |
 | **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 5.13 or later (5.10 on some devices) |
+| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
 | **Memory** | 8 GB RAM |
 | **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Optional — Vulkan hardware rendering on supported GPUs (Qualcomm Adreno); falls back to CPU rendering otherwise |
+| **GPU** | Optional. Vulkan hardware rendering needs Android 11 or later and a supported GPU. Otherwise iOS draws on the CPU. |
 | **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
 
 ## Getting started

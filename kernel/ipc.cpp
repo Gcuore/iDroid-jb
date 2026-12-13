@@ -16,6 +16,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "fileport.h"
 #include "gpu.h"
 #include "iosurface.h"
 #include "lock.h"
@@ -171,6 +172,7 @@ struct Task {
   uint32_t ring[kRing];         // ports whose watcher must be told (by port id), each once
   uint32_t ring_head, ring_tail;
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
+  bool fileports_pending;       // another task released a fileport we hold
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   bool ever_used;               // slot has been allocated at least once
@@ -222,40 +224,45 @@ struct WakeBatch {
 };
 thread_local WakeBatch* g_wakes = nullptr;
 
-// Collects IOSurface ids whose last send right vanished so iosurface::port_gone (which may
-// invoke blocking GPU RPCs or fallocate) runs after g->lock is released.
-struct GoneSurfaces {
+// Releasing either handle can take other locks or block on a host call.
+// Defer it until after dropping the IPC lock.
+struct GoneHandles {
   static constexpr int kInline = 16;
-  uint32_t ids[kInline];
+  static constexpr uint64_t kFileport = 1ull << 63;
+  uint64_t ids[kInline];
   int n = 0;
-  std::vector<uint32_t> extra;
-  void push(uint32_t id) {
+  std::vector<uint64_t> extra;
+  static void release(uint64_t id) {
+    if (id & kFileport) fileport::port_gone(id & ~kFileport);
+    else iosurface::port_gone(static_cast<uint32_t>(id));
+  }
+  void push(uint64_t id) {
     if (n < kInline) ids[n++] = id;
     else extra.push_back(id);
   }
   void flush() {
-    for (int i = 0; i < n; ++i) iosurface::port_gone(ids[i]);
-    for (uint32_t id : extra) iosurface::port_gone(id);
+    for (int i = 0; i < n; ++i) release(ids[i]);
+    for (uint64_t id : extra) release(id);
     n = 0;
     extra.clear();
   }
 };
-thread_local GoneSurfaces* g_gone_surfaces = nullptr;
+thread_local GoneHandles* g_gone_handles = nullptr;
 
 struct IpcHold {
   WakeBatch batch;
-  GoneSurfaces surfaces;
+  GoneHandles handles;
   IpcHold() {
     g->lock.lock();
     g_wakes = &batch;
-    g_gone_surfaces = &surfaces;
+    g_gone_handles = &handles;
   }
   ~IpcHold() {
     g_wakes = nullptr;
-    g_gone_surfaces = nullptr;
+    g_gone_handles = nullptr;
     g->lock.unlock();
     batch.flush();
-    surfaces.flush();
+    handles.flush();
   }
   IpcHold(const IpcHold&) = delete;
   IpcHold& operator=(const IpcHold&) = delete;
@@ -473,6 +480,14 @@ void free_name_in(int t, uint32_t name) {
 }
 void free_name(uint32_t name) { free_name_in(g_task, name); }
 
+void wake_watch(Task& t) {
+  t.events.fetch_add(1, std::memory_order_release);
+  if (t.waiters.load(std::memory_order_relaxed) > 0) {
+    if (g_wakes) g_wakes->push(&t.events);
+    else shm::futex_wake_all(&t.events);
+  }
+}
+
 void post_hook(Port& p, uint32_t id) {
   if (p.hook_task < 0) return;
   Task& t = g->tasks[p.hook_task];
@@ -489,11 +504,7 @@ void post_hook(Port& p, uint32_t id) {
       t.ring_overflow = true;
     }
   }
-  t.events.fetch_add(1, std::memory_order_release);
-  if (t.waiters.load(std::memory_order_relaxed) > 0) {
-    if (g_wakes) g_wakes->push(&t.events);
-    else shm::futex_wake_all(&t.events);
-  }
+  wake_watch(t);
 }
 
 void wake(uint32_t id, bool all = true) {
@@ -609,7 +620,7 @@ void drop_io_callbacks(uint32_t wake, uint64_t key) {
 // its own to them): the port goes with its last send right.
 bool handle_object(mig::Kobj k) {
   return k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
-         k == mig::Kobj::kIoInterest ||
+         k == mig::Kobj::kIoInterest || k == mig::Kobj::kFileport ||
          k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
          k == mig::Kobj::kVoucher || k == mig::Kobj::kEventlink || k == mig::Kobj::kTaskIdentityToken;
 }
@@ -647,10 +658,11 @@ void drop_send(uint32_t id) {
     }
     if (p.used && p.kind == Kind::kKobj && handle_object(p.kobj)) {
       if (p.kobj == mig::Kobj::kMemEntry && p.alive) memobj::port_gone(p.kobj_data);
-      if (p.kobj == mig::Kobj::kIoSurface && p.alive) {
-        uint32_t sid = static_cast<uint32_t>(p.kobj_data);
-        if (g_gone_surfaces) g_gone_surfaces->push(sid);
-        else iosurface::port_gone(sid);
+      if ((p.kobj == mig::Kobj::kIoSurface || p.kobj == mig::Kobj::kFileport) && p.alive) {
+        uint64_t handle = p.kobj == mig::Kobj::kFileport ? GoneHandles::kFileport | p.kobj_data
+                                                         : static_cast<uint32_t>(p.kobj_data);
+        if (g_gone_handles) g_gone_handles->push(handle);
+        else GoneHandles::release(handle);
       }
       // A shared event's port of the GPU's: its name goes with it.
       if (p.kobj == mig::Kobj::kIoConnect && p.alive && (p.kobj_data & gpu::kEventPortTag))
@@ -1438,7 +1450,7 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   }
   return true;
 }
-bool g_watch_started = false;
+std::atomic<bool> g_watch_started{false};
 ReadyHook g_hook = nullptr;
 
 void* timer_main(void*) {
@@ -1479,7 +1491,8 @@ void kick_timer() {
   futex_private_wake(&g_timer_seq);
 }
 
-// Delivers this task's port notifications to kevent (in this process).
+// Delivers this task's port notifications, including remote fileport releases
+// for a process which may never use a kqueue.
 void* watch_main(void*) {
   Task& t = g->tasks[g_task];
   while (true) {
@@ -1488,8 +1501,11 @@ void* watch_main(void*) {
     std::vector<uint64_t> overflow;
     uint32_t seq = 0;
     bool sleep_now = false;
+    bool collect = false;
     {
       IpcHold h;
+      collect = t.fileports_pending;
+      t.fileports_pending = false;
       if (t.ring_overflow) {
         t.ring_overflow = false;
         for (uint32_t id = 1; id < g->port_hi; ++id) {
@@ -1512,6 +1528,7 @@ void* watch_main(void*) {
         sleep_now = true;
       }
     }
+    if (collect) fileport::collect();
     for (uint64_t c : overflow)
       if (g_hook) g_hook(c);
     for (int i = 0; i < nbatch; ++i)
@@ -1524,11 +1541,15 @@ void* watch_main(void*) {
   return nullptr;
 }
 
-void start_watch() {
-  if (g_watch_started) return;
-  g_watch_started = true;
+bool start_watch() {
+  if (g_watch_started) return true;
+  IpcHold h;
+  if (g_watch_started) return true;
   pthread_t th;
-  create_host_thread(&th, nullptr, watch_main, nullptr);
+  if (create_host_thread(&th, nullptr, watch_main, nullptr)) return false;
+  pthread_detach(th);
+  g_watch_started = true;
+  return true;
 }
 
 int new_task(int32_t pid) {
@@ -1591,6 +1612,16 @@ void init(int32_t pid) {
 
 int current_task() { return g_task; }
 
+int watch_fileports() { return start_watch() ? g_task : -1; }
+
+void notify_fileport_drop(int task) {
+  IpcHold h;
+  Task& t = g->tasks[task];
+  if (!t.used || t.fileports_pending) return;
+  t.fileports_pending = true;
+  wake_watch(t);
+}
+
 int task_create_for_spawn(int32_t pid, int parent) {
   IpcHold h;
   int t = new_task(pid);
@@ -1617,7 +1648,7 @@ void become_task(int t) {
   // In a new process (after fork): this process is task t; helper threads restart.
   g_task = t;
   g_wakes = nullptr;
-  g_gone_surfaces = nullptr;
+  g_gone_handles = nullptr;
   g_timer_started = false;
   g_watch_started = false;
   g_ntimers = 0;

@@ -45,6 +45,35 @@ var pauthCases = []struct {
 	{"ret", 0xD65F03C0, 0},
 }
 
+func TestHostOptions(t *testing.T) {
+	hw := func(bits ...uint64) func(uint64) bool {
+		return func(bit uint64) bool {
+			return slices.Contains(bits, bit)
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		goos    string
+		goarch  string
+		hwcap   func(uint64) bool
+		ldar    bool
+		noPauth bool
+	}{
+		{"Android without RCpc or PAuth", "android", "arm64", hw(), true, true},
+		{"Android with both", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false},
+		{"Android without RCpc", "android", "arm64", hw(hwcapPACA), true, false},
+		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC), false, true},
+		{"Linux without RCpc or PAuth", "linux", "arm64", hw(), true, true},
+		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false},
+		{"not arm64", "android", "386", hw(), false, false},
+	} {
+		got := hostOptions(c.goos, c.goarch, c.hwcap)
+		if got != (Options{Ldar: c.ldar, NoPauth: c.noPauth}) {
+			t.Errorf("%s: got %+v, want Ldar %v NoPauth %v", c.name, got, c.ldar, c.noPauth)
+		}
+	}
+}
+
 func TestPlainPauth(t *testing.T) {
 	for _, c := range pauthCases {
 		if got := plainPauth(c.in); got != c.want {
@@ -280,7 +309,7 @@ func TestMalformedCacheHeader(t *testing.T) {
 						t.Fatalf("prepareCacheFile panicked: %v", r)
 					}
 				}()
-				return prepareCacheFile(path, Options{})
+				return prepareCacheFile(path, Options{}, true)
 			}()
 			if err == nil {
 				t.Fatal("malformed cache accepted")

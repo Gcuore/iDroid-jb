@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
@@ -41,6 +42,7 @@ public final class SettingsActivity extends Activity {
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
+    private AlertDialog crashes;
 
     @Override protected void onStart() {
         super.onStart();
@@ -49,6 +51,7 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onStop() {
         diagnostics.pause();
+        if (crashes != null) crashes.dismiss();
         super.onStop();
     }
     private boolean checking, collecting;
@@ -173,6 +176,8 @@ public final class SettingsActivity extends Activity {
                     v -> InstallActivity.pick(this));
             row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
                     v -> { Installer.recover(this); InstallHistory.show(this); });
+            row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
+                    v -> NetworkCheck.show(this, current));
         }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -182,6 +187,16 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> {
                         prefs.edit().putBoolean(MainActivity.PIP, checked).apply();
                         button.post(this::render);  // (not inside the switch's own callback)
+                    });
+        }
+        if (current == Device.PHONE && android.os.Build.VERSION.SDK_INT >= 30) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
+            ui.switchRow(g, getString(R.string.settings_nav_bar),
+                    getString(on ? R.string.settings_nav_bar_on : R.string.settings_nav_bar_off), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.NAV_BAR, checked).apply();
+                        button.post(this::render);
                     });
         }
         if (current == Device.WATCH) {
@@ -201,7 +216,7 @@ public final class SettingsActivity extends Activity {
             LinearLayout screen = group(getString(R.string.phone_display));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                     v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), display.scale + "× · " + display.mode(),
+            row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
@@ -216,6 +231,21 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
+        float allowed = Gpu.allowedRate(this, false);
+        if (allowed > Gpu.CAP_HZ + 1) {
+            // A screen faster than 60 Hz: iOS draws at its rate unless limited here.
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(Gpu.CAP_60, false);
+            LinearLayout rate = group(null);
+            ui.switchRow(rate, getString(R.string.settings_cap60),
+                    on ? getString(R.string.settings_cap60_on)
+                       : getString(R.string.settings_cap60_off, Math.round(allowed)), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(Gpu.CAP_60, checked).apply();
+                        button.post(this::render);
+                    });
+            ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
+        }
         if (Gpu.carriesTurnip(this)) {
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
             LinearLayout gpu = group(null);
@@ -241,6 +271,8 @@ public final class SettingsActivity extends Activity {
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
+        if (Device.current(this).ios())
+            row(g, getString(R.string.crashes_title), getString(R.string.crashes_detail), v -> showCrashes());
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
@@ -285,15 +317,20 @@ public final class SettingsActivity extends Activity {
                 .show();
     }
 
+    private String qualityLabel(PhoneDisplay mode) {
+        return mode.quality == PhoneDisplay.AUTO ? getString(R.string.phone_quality_auto)
+                : mode.scale + "× · " + mode.mode();
+    }
+
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
-        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3};
+        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3, PhoneDisplay.AUTO};
         String[] labels = new String[choices.length];
         int checked = 0;
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
-            if (n == (zoom ? current.points : current.scale)) checked = i;
-            PhoneDisplay mode = zoom ? new PhoneDisplay(n, current.scale) : new PhoneDisplay(current.points, n);
-            labels[i] = zoom ? getString(R.string.phone_points, n) : n + "× · " + mode.mode();
+            if (n == (zoom ? current.points : current.quality)) checked = i;
+            labels[i] = zoom ? getString(R.string.phone_points, n)
+                    : qualityLabel(new PhoneDisplay(current.points, n));
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
             prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();
@@ -405,6 +442,38 @@ public final class SettingsActivity extends Activity {
             }
             if (newer != null) UpdateCheck.offer(this, newer, false);
         });
+    }
+
+    /** Read only when opened. No archive, saved history or share intent. */
+    private void showCrashes() {
+        Device device = Device.current(this);
+        if (!device.ios() || crashes != null) return;
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.crashes_title)
+                .setMessage(R.string.crashes_reading).setPositiveButton(android.R.string.ok, null).show();
+        crashes = dialog;
+        dialog.setOnDismissListener(d -> crashes = null);
+        new Thread(() -> {
+            java.util.List<AppCrashes.Entry> entries;
+            try {
+                entries = AppCrashes.read(new java.io.File(device.home(this), "ikernel.log"));
+            } catch (IOException | SecurityException | UnsupportedOperationException e) {
+                entries = null;
+            }
+            final java.util.List<AppCrashes.Entry> found = entries;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
+                if (device != Device.current(this)) { dialog.dismiss(); return; }
+                if (found == null) { dialog.setMessage(getString(R.string.crashes_failed)); return; }
+                StringBuilder message = new StringBuilder(getString(R.string.crashes_scope,
+                        AppCrashes.GROUPS, AppCrashes.LIMIT / 1024));
+                if (found.isEmpty()) message.append("\n\n").append(getString(R.string.crashes_empty));
+                for (AppCrashes.Entry e : found) {
+                    message.append("\n\n").append(getString(e.extension ? R.string.crashes_extension
+                            : R.string.crashes_app, e.process, e.signal, e.count));
+                }
+                dialog.setMessage(message);
+            });
+        }, "app-crashes").start();
     }
 
     /** The logs in an archive (LogShare), made on a thread of its own, then the share sheet. */

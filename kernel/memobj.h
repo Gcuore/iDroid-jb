@@ -20,6 +20,14 @@ void init();
 // send right name in *name.
 int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name);
 
+// Whose ledger an entry's pages may be given to (mach_memory_entry_ownership): an object of
+// its own made with MAP_MEM_NAMED_CREATE and MAP_MEM_LEDGER_TAGGED or MAP_MEM_PURGABLE, not
+// a copy or the pages of a region of no such object. An entry of part of such an object (a
+// sub-entry, a region over part of its mapping) is the object's own entry here, so it can
+// give them as XNU's cannot (tests/abi/deviations.txt).
+enum class Ledger : uint8_t { kNone, kTagged, kPurgeable };
+Ledger ledger_of(uint64_t index);
+
 // A port naming entry `index` is gone (its last send right was released).
 void port_gone(uint64_t index);
 
@@ -52,10 +60,14 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst);
 // yet (8). The pages before it are zeroed, it and those after it are left as they were.
 int zero(uint64_t addr, uint64_t size);
 
-// Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected
-// CoW snapshot range whose logical protection includes PROT_WRITE, restores writable
-// protection (letting Linux MAP_PRIVATE CoW duplicate only touched pages) and returns true.
+// Async-signal-safe SIGSEGV handler hooks: handle_write_fault() checks signal/code/pc
+// eligibility (accepting SEGV_ACCERR as well as SEGV_MAPERR for Linux 4.19 kernels with
+// CONFIG_SPECULATIVE_PAGE_FAULT, while rejecting instruction-fetch and user-sent signals)
+// and delegates to on_write_fault(). If `addr` lies in a write-protected CoW snapshot range
+// whose logical protection includes PROT_WRITE, restores writable protection (letting Linux
+// MAP_PRIVATE CoW duplicate only touched pages) and returns true.
 bool on_write_fault(uint64_t addr);
+bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
 
 // Unprotects any write-protected CoW snapshot range overlapping [addr, addr + len) before
 // host kernel syscalls (read/pread/recv/madvise) write into it. Returns true if any range

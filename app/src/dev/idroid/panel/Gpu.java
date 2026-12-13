@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.os.Build;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
@@ -42,6 +43,11 @@ final class Gpu {
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
     private Gpu() { }
+
+    // The host and its Vulkan library need pthread_cond_clockwait and memfd_create.
+    static boolean supportsHost() {
+        return Build.VERSION.SDK_INT >= 30;
+    }
 
     /**
      * Mesa's Turnip and what loads it (scripts/build-gpu.sh driver; gpu/README.md), where the
@@ -92,6 +98,7 @@ final class Gpu {
      * two-plane blends it composites with).
      */
     static List<String> start(Context c, File home, PhoneDisplay display) {
+        if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
@@ -106,11 +113,12 @@ final class Gpu {
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
                 if (!hasMacBundle) return Collections.emptyList();
             }
+            List<Boolean> order = drivers(c, home);
             log.delete();
-            boolean watch = Device.current(c) == Device.WATCH;
+            boolean watch = device == Device.WATCH;
             boolean stuck = false;
             for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : drivers(c, home)) {
+            for (boolean turnip : order) {
                 boolean small = pass == 1;
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
@@ -169,6 +177,7 @@ final class Gpu {
      * carries it. A few seconds; not on the main thread.
      */
     static Probe probe(Context c) {
+        if (!supportsHost()) return Probe.NO_HOST;
         File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
         if (!host.exists()) return Probe.NO_HOST;
         File home = Kernel.home(c);
@@ -203,19 +212,27 @@ final class Gpu {
 
     /**
      * The drivers to try, in order: false for the device's own, true for Turnip. Turnip only
-     * where the package carries it; first where the last host that took a device had it, with
+     * where the package carries it; first if it worked last or macOS lost the system GPU early, with
      * this package and this system (`home`'s record, stamped: an update of either can change
      * which driver takes the device, the device's own first again then; none given: the device's
      * own first).
      */
     private static List<Boolean> drivers(Context c, File home) {
         boolean carried = carriesTurnip(c);
-        boolean last = carried && home != null
-                && Kernel.lines(new File(home, DRIVER)).equals(java.util.Arrays.asList("turnip", stamp(c)));
+        boolean preferTurnip = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
         List<Boolean> order = new ArrayList<>();
-        order.add(last);
-        if (carried) order.add(!last);
+        order.add(preferTurnip);
+        if (carried) order.add(!preferTurnip);
         return order;
+    }
+
+    static boolean preferTurnip(File home, String stamp, Device device) {
+        List<String> record = Kernel.lines(new File(home, DRIVER));
+        if (record.equals(java.util.Arrays.asList("turnip", stamp))) return true;
+        // The probe only creates a device. It can still be lost drawing the first
+        // login frame. Check the previous boot's first 64 KiB before clearing it.
+        return device == Device.MAC && record.equals(java.util.Arrays.asList("system", stamp))
+                && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
     }
 
     static boolean carriesTurnip(Context c) {
@@ -379,9 +396,21 @@ final class Gpu {
         // PanelView caps only its own window and layer requests at 60 Hz while saver
         // is on, and lets them back to the guest's rate when saver goes off. While
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
+        // Settings' 60 Hz limit lowers that rate, for this boot, the same way: the guest then
+        // paces its frames at 60 Hz and PanelView asks the panel for its reported rate.
         float allowed = allowedRate(c, false);
+        if (capped60(c) && allowed > CAP_HZ) allowed = CAP_HZ;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
+    }
+
+    /** The preference (in "panel") that limits the guest to {@link #CAP_HZ} from the next boot. */
+    static final String CAP_60 = "cap-60hz";
+    static final float CAP_HZ = 60;
+
+    /** Whether Settings limits the guest's refresh rate to {@link #CAP_HZ}. */
+    static boolean capped60(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CAP_60, false);
     }
 
     /**

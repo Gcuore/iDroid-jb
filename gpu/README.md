@@ -1,5 +1,9 @@
 # Hardware rendering
 
+The app uses CPU rendering on Android 10. The GPU host needs Android 11 or later.
+On Android 11 the display link assigns each live buffer an ID until the reader removes it.
+On Android 12 and later it uses the platform buffer IDs.
+
 iOS draws with Metal. Here Metal's commands are carried out by the Android device's GPU
 through Vulkan, with [reims-vgpu](https://github.com/steelbrain/reims-vgpu) (a
 paravirtual Metal device made for macOS guests) doing both ends of it:

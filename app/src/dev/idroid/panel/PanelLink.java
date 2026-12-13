@@ -44,6 +44,9 @@ final class PanelLink {
     static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
     static final int USAGE_HOME = 0x40;
+    // Media keys of the consumer page (HID Usage Tables, 15).
+    static final int USAGE_PLAY = 0xB0, USAGE_PAUSE = 0xB1, USAGE_NEXT = 0xB5, USAGE_PREVIOUS = 0xB6,
+            USAGE_PLAY_PAUSE = 0xCD, USAGE_MUTE = 0xE2;
 
     interface Listener {
         /** A frame: width * height RGBA pixels in `pixels` (valid until the call returns). */
@@ -65,6 +68,7 @@ final class PanelLink {
     private volatile Socket socket;
     private long touchTime;  // the time the server has for the touches and samples that follow
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
+    private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     private Thread reader, writer;
 
     PanelLink(Listener listener, android.content.Context context) {
@@ -174,7 +178,9 @@ final class PanelLink {
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
     void ringer(boolean ring) {
+        if (ringerSet && ringer == ring) return;
         ringer = ring;
+        ringerSet = true;
         sendRinger();
     }
 

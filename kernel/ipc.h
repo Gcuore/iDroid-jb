@@ -22,6 +22,9 @@ inline constexpr int kMaxTasks = 512;
 // Creates the shared IPC tables (in the shared arena) and the first task.
 void init(int32_t pid);
 int current_task();
+// Subscribe the current task to remote fileport releases. Returns its slot or -1.
+int watch_fileports();
+void notify_fileport_drop(int task);
 
 // Processes: a new task for a spawned child (inherits the parent's special ports), the
 // switch to it in the new process, and its teardown when the process ends.

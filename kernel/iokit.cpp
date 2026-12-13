@@ -1547,6 +1547,7 @@ struct HidService {
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
+  uint32_t pointer_buttons = 0;
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
@@ -1558,7 +1559,7 @@ struct {
   bool moved, two_finger, dragging;
   int source;
   float start_x, start_y, last_x[2], last_y[2];
-  uint64_t last_tap_ns;
+  uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
 
 // The service of a node (made on first use), or of a usage page. Lock held.
@@ -1697,6 +1698,16 @@ struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
   uint32_t button_mask, pad;
 };
 static_assert(sizeof(HidPointerEventData) == 48);
+
+// IOHIDEventCreateButtonEvent serialized by IOHIDEventCreateData on macOS 26B131.
+struct HidButtonEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t mask, pressure;
+  uint8_t number, clicks, pad[2];
+  uint32_t state;
+};
+static_assert(sizeof(HidButtonEventData) == 32);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
@@ -2096,6 +2107,8 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   struct {
     HidEventHeader h;
     HidPointerEventData e;
+    HidEventHeader child;
+    HidButtonEventData button;
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
@@ -2108,6 +2121,26 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   q.e.y = dy;
   q.e.z = 0.0;
   q.e.button_mask = button_mask;
+  uint32_t changed = d.pointer_buttons ^ button_mask;
+  d.pointer_buttons = button_mask;
+  if (!changed) {
+    hid_enqueue(d, &q, sizeof q.h + sizeof q.e);
+    return;
+  }
+  // IOHIDEvent::relativePointerEvent reports the transition as a child.
+  // The trackpad presses or releases one button at a time.
+  q.h.event_count = 2;
+  q.child = q.h;
+  q.child.options = kHidOptAbsolute;
+  q.button.size = sizeof q.button;
+  q.button.type = 2;
+  q.button.options = kHidOptAbsolute;
+  q.button.depth = 1;
+  q.button.mask = button_mask;
+  q.button.number = changed == 1 ? 1 : 2;
+  q.button.clicks = 1;
+  q.button.state = button_mask != 0;
+  q.button.pressure = q.button.state << 16;
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -2144,11 +2177,11 @@ void input_from_host(const hostlink::Input& in) {
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
     } else if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
       // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
-      // tap-and-drag, two-finger right-click, and two-finger scroll.
+      // tap-and-drag, hold-and-drag, two-finger right-click, and two-finger scroll.
       if (in.kind == hostlink::Input::kDisconnected) {
-        if ((g_trackpad.down[0] || g_trackpad.down[1]) && g_trackpad.source == in.source) {
+        if (g_trackpad.source == in.source) {
           if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-          g_trackpad.down[0] = g_trackpad.down[1] = g_trackpad.dragging = false;
+          g_trackpad = {};
         }
         return;
       }
@@ -2162,11 +2195,12 @@ void input_from_host(const hostlink::Input& in) {
         else if (g_touch_rotate == 270) { *out_dx = raw_dy; *out_dy = -raw_dx; }
         else { *out_dx = raw_dx; *out_dy = raw_dy; }
       };
+      const uint64_t when = in.time_ns ? in.time_ns : now_ns();
       if (in.b == 0) {  // finger down
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
-          uint64_t now_ns = in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0);
-          bool drag = (fi == 0 && g_trackpad.last_tap_ns && now_ns > g_trackpad.last_tap_ns &&
-                       now_ns - g_trackpad.last_tap_ns < 300'000'000ULL);
+          bool drag = (fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
+                       when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL);
+          g_trackpad.down_ns = when;
           g_trackpad.source = in.source;
           g_trackpad.moved = false;
           g_trackpad.two_finger = false;
@@ -2198,7 +2232,16 @@ void input_from_host(const hostlink::Input& in) {
         if (fi == 0) {
           const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
           const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
-          if (tx * tx + ty * ty > 64.0) g_trackpad.moved = true;
+          if (!g_trackpad.moved && tx * tx + ty * ty > 64.0) {
+            // A title bar can consume tap-and-drag as a double click. Start a
+            // single press only when a stationary hold turns into motion.
+            if (!g_trackpad.two_finger && !g_trackpad.dragging && when >= g_trackpad.down_ns &&
+                when - g_trackpad.down_ns >= 350'000'000ULL) {
+              pointer_from_host(*p, 0.0, 0.0, 1, in.time_ns);
+              g_trackpad.dragging = true;
+            }
+            g_trackpad.moved = true;
+          }
         }
         if (g_trackpad.two_finger) {
           if (fi == 0 && std::abs(dy) > 0.5) {
@@ -2220,7 +2263,7 @@ void input_from_host(const hostlink::Input& in) {
             const uint32_t btn = g_trackpad.two_finger ? 2 : 1;
             pointer_from_host(*p, 0.0, 0.0, btn, in.time_ns);
             pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
-            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : (in.time_ns ? in.time_ns : mach_time_of(p->input_time, 0));
+            g_trackpad.last_tap_ns = g_trackpad.two_finger ? 0 : when;
           } else {
             g_trackpad.last_tap_ns = 0;
           }
@@ -2229,8 +2272,15 @@ void input_from_host(const hostlink::Input& in) {
       }
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
-    g_ringer_on = in.b != 0;
-    if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone)) enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
+    // Only emit a HID transition when the switch actually moves: PanelLink sends the
+    // current ringer position on every reconnect (such as reopening the app), and
+    // re-enqueuing an unchanged position injects a spurious ringer event into iOS (#1103).
+    const bool ring = in.b != 0;
+    if (ring != g_ringer_on) {
+      g_ringer_on = ring;
+      if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone))
+        enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
+    }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
     HidService* d = (page == kUsagePageKeyboard)
@@ -3114,6 +3164,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         inband_out = static_cast<uint32_t>(inband.size() - 8);
         obytes.assign(inband.begin() + 8, inband.end());
+      } else if (cls == "AppleKeyStore" && selector == 17) {
+        // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
+        // MobileKeyBag reads the integer "sls" as the device lock state. On a device
+        // without a passcode that state is 3 (disabled), distinct from selector 7's flags.
+        constexpr uint8_t state[] = {0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3};
+        if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = sizeof state;
+        memcpy(obytes.data(), state, sizeof state);
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;

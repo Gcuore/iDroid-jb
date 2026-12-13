@@ -86,11 +86,20 @@ jobs:
         run: |
           mkdir -p build/host/java-classes
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java
+          java -cp build/host/java-classes dev.idroid.panel.PhoneDisplayTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/TorchLinkState.java tests/host/TorchLinkTest.java
           java -cp build/host/java-classes dev.idroid.panel.TorchLinkTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/IpaSpace.java tests/host/IpaSpaceTest.java
+          java -cp build/host/java-classes dev.idroid.panel.IpaSpaceTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java
           java -cp build/host/java-classes dev.idroid.panel.InstallJobsTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/MotionAxes.java tests/host/MotionAxesTest.java
+          java -cp build/host/java-classes dev.idroid.panel.MotionAxesTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -143,8 +152,9 @@ jobs:
       - name: go vet and test
         working-directory: tools/fwprep
         run: |
-          go vet ./...
-          go test ./...
+          ./with-apfs.sh vet ./...
+          ./with-apfs.sh test ./...
+          ./with-apfs.sh test -run '^TestReader' github.com/blacktop/go-apfs
 
   local:
     needs: build

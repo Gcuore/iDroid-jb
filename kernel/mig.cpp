@@ -7,6 +7,7 @@
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <time.h>
 
 #include <atomic>
 #include <cstring>
@@ -19,8 +20,12 @@
 #include "proc.h"
 #include "memobj.h"
 #include "iokit.h"
+#include "isa_compat.h"
 #include "signals.h"
+#include "trap.h"
 #include "gen/mig_names.inc"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::mig {
 namespace {
@@ -165,6 +170,51 @@ class Reply {
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+
+// mach/processor_info.h and mach/machine.h: four cumulative natural_t
+// counters per processor, in user, system, idle, nice order.
+void processor_load(uint32_t* ticks, int count) {
+  if (FILE* stat = fopen("/proc/stat", "re")) {
+    char line[512];
+    while (fgets(line, sizeof line, stat)) {
+      int cpu;
+      unsigned long long user, nice, system, idle, wait, irq, soft;
+      if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu", &cpu, &user, &nice,
+                 &system, &idle, &wait, &irq, &soft) != 8 || cpu < 0 || cpu >= count) continue;
+      auto* row = ticks + cpu * 4;
+      row[0] = user;
+      row[1] = system + irq + soft;
+      row[2] = idle + wait;
+      row[3] = nice;
+    }
+    fclose(stat);
+    return;
+  }
+  // Android apps often cannot read /proc/stat. cpuidle exposes aggregate
+  // idle residency in microseconds, but cannot split busy time by privilege.
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t elapsed = ts.tv_sec * 1000000ull + ts.tv_nsec / 1000;
+  for (int cpu = 0; cpu < count; ++cpu) {
+    uint64_t idle = 0;
+    int state = 0;
+    for (;; ++state) {
+      char path[128];
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpuidle/state%d/time", cpu, state);
+      FILE* f = fopen(path, "re");
+      if (!f) break;
+      unsigned long long us;
+      int got = fscanf(f, "%llu", &us);
+      fclose(f);
+      if (got != 1) break;
+      idle += us;
+    }
+    if (state && idle <= elapsed) {
+      ticks[cpu * 4] = (elapsed - idle) / 10000;
+      ticks[cpu * 4 + 2] = idle / 10000;
+    }
+  }
+}
 uint64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
@@ -217,11 +267,13 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
+      if (cap < 8) return 0;
       int32_t pid = ipc::pid_of_task(task);
       proc::Cred cr{};
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
-      int32_t v[8] = {-1, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                      static_cast<int32_t>(cr.rgid), pid, proc::asid_of_pid(pid), 1};
+      int32_t asid = proc::asid_of_pid(pid);
+      int32_t v[8] = {trap::audit_auid_of(asid), static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid),
+                      static_cast<int32_t>(cr.ruid), static_cast<int32_t>(cr.rgid), pid, asid, 1};
       memcpy(out, v, 32);
       return 8;
     }
@@ -360,6 +412,34 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   uint32_t& n = *out_size;
   int32_t buf[128];
   switch (rq.id) {
+    case gen::MIG_host_processor_info: {
+      // mach_host.defs: one out-of-line array, then processor and word counts.
+      if (rq.data_size < 4) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      int32_t flavor = arg<int32_t>(rq, 0);
+      int count = ncpu();
+      if (count <= 0 || (flavor != 1 && flavor != 2)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // The IPC layer copies the descriptor after serve() returns.
+      static thread_local std::vector<uint32_t> words;
+      if (flavor == 1) {  // PROCESSOR_BASIC_INFO
+        words.clear();
+        for (int i = 0; i < count; ++i)
+          words.insert(words.end(), {0x0100000c, 2, 1, uint32_t(i), uint32_t(i == 0)});
+      } else {  // PROCESSOR_CPU_LOAD_INFO
+        words.assign(count * 4, 0);
+        processor_load(words.data(), count);
+      }
+      ReplySpec sp;
+      sp.has_ool = true;
+      sp.ool = words.data();
+      sp.ool_len = words.size() * sizeof(uint32_t);
+      sp.u32(count);
+      sp.u32(words.size());
+      n = r.spec(sp);
+      return 0;
+    }
     case gen::MIG_host_info: case gen::MIG_host_statistics64_from_user: case gen::MIG_host_statistics_from_user: {
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
@@ -598,6 +678,42 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       return 0;
     }
+    case gen::MIG_mach_memory_entry_ownership_from_user: {
+      // (memory entry) [owner] ledger_tag, ledger_flags: whose footprint the entry's pages count
+      // in. Core Audio's MemorySample gives a client's sound (a system sound, the keyboard's
+      // click) to the client's identity token this way before it maps it, and drops the sound
+      // where the call fails. There are no ledgers here, so nothing moves; what XNU answers
+      // (tests/abi/memory_entry_ownership.c), in its order: flags other than
+      // VM_LEDGER_FLAGS_USER are refused; giving the pages to another task, the network tag
+      // and the no-footprint flags need com.apple.private.memory.ownership_transfer (audiomxd
+      // has it); then refused are tags outside VM_LEDGER_TAG_UNCHANGED..VM_LEDGER_TAG_MAX and
+      // what is no entry or has no object of its own to give, and VM_LEDGER_TAG_NONE for one
+      // that is not purgeable. An owner that is no task is none.
+      const int32_t tag = arg<int32_t>(rq, 0), flags = arg<int32_t>(rq, 4);
+      if (flags & ~3) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const int me = ipc::current_task();
+      uint64_t od = 0;
+      const Kobj owner = rq.nports ? ipc::kobject_of(rq.ports[0], &od) : Kobj::kNone;
+      const bool other = (owner == Kobj::kTask && static_cast<int>(od) != me) ||
+                         (owner == Kobj::kTaskIdentityToken &&
+                          (static_cast<int>(static_cast<uint32_t>(od)) != me ||
+                           static_cast<int32_t>(od >> 32) != ipc::pid_of_task(me)));
+      char value[16];
+      if ((other || tag == 2 /*VM_LEDGER_TAG_NETWORK*/ || flags) &&
+          !trap::entitlement(g_exe_path, "com.apple.private.memory.ownership_transfer", value, sizeof value)) {
+        n = r.simple(8 /*KERN_NO_ACCESS*/);
+        return 0;
+      }
+      const memobj::Ledger ledger =
+          kind == Kobj::kMemEntry ? memobj::ledger_of(rq.kobj_data) : memobj::Ledger::kNone;
+      const bool ok = tag >= -1 && tag <= 5 && ledger != memobj::Ledger::kNone &&
+                      (tag != 0 || ledger == memobj::Ledger::kPurgeable);
+      n = r.simple(ok ? KERN_SUCCESS : KERN_INVALID_ARGUMENT);
+      return 0;
+    }
     default:
       break;
   }
@@ -672,6 +788,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int kr = (target_task != ipc::current_task())
                    ? memobj::remap_remote(target_task, &addr, size, mask, flags, src, copy, &cur, &max)
                    : memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max);
+      if (!kr && cur == 5 /* read + execute */ && target_task == ipc::current_task())
+        isa_compat::note_copy(src, addr, size);
       if (kr) {
         n = r.simple(kr);
       } else {
