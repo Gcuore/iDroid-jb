@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -169,7 +170,13 @@ class Reply {
   bool complex_ = false;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+int ncpu() {
+  static const int cached = [] {
+    long n = sysconf(_SC_NPROCESSORS_CONF);
+    return n > 0 ? static_cast<int>(n) : 1;
+  }();
+  return cached;
+}
 
 // mach/processor_info.h and mach/machine.h: four cumulative natural_t
 // counters per processor, in user, system, idle, nice order.
@@ -216,9 +223,73 @@ void processor_load(uint32_t* ticks, int count) {
   }
 }
 uint64_t memsize() {
-  struct sysinfo si;
-  sysinfo(&si);
-  return static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  static const uint64_t cached = [] {
+    struct sysinfo si{};
+    sysinfo(&si);
+    return static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  }();
+  return cached;
+}
+
+uint64_t host_page_size() {
+  static const uint64_t cached = [] {
+    long p = sysconf(_SC_PAGESIZE);
+    return p > 0 ? static_cast<uint64_t>(p) : 4096ull;
+  }();
+  return cached;
+}
+
+// Fast stack-only /proc/<pid>/statm reader; caches self's vsize/rss for 50 ms so repeated
+// TASK_VM_INFO / TASK_BASIC_INFO polls avoid stdio allocation and /proc open churn.
+void read_statm(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out) {
+  static std::atomic<uint64_t> s_last_ms{0};
+  static std::atomic<uint64_t> s_vsize{512ull << 20};
+  static std::atomic<uint64_t> s_rss{64ull << 20};
+  uint64_t now_ms = 0;
+  if (hpid <= 0) {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+    uint64_t prev = s_last_ms.load(std::memory_order_relaxed);
+    if (prev && now_ms - prev < 50) {
+      *vsize_out = s_vsize.load(std::memory_order_relaxed);
+      *rss_out = s_rss.load(std::memory_order_relaxed);
+      return;
+    }
+  }
+  uint64_t vsize = 512ull << 20;
+  uint64_t rss = 64ull << 20;
+  char path[48];
+  if (hpid > 0) snprintf(path, sizeof path, "/proc/%d/statm", hpid);
+  else memcpy(path, "/proc/self/statm", 17);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n > 0) {
+      buf[n] = '\0';
+      char* p = buf;
+      auto parse_u64 = [&]() -> uint64_t {
+        while (*p == ' ' || *p == '\t') ++p;
+        uint64_t v = 0;
+        while (*p >= '0' && *p <= '9') v = v * 10 + static_cast<uint64_t>(*p++ - '0');
+        return v;
+      };
+      uint64_t s_vm = parse_u64();
+      uint64_t s_rs = parse_u64();
+      uint64_t pg = host_page_size();
+      if (s_vm) vsize = s_vm * pg;
+      if (s_rs) rss = s_rs * pg;
+    }
+  }
+  if (hpid <= 0) {
+    s_vsize.store(vsize, std::memory_order_relaxed);
+    s_rss.store(rss, std::memory_order_relaxed);
+    s_last_ms.store(now_ms, std::memory_order_relaxed);
+  }
+  *vsize_out = vsize;
+  *rss_out = rss;
 }
 
 // host_info / host_statistics flavors, as integer_t arrays.
@@ -266,6 +337,54 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
 uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
+    case 2:    // TASK_BASIC_INFO_32
+    case 5: {  // TASK_BASIC_INFO_64 (10 integer_t = 40 bytes on arm64: suspend_count, virtual_size, resident_size, user_time, system_time, policy)
+      int32_t pid = ipc::pid_of_task(task);
+      int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
+      uint64_t vsize = 0, rss = 0;
+      read_statm(hpid, &vsize, &rss);
+      rusage ru{};
+      if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
+      uint8_t raw[40] = {};
+      if (flavor == 5) {
+        // suspend_count(4), pad(4), virtual_size(8), resident_size(8), user_time(8), system_time(8) — packed(4) in XNU:
+        // suspend_count(0), virtual_size(4), resident_size(12), user_time(20), system_time(28), policy(36)
+        uint32_t zero = 0, policy = 1;
+        int32_t ut[2] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec)};
+        int32_t st[2] = {static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+        memcpy(raw + 0, &zero, 4);
+        memcpy(raw + 4, &vsize, 8);
+        memcpy(raw + 12, &rss, 8);
+        memcpy(raw + 20, ut, 8);
+        memcpy(raw + 28, st, 8);
+        memcpy(raw + 36, &policy, 4);
+        uint32_t n = cap < 10 ? cap : 10;
+        memcpy(out, raw, n * 4);
+        return n;
+      } else {
+        uint32_t v32 = vsize > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(vsize);
+        uint32_t r32 = rss > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(rss);
+        int32_t v[8] = {0, static_cast<int32_t>(v32), static_cast<int32_t>(r32),
+                        static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec),
+                        static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec), 1};
+        uint32_t n = cap < 8 ? cap : 8;
+        memcpy(out, v, n * 4);
+        return n;
+      }
+    }
+    case 3: {  // TASK_EVENTS_INFO (8 integer_t = 32 bytes)
+      rusage ru{};
+      getrusage(RUSAGE_SELF, &ru);
+      int32_t v[8] = {
+          static_cast<int32_t>(ru.ru_minflt + ru.ru_majflt),
+          static_cast<int32_t>(ru.ru_majflt),
+          0, 0, 0, 0, 0,
+          static_cast<int32_t>(ru.ru_nvcsw + ru.ru_nivcsw),
+      };
+      uint32_t n = cap < 8 ? cap : 8;
+      memcpy(out, v, n * 4);
+      return n;
+    }
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       if (cap < 8) return 0;
       int32_t pid = ipc::pid_of_task(task);
@@ -290,31 +409,41 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       }
       return 4;
     }
-    case 20: {  // MACH_TASK_BASIC_INFO
-      uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
-      memcpy(out, v, 40);
-      out[10] = 1;  // policy
-      return cap < 12 ? cap : 12;
+    case 18: {  // TASK_THREAD_TIMES_INFO (4 integer_t = 16 bytes: user_time, system_time)
+      rusage ru{};
+      getrusage(RUSAGE_SELF, &ru);
+      int32_t v[4] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec),
+                      static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+      uint32_t n = cap < 4 ? cap : 4;
+      memcpy(out, v, n * 4);
+      return n;
     }
-    case 22: {  // TASK_VM_INFO (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
-      uint64_t vsize = 512ull << 20;
-      uint64_t rss = 64ull << 20;
+    case 20: {  // MACH_TASK_BASIC_INFO (12 integer_t = 48 bytes)
       int32_t pid = ipc::pid_of_task(task);
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
-      char statm_path[64];
-      if (hpid > 0) snprintf(statm_path, sizeof statm_path, "/proc/%d/statm", hpid);
-      else snprintf(statm_path, sizeof statm_path, "/proc/self/statm");
-      if (FILE* f = fopen(statm_path, "r")) {
-        unsigned long long s_vm = 0, s_rss = 0;
-        if (fscanf(f, "%llu %llu", &s_vm, &s_rss) == 2) {
-          long host_pg = sysconf(_SC_PAGESIZE);
-          if (host_pg > 0) {
-            if (s_vm) vsize = s_vm * static_cast<uint64_t>(host_pg);
-            if (s_rss) rss = s_rss * static_cast<uint64_t>(host_pg);
-          }
-        }
-        fclose(f);
-      }
+      uint64_t vsize = 0, rss = 0;
+      read_statm(hpid, &vsize, &rss);
+      rusage ru{};
+      if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
+      uint8_t raw[48] = {};
+      memcpy(raw + 0, &vsize, 8);
+      memcpy(raw + 8, &rss, 8);
+      memcpy(raw + 16, &rss, 8);  // resident_size_max
+      int32_t ut[2] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec)};
+      int32_t st[2] = {static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
+      memcpy(raw + 24, ut, 8);
+      memcpy(raw + 32, st, 8);
+      int32_t policy = 1;
+      memcpy(raw + 40, &policy, 4);
+      uint32_t n = cap < 12 ? cap : 12;
+      memcpy(out, raw, n * 4);
+      return n;
+    }
+    case 22: {  // TASK_VM_INFO (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
+      int32_t pid = ipc::pid_of_task(task);
+      int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
+      uint64_t vsize = 0, rss = 0;
+      read_statm(hpid, &vsize, &rss);
       uint64_t total = memsize();
       uint64_t limit = total / 2;
       if (limit < (1536ull << 20)) limit = 1536ull << 20;
@@ -348,11 +477,30 @@ uint32_t thread_info(int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
     case 3: {  // THREAD_BASIC_INFO (10 integer_t = 40 bytes)
+      timespec ts{};
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
       int32_t v[10] = {};
+      v[0] = static_cast<int32_t>(ts.tv_sec);
+      v[1] = static_cast<int32_t>(ts.tv_nsec / 1000);
       v[5] = 1;  // policy = POLICY_TIMESHARE
       v[6] = 1;  // run_state = TH_STATE_RUNNING
       uint32_t n = cap < 10 ? cap : 10;
       memcpy(out, v, n * 4);
+      return n;
+    }
+    case 5: {  // THREAD_EXTENDED_INFO (26 integer_t = 104 bytes)
+      timespec ts{};
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+      uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+      uint8_t raw[104] = {};
+      memcpy(raw + 0, &ns, 8);   // pth_user_time (ns)
+      int32_t run_state = 1;     // TH_STATE_RUNNING
+      int32_t pri = 31;
+      memcpy(raw + 24, &run_state, 4);  // pth_run_state
+      memcpy(raw + 32, &pri, 4);        // pth_curpri
+      memcpy(raw + 36, &pri, 4);        // pth_priority
+      uint32_t n = cap < 26 ? cap : 26;
+      memcpy(out, raw, n * 4);
       return n;
     }
     case 10:  // THREAD_SCHED_TIMESHARE_INFO (5 integer_t)

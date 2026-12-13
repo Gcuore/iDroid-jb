@@ -69,7 +69,13 @@ bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
 }
 
 struct Guard {
-  Guard() { while (g_lock.test_and_set(std::memory_order_acquire)) {} }
+  Guard() {
+    while (g_lock.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
+    }
+  }
   ~Guard() { g_lock.clear(std::memory_order_release); }
 };
 

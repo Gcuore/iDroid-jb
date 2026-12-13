@@ -1552,6 +1552,7 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
+uint32_t g_orientation = 1;      // latest UIDeviceOrientation from host (1 portrait .. 6 face down)
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
@@ -2298,7 +2299,9 @@ void input_from_host(const hostlink::Input& in) {
       HidService* d = hid_service_for(m.page, m.usage);
       if (!d) return;
       if (m.sensor == hostlink::kOrientation) {
-        orientation_from_host(*d, static_cast<uint32_t>(in.x), in.time_ns);
+        uint32_t orient = static_cast<uint32_t>(in.x);
+        if (orient >= 1 && orient <= 6) g_orientation = orient;
+        orientation_from_host(*d, orient, in.time_ns);
         return;
       }
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
@@ -2316,11 +2319,38 @@ struct ButtonReport { uint64_t timestamp; bool down; };
 struct ButtonReports {
   shm::Lock lock;
   std::atomic<uint32_t> changed;
+  std::atomic<uint32_t> orientation_resync;
   uint32_t head, count;
   ButtonReport pending[32];
 };
 ButtonReports* g_buttons;
 pid_t g_button_reader;
+
+void* pulse_orientation_resync(void*) {
+  // Wait for respawned SpringBoard to finish registering its orientation listener, then
+  // pulse portrait -> current landscape orientation so a respring does not stay portrait.
+  usleep(3000000);
+  uint32_t target = 1;
+  {
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    target = g_orientation;
+    if (target <= 1 || target > 4) return nullptr;
+    if (auto* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation))
+      orientation_from_host(*d, 1, 0);
+    else
+      return nullptr;
+  }
+  usleep(200000);
+  {
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    target = g_orientation;
+    if (target >= 1 && target <= 6) {
+      if (auto* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation))
+        orientation_from_host(*d, target, 0);
+    }
+  }
+  return nullptr;
+}
 
 int32_t submit_button(ButtonReport report) {
   shm::Hold hold(g_buttons->lock);
@@ -2333,9 +2363,13 @@ int32_t submit_button(ButtonReport report) {
 }
 
 void* deliver_buttons(void*) {
+  uint32_t seen_resync = g_buttons->orientation_resync.load(std::memory_order_acquire);
   for (;;) {
     ButtonReport report;
     const uint32_t seen = g_buttons->changed.load();
+    uint32_t cur_resync = g_buttons->orientation_resync.load(std::memory_order_acquire);
+    bool do_resync = (cur_resync != seen_resync);
+    if (do_resync) seen_resync = cur_resync;
     bool have;
     {
       shm::Hold hold(g_buttons->lock);
@@ -2346,8 +2380,12 @@ void* deliver_buttons(void*) {
         --g_buttons->count;
       }
     }
+    if (do_resync) {
+      pthread_t t;
+      if (create_host_thread(&t, nullptr, pulse_orientation_resync, nullptr) == 0) pthread_detach(t);
+    }
     if (!have) {
-      shm::wait(&g_buttons->changed, seen, -1);
+      if (!do_resync) shm::wait(&g_buttons->changed, seen, -1);
       continue;
     }
     std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -3188,43 +3226,72 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // the matching event) -> the event. Only the telephony device answers copyEvent,
         // with the ring/silent switch's position; nothing takes element values.
         if (selector == 2) {
-          struct {
-            HidEventHeader h;
-            HidKeyboardEventData e;
-          } __attribute__((packed)) q{};
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
           const Value* usage = n.get("PrimaryUsage");
-          HidKeyboardEventData match{};
-          if (inband.size() >= sizeof q) memcpy(&match, inband.data() + sizeof q.h, sizeof match);
-          if (!page || page->num != kUsagePageTelephony || !usage || usage->num != kUsageTelephonyPhone ||
-              scalars.empty() || scalars[0] != 3 || match.usage_page != kUsagePageTelephony ||
-              match.usage != kUsageRinger) {
-            out.ret = kIOReturnUnsupported;
-            return true;
-          }
-          q.h.timestamp = commpage::absolute_time();
-          q.h.sender = g_nodes[cn.node].id;
-          q.h.options = kHidOptAbsolute;
-          q.h.event_count = 1;
-          q.e.size = sizeof q.e;
-          q.e.type = 3;  // keyboard
-          q.e.options = kHidOptAbsolute;
-          q.e.usage_page = kUsagePageTelephony;
-          q.e.usage = kUsageRinger;
-          {
-            std::lock_guard<std::mutex> hold(g_hid_lock);
-            q.e.down = g_ringer_on;
-          }
-          if (ool_addr && ool_out) {
-            if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
-            memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
-            ool_written = sizeof q;
-            inband_out = 0;
+          if (page && page->num == kUsagePageSensor && usage && usage->num == kUsageDeviceOrientation &&
+              !scalars.empty() && scalars[0] == 10) {
+            struct {
+              HidEventHeader h;
+              HidOrientationEventData e;
+            } __attribute__((packed)) oq{};
+            oq.h.timestamp = commpage::absolute_time();
+            oq.h.sender = g_nodes[cn.node].id;
+            oq.h.options = kHidOptAbsolute;
+            oq.h.event_count = 1;
+            oq.e.size = sizeof oq.e;
+            oq.e.type = 10;  // kIOHIDEventTypeOrientation
+            oq.e.orientation_type = 1;
+            {
+              std::lock_guard<std::mutex> hold(g_hid_lock);
+              oq.e.usage = 100 + g_orientation;
+            }
+            if (ool_addr && ool_out) {
+              if (ool_out < sizeof oq || !vm::range_in_guest(ool_addr, sizeof oq)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), &oq, sizeof oq);
+              ool_written = sizeof oq;
+              inband_out = 0;
+            } else {
+              if (inband_out < sizeof oq) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = sizeof oq;
+              memcpy(obytes.data(), &oq, sizeof oq);
+            }
           } else {
-            if (inband_out < sizeof q) { out.ret = kIOReturnBadArgument; return true; }
-            inband_out = sizeof q;
-            memcpy(obytes.data(), &q, sizeof q);
+            struct {
+              HidEventHeader h;
+              HidKeyboardEventData e;
+            } __attribute__((packed)) q{};
+            HidKeyboardEventData match{};
+            if (inband.size() >= sizeof q) memcpy(&match, inband.data() + sizeof q.h, sizeof match);
+            if (!page || page->num != kUsagePageTelephony || !usage || usage->num != kUsageTelephonyPhone ||
+                scalars.empty() || scalars[0] != 3 || match.usage_page != kUsagePageTelephony ||
+                match.usage != kUsageRinger) {
+              out.ret = kIOReturnUnsupported;
+              return true;
+            }
+            q.h.timestamp = commpage::absolute_time();
+            q.h.sender = g_nodes[cn.node].id;
+            q.h.options = kHidOptAbsolute;
+            q.h.event_count = 1;
+            q.e.size = sizeof q.e;
+            q.e.type = 3;  // keyboard
+            q.e.options = kHidOptAbsolute;
+            q.e.usage_page = kUsagePageTelephony;
+            q.e.usage = kUsageRinger;
+            {
+              std::lock_guard<std::mutex> hold(g_hid_lock);
+              q.e.down = g_ringer_on;
+            }
+            if (ool_addr && ool_out) {
+              if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
+              memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
+              ool_written = sizeof q;
+              inband_out = 0;
+            } else {
+              if (inband_out < sizeof q) { out.ret = kIOReturnBadArgument; return true; }
+              inband_out = sizeof q;
+              memcpy(obytes.data(), &q, sizeof q);
+            }
           }
         } else if (selector > 1) {
           out.ret = kIOReturnUnsupported;
@@ -3249,5 +3316,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
 }
 
 void init() { g_latest_motion = shm::make<LatestMotion>(); }
+
+void on_springboard_exec() {
+  if (!g_buttons) return;
+  g_buttons->orientation_resync.fetch_add(1, std::memory_order_release);
+  shm::wake_all(&g_buttons->changed);
+}
 
 }  // namespace idroid::iokit

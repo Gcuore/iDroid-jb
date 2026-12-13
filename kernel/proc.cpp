@@ -535,6 +535,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     const char* base = strrchr(path_buf, '/');
     prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
     log_program(base ? base + 1 : path_buf);
+    if (strcmp(path_buf, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0)
+      iokit::on_springboard_exec();
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
