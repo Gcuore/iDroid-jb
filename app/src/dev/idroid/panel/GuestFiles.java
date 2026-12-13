@@ -444,81 +444,25 @@ final class GuestFiles {
             }
         }
         ensureSileoVirtualPackages(new File(jb, "Library/dpkg/status"));
-        byte[] respringHelper = (
-            "#!/var/jb/bin/sh\n"
-            + "export PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\n"
-            + "kill_proc() {\n"
-            + "  name=\"$1\"\n"
-            + "  hit=0\n"
-            + "  if command -v killall >/dev/null 2>&1; then\n"
-            + "    killall -9 \"$name\" 2>/dev/null && hit=1 || true\n"
-            + "  fi\n"
-            + "  if [ \"$hit\" = \"0\" ] && command -v pkill >/dev/null 2>&1; then\n"
-            + "    pkill -9 -x \"$name\" 2>/dev/null && hit=1 || true\n"
-            + "  fi\n"
-            + "  if [ \"$hit\" = \"0\" ]; then\n"
-            + "    for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk -v n=\"$name\" '$2 == n || $2 ~ (\"/\" n \"$\") { print $1 }'); do\n"
-            + "      kill -9 \"$pid\" 2>/dev/null || true\n"
-            + "    done\n"
-            + "  fi\n"
-            + "}\n"
-            + "kill_proc SpringBoard\n"
-            + "exit 0\n"
-        ).getBytes(StandardCharsets.UTF_8);
-        byte[] userspaceRebootHelper = (
-            "#!/var/jb/bin/sh\n"
-            + "export PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\n"
-            + "kill_proc() {\n"
-            + "  name=\"$1\"\n"
-            + "  hit=0\n"
-            + "  if command -v killall >/dev/null 2>&1; then\n"
-            + "    killall -9 \"$name\" 2>/dev/null && hit=1 || true\n"
-            + "  fi\n"
-            + "  if [ \"$hit\" = \"0\" ] && command -v pkill >/dev/null 2>&1; then\n"
-            + "    pkill -9 -x \"$name\" 2>/dev/null && hit=1 || true\n"
-            + "  fi\n"
-            + "  if [ \"$hit\" = \"0\" ]; then\n"
-            + "    for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk -v n=\"$name\" '$2 == n || $2 ~ (\"/\" n \"$\") { print $1 }'); do\n"
-            + "      kill -9 \"$pid\" 2>/dev/null || true\n"
-            + "    done\n"
-            + "  fi\n"
-            + "}\n"
-            + "# Restart SpringBoard, Preferences (for Choicy/PreferenceLoader bundles), and Sileo\n"
-            + "# so Sileo's blackout overlay clears cleanly and tweaks take effect immediately.\n"
-            + "kill_proc Preferences\n"
-            + "kill_proc SpringBoard\n"
-            + "kill_proc Sileo\n"
-            + "exit 0\n"
-        ).getBytes(StandardCharsets.UTF_8);
-        byte[] launchctlShim = (
-            "#!/var/jb/bin/sh\n"
-            + "export PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\n"
-            + "case \"${1:-}\" in\n"
-            + "  reboot)\n"
-            + "    exec /var/jb/usr/bin/ldrestart\n"
-            + "    ;;\n"
-            + "  kickstart|stop)\n"
-            + "    if printf '%s' \"$*\" | grep -qi \"SpringBoard\"; then\n"
-            + "      exec /var/jb/usr/bin/sbreload\n"
-            + "    fi\n"
-            + "    exit 0\n"
-            + "    ;;\n"
-            + "  *)\n"
-            + "    exit 0\n"
-            + "    ;;\n"
-            + "esac\n"
-        ).getBytes(StandardCharsets.UTF_8);
-        writeWrapper(new File(jb, "usr/bin/sbreload"), respringHelper);
-        writeWrapper(new File(jb, "usr/bin/ldrestart"), userspaceRebootHelper);
-        writeWrapper(new File(jb, "sbin/reboot"), userspaceRebootHelper);
-        writeWrapper(new File(jb, "usr/bin/launchctl"), launchctlShim);
+        normalizeTweakInjectLayout(jb);
 
         // Stage the caller-authenticated package-service client (idroid-pkgclient) as
-        // Sileo.app/giveMeRoot instead of replacing giveMeRoot with an unrestricted wrapper.
+        // Sileo.app/giveMeRoot AND as the direct Sileo reboot/respring helpers
+        // (sbreload/ldrestart/reboot/launchctl). Sileo invokes /var/jb/usr/bin/sbreload
+        // directly without giveMeRoot as mobile, so a shell script calling killall cannot
+        // signal SpringBoard; the native client routes directly through pkgd.sock with
+        // LOCAL_PEERPID + Sileo parent verification.
         File pkgClient = new File(root, "usr/libexec/idroid-pkgclient");
+        boolean stagedNativeReboot = false;
         if (pkgClient.isFile()) {
             try {
                 byte[] clientBytes = readAll(pkgClient);
+                writeWrapper(new File(jb, "usr/bin/sbreload"), clientBytes);
+                writeWrapper(new File(jb, "usr/bin/ldrestart"), clientBytes);
+                writeWrapper(new File(jb, "sbin/reboot"), clientBytes);
+                writeWrapper(new File(jb, "usr/bin/launchctl"), clientBytes);
+                stagedNativeReboot = true;
+
                 File jbSileo = new File(jb, "Applications/Sileo.app");
                 if (jbSileo.isDirectory()) {
                     writeWrapper(new File(jbSileo, "giveMeRoot"), clientBytes);
@@ -539,6 +483,69 @@ final class GuestFiles {
             } catch (IOException e) {
                 Log.w(TAG, "cannot stage idroid-pkgclient into Sileo.app", e);
             }
+        }
+        if (!stagedNativeReboot) {
+            byte[] userspaceRebootHelper = (
+                "#!/var/jb/bin/sh\n"
+                + "export PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\n"
+                + "kill_proc() {\n"
+                + "  name=\"$1\"\n"
+                + "  if command -v killall >/dev/null 2>&1; then\n"
+                + "    killall -9 \"$name\" 2>/dev/null || true\n"
+                + "  fi\n"
+                + "}\n"
+                + "kill_proc Preferences\n"
+                + "kill_proc SpringBoard\n"
+                + "kill_proc Sileo\n"
+                + "exit 0\n"
+            ).getBytes(StandardCharsets.UTF_8);
+            byte[] launchctlShim = (
+                "#!/var/jb/bin/sh\n"
+                + "case \"${1:-}\" in\n"
+                + "  reboot) exec /var/jb/usr/bin/ldrestart ;;\n"
+                + "  kickstart|stop) printf '%s' \"$*\" | grep -qi \"SpringBoard\" && exec /var/jb/usr/bin/sbreload ;;\n"
+                + "esac\n"
+                + "exit 0\n"
+            ).getBytes(StandardCharsets.UTF_8);
+            writeWrapper(new File(jb, "usr/bin/sbreload"), userspaceRebootHelper);
+            writeWrapper(new File(jb, "usr/bin/ldrestart"), userspaceRebootHelper);
+            writeWrapper(new File(jb, "sbin/reboot"), userspaceRebootHelper);
+            writeWrapper(new File(jb, "usr/bin/launchctl"), launchctlShim);
+        }
+    }
+
+    /**
+     * ElleKit's preinst expects /var/jb/usr/lib/TweakInject to be the real directory and
+     * /var/jb/Library/MobileSubstrate/DynamicLibraries to be a symlink to it. If a legacy
+     * root had the reverse symlink (TweakInject -> DynamicLibraries), ElleKit's preinst
+     * fails with "mv: ... are the same file". Normalize to the standard layout.
+     */
+    private static void normalizeTweakInjectLayout(File jb) {
+        File tweakInject = new File(jb, "usr/lib/TweakInject");
+        File dynLibs = new File(jb, "Library/MobileSubstrate/DynamicLibraries");
+        try {
+            if (!Files.isSymbolicLink(tweakInject.toPath())) return;
+            String target = Os.readlink(tweakInject.getPath());
+            if (!target.contains("DynamicLibraries")) return;
+            if (!tweakInject.delete()) return;
+            if (!tweakInject.mkdirs() && !tweakInject.isDirectory()) return;
+            chmod(tweakInject, 0755);
+            if (dynLibs.isDirectory() && !Files.isSymbolicLink(dynLibs.toPath())) {
+                File[] children = dynLibs.listFiles();
+                if (children != null) {
+                    for (File child : children) {
+                        File dst = new File(tweakInject, child.getName());
+                        if (!child.renameTo(dst)) {
+                            Log.w(TAG, "cannot move " + child.getName() + " into TweakInject");
+                        }
+                    }
+                }
+                if (dynLibs.delete()) {
+                    Os.symlink("/var/jb/usr/lib/TweakInject", dynLibs.getPath());
+                }
+            }
+        } catch (ErrnoException | RuntimeException e) {
+            Log.w(TAG, "cannot normalize TweakInject layout", e);
         }
     }
 
@@ -587,7 +594,9 @@ final class GuestFiles {
     private static void writeWrapper(File file, byte[] wrapper) {
         if (file.getParentFile() == null || !file.getParentFile().isDirectory()) return;
         try {
-            if (file.isFile() && file.length() == wrapper.length) {
+            if (Files.isSymbolicLink(file.toPath())) {
+                file.delete();
+            } else if (file.isFile() && file.length() == wrapper.length) {
                 byte[] existing = readAll(file);
                 if (Arrays.equals(existing, wrapper)) {
                     chmod(file, 0755);

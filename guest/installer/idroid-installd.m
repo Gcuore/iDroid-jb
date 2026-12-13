@@ -367,22 +367,38 @@ static NSString* const kJBRegisteredApps = @"/private/var/idroid/jb-apps.plist";
 
 // Ensures Sileo's giveMeRoot helper is our peer-authenticated idroid-pkgclient binary so a
 // Sileo self-update via apt/dpkg cannot overwrite it with the stock setuid binary.
-static void ensureSileoPkgClient(NSString* appPath) {
-  if (!appPath.length) return;
+static void ensurePkgClientBinaryAt(NSString* dstPath) {
+  if (!dstPath.length) return;
   NSData* client = [NSData dataWithContentsOfFile:@"/usr/libexec/idroid-pkgclient"];
   if (!client.length) return;
-  NSString* gmr = [appPath stringByAppendingPathComponent:@"giveMeRoot"];
-  NSData* existing = [NSData dataWithContentsOfFile:gmr];
+  NSData* existing = [NSData dataWithContentsOfFile:dstPath];
   if (existing && [existing isEqualToData:client]) {
-    chmod(gmr.fileSystemRepresentation, 0755);
+    chmod(dstPath.fileSystemRepresentation, 0755);
     return;
   }
-  NSString* tmp = [gmr stringByAppendingString:@".new"];
+  NSString* tmp = [dstPath stringByAppendingString:@".new"];
   if ([client writeToFile:tmp atomically:NO]) {
     chmod(tmp.fileSystemRepresentation, 0755);
-    if (rename(tmp.fileSystemRepresentation, gmr.fileSystemRepresentation) != 0) {
+    if (rename(tmp.fileSystemRepresentation, dstPath.fileSystemRepresentation) != 0) {
       unlink(tmp.fileSystemRepresentation);
     }
+  }
+}
+
+static void ensureSileoPkgClient(NSString* appPath) {
+  if (!appPath.length) return;
+  ensurePkgClientBinaryAt([appPath stringByAppendingPathComponent:@"giveMeRoot"]);
+}
+
+static void ensureRebootHelpers(void) {
+  static NSString* const kPaths[] = {
+      @"/private/var/jb/usr/bin/sbreload",
+      @"/private/var/jb/usr/bin/ldrestart",
+      @"/private/var/jb/usr/bin/launchctl",
+      @"/private/var/jb/sbin/reboot",
+  };
+  for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
+    ensurePkgClientBinaryAt(kPaths[i]);
   }
 }
 
@@ -752,7 +768,22 @@ static void pkgSendError(int fd, const char* msg) {
   pkgSendExit(fd, 1);
 }
 
-static BOOL authenticatePkgPeer(int cfd) {
+static BOOL pkgVerifySileoBundleDir(NSString* bundleDir) {
+  if (!bundleDir) return NO;
+  NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[bundleDir stringByAppendingPathComponent:@"Info.plist"]];
+  NSString* bid = [info isKindOfClass:NSDictionary.class] ? info[@"CFBundleIdentifier"] : nil;
+  return [bid isKindOfClass:NSString.class] && [bid isEqualToString:@"org.coolstar.SileoStore"];
+}
+
+static BOOL pkgIsDirectRebootHelperPath(const char* peerReal) {
+  return strcmp(peerReal, "/private/var/jb/usr/bin/sbreload") == 0 ||
+         strcmp(peerReal, "/private/var/jb/usr/bin/ldrestart") == 0 ||
+         strcmp(peerReal, "/private/var/jb/usr/bin/launchctl") == 0 ||
+         strcmp(peerReal, "/private/var/jb/sbin/reboot") == 0;
+}
+
+static BOOL authenticatePkgPeer(int cfd, BOOL* outRebootOnly) {
+  if (outRebootOnly) *outRebootOnly = NO;
   int32_t peerPid = 0;
   socklen_t plen = sizeof peerPid;
   if (getsockopt(cfd, 0 /* SOL_LOCAL */, 2 /* LOCAL_PEERPID */, &peerPid, &plen) != 0 ||
@@ -760,13 +791,41 @@ static BOOL authenticatePkgPeer(int cfd) {
     return NO;
   }
 
-  char peerRaw[PATH_MAX];
+  char peerRaw[4096];
   if (proc_pidpath(peerPid, peerRaw, (uint32_t)sizeof peerRaw) <= 0) return NO;
   char peerReal[PATH_MAX];
   if (!realpath(peerRaw, peerReal)) return NO;
 
+  // Verify the peer's parent process via PROC_PIDT_SHORTBSDINFO (flavor 13: [0]=pid, [1]=ppid).
+  uint32_t shortInfo[16] = {0};
+  if (proc_pidinfo(peerPid, 13, 0, shortInfo, (int)sizeof shortInfo) < 16) return NO;
+  int32_t ppid = (int32_t)shortInfo[1];
+  if (ppid <= 1) return NO;
+
+  char parentRaw[4096];
+  if (proc_pidpath(ppid, parentRaw, (uint32_t)sizeof parentRaw) <= 0) return NO;
+  char parentReal[PATH_MAX];
+  if (!realpath(parentRaw, parentReal)) return NO;
+
   const char* kContainerPrefix = "/private/var/containers/Bundle/Application/";
   const char* kJbAppsPrefix = "/private/var/jb/Applications/";
+
+  if (pkgIsDirectRebootHelperPath(peerReal)) {
+    const char* kSileoSuffix = "/Sileo.app/Sileo";
+    size_t plenStr = strlen(parentReal);
+    size_t slen = strlen(kSileoSuffix);
+    if (plenStr <= slen || strcmp(parentReal + plenStr - slen, kSileoSuffix) != 0) return NO;
+    if (strncmp(parentReal, kContainerPrefix, strlen(kContainerPrefix)) != 0 &&
+        strncmp(parentReal, kJbAppsPrefix, strlen(kJbAppsPrefix)) != 0) {
+      return NO;
+    }
+    size_t bLen = plenStr - strlen("/Sileo");
+    NSString* bundleDir = [[NSString alloc] initWithBytes:parentReal length:bLen encoding:NSUTF8StringEncoding];
+    if (!pkgVerifySileoBundleDir(bundleDir)) return NO;
+    if (outRebootOnly) *outRebootOnly = YES;
+    return YES;
+  }
+
   const char* kHelperSuffix = "/Sileo.app/giveMeRoot";
   size_t len = strlen(peerReal);
   size_t sufLen = strlen(kHelperSuffix);
@@ -779,23 +838,7 @@ static BOOL authenticatePkgPeer(int cfd) {
   // Bundle directory is peerReal up to "/Sileo.app".
   size_t bundleLen = len - strlen("/giveMeRoot");
   NSString* bundleDir = [[NSString alloc] initWithBytes:peerReal length:bundleLen encoding:NSUTF8StringEncoding];
-  if (!bundleDir) return NO;
-  NSDictionary* info = [NSDictionary dictionaryWithContentsOfFile:[bundleDir stringByAppendingPathComponent:@"Info.plist"]];
-  NSString* bid = [info isKindOfClass:NSDictionary.class] ? info[@"CFBundleIdentifier"] : nil;
-  if (![bid isKindOfClass:NSString.class] || ![bid isEqualToString:@"org.coolstar.SileoStore"]) {
-    return NO;
-  }
-
-  // Verify the peer's parent is the sibling Sileo executable in the exact same bundle.
-  uint32_t shortInfo[16] = {0};  // PROC_PIDT_SHORTBSDINFO (flavor 13): [0]=pid, [1]=ppid
-  if (proc_pidinfo(peerPid, 13, 0, shortInfo, (int)sizeof shortInfo) < 16) return NO;
-  int32_t ppid = (int32_t)shortInfo[1];
-  if (ppid <= 1) return NO;
-
-  char parentRaw[PATH_MAX];
-  if (proc_pidpath(ppid, parentRaw, (uint32_t)sizeof parentRaw) <= 0) return NO;
-  char parentReal[PATH_MAX];
-  if (!realpath(parentRaw, parentReal)) return NO;
+  if (!pkgVerifySileoBundleDir(bundleDir)) return NO;
 
   NSString* expectedParent = [bundleDir stringByAppendingPathComponent:@"Sileo"];
   return strcmp(parentReal, expectedParent.fileSystemRepresentation) == 0;
@@ -885,9 +928,44 @@ static BOOL pkgIsValidChmodMode(const char* m) {
   return YES;
 }
 
+static BOOL pkgIsValidChownSpec(const char* s) {
+  if (!s || !s[0]) return NO;
+  const char* colon = strchr(s, ':');
+  const char* parts[2] = {s, colon ? colon + 1 : NULL};
+  size_t lens[2] = {colon ? (size_t)(colon - s) : strlen(s), colon ? strlen(colon + 1) : 0};
+  if (lens[0] == 0 && lens[1] == 0) return NO;
+  for (int i = 0; i < 2; ++i) {
+    if (!parts[i] || lens[i] == 0) continue;
+    for (size_t j = 0; j < lens[i]; ++j) {
+      char c = parts[i][j];
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-')) {
+        return NO;
+      }
+    }
+  }
+  return YES;
+}
+
+static void pkgLogLine(const char* msg) {
+  int fd = open("/private/var/idroid/pkgd.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  if (fd >= 0) {
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 65536) {
+      (void)ftruncate(fd, 0);
+      lseek(fd, 0, SEEK_SET);
+    }
+    (void)write(fd, msg, strlen(msg));
+    (void)write(fd, "\n", 1);
+    close(fd);
+  }
+}
+
 static void pkgKillByExactPath(const char* const* targets, size_t nTargets) {
   int bytes = proc_listpids(1 /* PROC_ALL_PIDS */, 0, NULL, 0);
-  if (bytes <= 0) return;
+  if (bytes <= 0) {
+    pkgLogLine("pkgKillByExactPath: proc_listpids returned <= 0");
+    return;
+  }
   size_t count = (size_t)bytes / sizeof(int32_t) + 32;
   int32_t* pids = (int32_t*)calloc(count, sizeof(int32_t));
   if (!pids) return;
@@ -896,10 +974,13 @@ static void pkgKillByExactPath(const char* const* targets, size_t nTargets) {
   for (size_t t = 0; t < nTargets; ++t) {
     for (size_t i = 0; i < n; ++i) {
       if (pids[i] <= 1) continue;
-      char p[PATH_MAX];
+      char p[4096];
       if (proc_pidpath(pids[i], p, (uint32_t)sizeof p) > 0) {
         if (strcmp(p, targets[t]) == 0 ||
             (strcmp(targets[t], "Sileo") == 0 && strstr(p, "/Sileo.app/Sileo") != NULL)) {
+          char logbuf[256];
+          snprintf(logbuf, sizeof logbuf, "pkgKill: SIGKILL pid=%d (%s)", (int)pids[i], p);
+          pkgLogLine(logbuf);
           kill(pids[i], SIGKILL);
         }
       }
@@ -909,15 +990,8 @@ static void pkgKillByExactPath(const char* const* targets, size_t nTargets) {
 }
 
 static void pkgRestartSpringBoard(void) {
-  static const char* const kTargets[] = {
-      "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
-  };
-  pkgKillByExactPath(kTargets, 1);
-}
-
-static void pkgRestartUserspace(void) {
-  // Restart Preferences (so newly installed PreferenceLoader / Choicy bundles load),
-  // SpringBoard, and Sileo (clearing Sileo's blackout transition window cleanly).
+  // Always restart Preferences, SpringBoard, and Sileo so Sileo's blackout transition
+  // overlay clears cleanly and newly installed PreferenceLoader/Choicy bundles take effect.
   static const char* const kTargets[] = {
       "/Applications/Preferences.app/Preferences",
       "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
@@ -926,15 +1000,34 @@ static void pkgRestartUserspace(void) {
   pkgKillByExactPath(kTargets, 3);
 }
 
-static int pkgRunAllowedBinary(int cfd, const char* binPath, char* const* argv) {
+static void pkgRestartUserspace(void) {
+  pkgRestartSpringBoard();
+}
+
+static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char* const* argv) {
+  BOOL wantStatusFd5 = NO;
+  BOOL wantFinishFd6 = NO;
+  for (uint32_t i = 1; i < argc; ++i) {
+    if (strcmp(argv[i], "-oAPT::Status-Fd=5") == 0 ||
+        strcmp(argv[i], "APT::Status-Fd=5") == 0) {
+      wantStatusFd5 = YES;
+    } else if (strcmp(argv[i], "-oAPT::Keep-Fds::=6") == 0 ||
+               strcmp(argv[i], "APT::Keep-Fds::=6") == 0) {
+      wantFinishFd6 = YES;
+    }
+  }
+
   int outPipe[2] = {-1, -1};
   int errPipe[2] = {-1, -1};
-  if (pipe(outPipe) != 0) {
-    pkgSendError(cfd, "idroid-pkgd: pipe failed\n");
-    return 1;
-  }
-  if (pipe(errPipe) != 0) {
-    close(outPipe[0]); close(outPipe[1]);
+  int st5Pipe[2] = {-1, -1};
+  int fin6Pipe[2] = {-1, -1};
+  if (pipe(outPipe) != 0 || pipe(errPipe) != 0 ||
+      (wantStatusFd5 && pipe(st5Pipe) != 0) ||
+      (wantFinishFd6 && pipe(fin6Pipe) != 0)) {
+    if (outPipe[0] >= 0) { close(outPipe[0]); close(outPipe[1]); }
+    if (errPipe[0] >= 0) { close(errPipe[0]); close(errPipe[1]); }
+    if (st5Pipe[0] >= 0) { close(st5Pipe[0]); close(st5Pipe[1]); }
+    if (fin6Pipe[0] >= 0) { close(fin6Pipe[0]); close(fin6Pipe[1]); }
     pkgSendError(cfd, "idroid-pkgd: pipe failed\n");
     return 1;
   }
@@ -944,51 +1037,73 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, char* const* argv) 
   posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
   posix_spawn_file_actions_adddup2(&fa, outPipe[1], STDOUT_FILENO);
   posix_spawn_file_actions_adddup2(&fa, errPipe[1], STDERR_FILENO);
+  if (wantStatusFd5) posix_spawn_file_actions_adddup2(&fa, st5Pipe[1], 5);
+  if (wantFinishFd6) posix_spawn_file_actions_adddup2(&fa, fin6Pipe[1], 6);
   posix_spawn_file_actions_addclose(&fa, outPipe[0]);
   posix_spawn_file_actions_addclose(&fa, outPipe[1]);
   posix_spawn_file_actions_addclose(&fa, errPipe[0]);
   posix_spawn_file_actions_addclose(&fa, errPipe[1]);
+  if (wantStatusFd5) {
+    posix_spawn_file_actions_addclose(&fa, st5Pipe[0]);
+    posix_spawn_file_actions_addclose(&fa, st5Pipe[1]);
+  }
+  if (wantFinishFd6) {
+    posix_spawn_file_actions_addclose(&fa, fin6Pipe[0]);
+    posix_spawn_file_actions_addclose(&fa, fin6Pipe[1]);
+  }
 
-  char* envp[] = {
-      (char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin",
-      (char*)"HOME=/var/root",
-      (char*)"TMPDIR=/var/jb/tmp",
-      (char*)"TERM=dumb",
-      NULL,
-  };
+  char* envp[10];
+  int ei = 0;
+  envp[ei++] = (char*)"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
+  envp[ei++] = (char*)"HOME=/var/root";
+  envp[ei++] = (char*)"TMPDIR=/var/jb/tmp";
+  envp[ei++] = (char*)"TERM=dumb";
+  envp[ei++] = (char*)"DEBIAN_FRONTEND=noninteractive";
+  if (wantFinishFd6) {
+    envp[ei++] = (char*)"CYDIA=6 1";
+    envp[ei++] = (char*)"SILEO=6 1";
+  }
+  envp[ei] = NULL;
 
   pid_t child = -1;
   int rc = posix_spawn(&child, binPath, &fa, NULL, argv, envp);
   posix_spawn_file_actions_destroy(&fa);
   close(outPipe[1]);
   close(errPipe[1]);
+  if (st5Pipe[1] >= 0) close(st5Pipe[1]);
+  if (fin6Pipe[1] >= 0) close(fin6Pipe[1]);
   if (rc != 0) {
     close(outPipe[0]);
     close(errPipe[0]);
+    if (st5Pipe[0] >= 0) close(st5Pipe[0]);
+    if (fin6Pipe[0] >= 0) close(fin6Pipe[0]);
     char msg[160];
     snprintf(msg, sizeof msg, "idroid-pkgd: spawn %s failed: %s\n", binPath, strerror(rc));
     pkgSendError(cfd, msg);
     return 1;
   }
 
-  struct pollfd pfds[2] = {
+  struct pollfd pfds[4] = {
       {outPipe[0], POLLIN, 0},
       {errPipe[0], POLLIN, 0},
+      {st5Pipe[0], POLLIN, 0},
+      {fin6Pipe[0], POLLIN, 0},
   };
-  int openCount = 2;
+  static const uint8_t kTags[4] = {'O', 'E', '5', '6'};
+  int openCount = 2 + (st5Pipe[0] >= 0 ? 1 : 0) + (fin6Pipe[0] >= 0 ? 1 : 0);
   uint8_t buf[4096];
   while (openCount > 0) {
-    int pr = poll(pfds, 2, -1);
+    int pr = poll(pfds, 4, -1);
     if (pr < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
       if (pfds[i].fd < 0 || !pfds[i].revents) continue;
       if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
         ssize_t n = read(pfds[i].fd, buf, sizeof buf);
         if (n > 0) {
-          pkgSendFrame(cfd, i == 0 ? 'O' : 'E', buf, (uint32_t)n);
+          pkgSendFrame(cfd, kTags[i], buf, (uint32_t)n);
         } else if (n == 0 || (n < 0 && errno != EINTR)) {
           close(pfds[i].fd);
           pfds[i].fd = -1;
@@ -997,8 +1112,9 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, char* const* argv) 
       }
     }
   }
-  if (pfds[0].fd >= 0) close(pfds[0].fd);
-  if (pfds[1].fd >= 0) close(pfds[1].fd);
+  for (int i = 0; i < 4; ++i) {
+    if (pfds[i].fd >= 0) close(pfds[i].fd);
+  }
 
   int status = 0;
   while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
@@ -1034,8 +1150,10 @@ static const char* pkgResolveCommandName(const char* raw) {
 }
 
 static void handlePkgClient(int cfd) {
-  if (!authenticatePkgPeer(cfd)) {
+  BOOL rebootOnly = NO;
+  if (!authenticatePkgPeer(cfd, &rebootOnly)) {
     NSLog(@"pkgd: rejected unauthorized peer");
+    pkgLogLine("pkgd: rejected unauthorized peer");
     pkgSendError(cfd, "idroid-pkgd: unauthorized caller\n");
     close(cfd);
     return;
@@ -1079,24 +1197,17 @@ static void handlePkgClient(int cfd) {
 
   const char* cmd = pkgResolveCommandName(argv[0]);
   if (!cmd) {
+    char logbuf[256];
+    snprintf(logbuf, sizeof logbuf, "pkgd: denied raw=%s argc=%u", argv[0], argc);
+    pkgLogLine(logbuf);
     pkgSendError(cfd, "idroid-pkgd: command not permitted\n");
     goto done;
   }
-
-  if (strcmp(cmd, "whoami") == 0) {
-    if (argc != 1) {
-      pkgSendError(cfd, "idroid-pkgd: invalid whoami arguments\n");
-    } else {
-      pkgSendFrame(cfd, 'O', "root\n", 5);
-      pkgSendExit(cfd, 0);
-    }
-    goto done;
-  }
-
-  if (strcmp(cmd, "uicache") == 0) {
-    @autoreleasepool { registerJBApps(); }
-    pkgSendExit(cfd, 0);
-    goto done;
+  {
+    char logbuf[256];
+    snprintf(logbuf, sizeof logbuf, "pkgd: cmd=%s argc=%u rebootOnly=%d arg1=%s",
+             cmd, argc, (int)rebootOnly, argc > 1 ? argv[1] : "");
+    pkgLogLine(logbuf);
   }
 
   if (strcmp(cmd, "sbreload") == 0) {
@@ -1142,6 +1253,37 @@ static void handlePkgClient(int cfd) {
     goto done;
   }
 
+  if (rebootOnly) {
+    pkgSendError(cfd, "idroid-pkgd: command not permitted for reboot helper\n");
+    goto done;
+  }
+
+  if (strcmp(cmd, "sync") == 0) {
+    if (argc != 1) {
+      pkgSendError(cfd, "idroid-pkgd: invalid sync arguments\n");
+    } else {
+      sync();
+      pkgSendExit(cfd, 0);
+    }
+    goto done;
+  }
+
+  if (strcmp(cmd, "whoami") == 0) {
+    if (argc != 1) {
+      pkgSendError(cfd, "idroid-pkgd: invalid whoami arguments\n");
+    } else {
+      pkgSendFrame(cfd, 'O', "root\n", 5);
+      pkgSendExit(cfd, 0);
+    }
+    goto done;
+  }
+
+  if (strcmp(cmd, "uicache") == 0) {
+    @autoreleasepool { registerJBApps(); }
+    pkgSendExit(cfd, 0);
+    goto done;
+  }
+
   static const char* const kPkgManagers[] = {
       "apt-get", "apt", "dpkg", "dpkg-deb", "dpkg-query", "dpkg-divert", "dpkg-trigger",
   };
@@ -1151,18 +1293,20 @@ static void handlePkgClient(int cfd) {
       snprintf(binPath, sizeof binPath, "/var/jb/usr/bin/%s", cmd);
       char* orig0 = argv[0];
       argv[0] = binPath;
-      pkgRunAllowedBinary(cfd, binPath, argv);
+      pkgRunAllowedBinary(cfd, binPath, argc, argv);
       argv[0] = orig0;
-      // Preserve our peer-authenticated giveMeRoot client if apt/dpkg updated Sileo.
+      // Preserve our peer-authenticated giveMeRoot client and reboot helpers if apt/dpkg updated
+      // Sileo, uikittools, launchctl, or system-cmds.
       @autoreleasepool {
         ensureSileoPkgClient(@"/private/var/jb/Applications/Sileo.app");
+        ensureRebootHelpers();
       }
       goto done;
     }
   }
 
   static const char* const kScopedFileOps[] = {
-      "mv", "cp", "rm", "mkdir", "chmod", "touch", "ln",
+      "mv", "cp", "rm", "mkdir", "chmod", "chown", "touch", "ln",
   };
   BOOL isFileOp = NO;
   for (size_t i = 0; i < sizeof(kScopedFileOps) / sizeof(kScopedFileOps[0]); ++i) {
@@ -1212,6 +1356,13 @@ static void handlePkgClient(int cfd) {
           if (!pkgIsWritablePath(argv[posIdx[k]])) { allowed = NO; break; }
         }
       }
+    } else if (strcmp(cmd, "chown") == 0) {
+      if (nPos >= 2 && pkgIsValidChownSpec(argv[posIdx[0]])) {
+        allowed = YES;
+        for (uint32_t k = 1; k < nPos; ++k) {
+          if (!pkgIsWritablePath(argv[posIdx[k]])) { allowed = NO; break; }
+        }
+      }
     } else {  // rm, mkdir, touch
       if (nPos >= 1) {
         allowed = YES;
@@ -1230,7 +1381,7 @@ static void handlePkgClient(int cfd) {
     snprintf(binPath, sizeof binPath, "/var/jb/usr/bin/%s", cmd);
     char* orig0 = argv[0];
     argv[0] = binPath;
-    pkgRunAllowedBinary(cfd, binPath, argv);
+    pkgRunAllowedBinary(cfd, binPath, argc, argv);
     argv[0] = orig0;
     goto done;
   }
