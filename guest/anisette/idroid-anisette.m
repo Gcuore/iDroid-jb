@@ -677,14 +677,19 @@ static NSString *hooked_publicAPSTokenString(id self, SEL _cmd) {
 
 static IMP gOrigDataTaskWithReqComp = NULL;
 static IMP gOrigDataTaskWithReq = NULL;
-static IMP gOrigDelegateResp = NULL;
-static IMP gOrigDelegateData = NULL;
-static IMP gOrigDelegateComplete = NULL;
+static IMP gOrigBeginDataTask = NULL;
+static IMP gOrigBeginAuthDataTask = NULL;
 
 static NSLock *gRespLock = nil;
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBodies = nil;
 static NSMutableDictionary<NSNumber *, NSNumber *> *gTaskStatus = nil;
 static NSMutableDictionary<NSNumber *, NSString *> *gTaskURLs = nil;
+static NSMutableSet<NSString *> *gHookedDelegates = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDelRespMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDelDataMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDelCompMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDelChalMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigDelTaskChalMap = nil;
 
 static BOOL isGSATrackedURL(NSURL *url) {
   NSString *host = url.host.lowercaseString;
@@ -830,29 +835,7 @@ static NSURLSessionDataTask *hooked_dataTaskWithReqComp(
       self, _cmd, aligned, wrapped);
 }
 
-static NSURLSessionDataTask *hooked_dataTaskWithReq(NSURLSession *self, SEL _cmd, NSURLRequest *request) {
-  if (self == gInternalSession) {
-    return ((NSURLSessionDataTask *(*)(id, SEL, id))gOrigDataTaskWithReq)(self, _cmd, request);
-  }
-  NSURLRequest *aligned = alignAnisetteHeaders(request);
-  NSURLSessionDataTask *task =
-      ((NSURLSessionDataTask *(*)(id, SEL, id))gOrigDataTaskWithReq)(self, _cmd, aligned);
-  if (task && aligned.allHTTPHeaderFields[@"X-Apple-I-MD-M"]) {
-    NSString *u = aligned.URL.absoluteString ?: @"";
-    alog(@"AKD HTTP(delegate) %@ %@", aligned.HTTPMethod ?: @"GET", u);
-    if (isGSATrackedURL(aligned.URL)) {
-      NSNumber *tid = @(task.taskIdentifier);
-      [gRespLock lock];
-      gTaskURLs[tid] = u;
-      gTaskBodies[tid] = [NSMutableData data];
-      gTaskStatus[tid] = @(0);
-      [gRespLock unlock];
-    }
-  }
-  return task;
-}
-
-static void hooked_delegateDidReceiveResp(
+static void hooked_dynDelegateResp(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *task,
     NSURLResponse *resp, void (^completionHandler)(NSURLSessionResponseDisposition)) {
   if (task && [resp isKindOfClass:[NSHTTPURLResponse class]]) {
@@ -863,10 +846,12 @@ static void hooked_delegateDidReceiveResp(
     }
     [gRespLock unlock];
   }
-  ((void (*)(id, SEL, id, id, id, id))gOrigDelegateResp)(self, _cmd, session, task, resp, completionHandler);
+  NSValue *v = gOrigDelRespMap[NSStringFromClass([self class])];
+  IMP orig = v ? (IMP)v.pointerValue : NULL;
+  if (orig) ((void (*)(id, SEL, id, id, id, id))orig)(self, _cmd, session, task, resp, completionHandler);
 }
 
-static void hooked_delegateDidReceiveData(
+static void hooked_dynDelegateData(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *task, NSData *data) {
   if (task && data.length > 0) {
     NSNumber *tid = @(task.taskIdentifier);
@@ -877,10 +862,12 @@ static void hooked_delegateDidReceiveData(
     }
     [gRespLock unlock];
   }
-  ((void (*)(id, SEL, id, id, id))gOrigDelegateData)(self, _cmd, session, task, data);
+  NSValue *v = gOrigDelDataMap[NSStringFromClass([self class])];
+  IMP orig = v ? (IMP)v.pointerValue : NULL;
+  if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, task, data);
 }
 
-static void hooked_delegateDidComplete(
+static void hooked_dynDelegateComplete(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
   if (task) {
     NSNumber *tid = @(task.taskIdentifier);
@@ -898,10 +885,153 @@ static void hooked_delegateDidComplete(
     }
     [gRespLock unlock];
     if (u) {
+      if (sc == 0 && [task.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        sc = ((NSHTTPURLResponse *)task.response).statusCode;
+      }
       logRedactedGSAResponse(u, sc, body, error);
     }
   }
-  ((void (*)(id, SEL, id, id, id))gOrigDelegateComplete)(self, _cmd, session, task, error);
+  NSValue *v = gOrigDelCompMap[NSStringFromClass([self class])];
+  IMP orig = v ? (IMP)v.pointerValue : NULL;
+  if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, task, error);
+}
+
+static void hooked_dynDelegateChallenge(
+    id self, SEL _cmd, NSURLSession *session, NSURLAuthenticationChallenge *challenge,
+    void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+  NSString *host = challenge.protectionSpace.host ?: @"";
+  NSString *method = challenge.protectionSpace.authenticationMethod ?: @"";
+  void (^wrapped)(NSURLSessionAuthChallengeDisposition, NSURLCredential *) =
+      ^(NSURLSessionAuthChallengeDisposition disp, NSURLCredential *cred) {
+        alog(@"GSA CHALLENGE(sess) host=%@ method=%@ disp=%ld hasCred=%d",
+             host, method, (long)disp, cred != nil);
+        if (completionHandler) completionHandler(disp, cred);
+      };
+  NSValue *v = gOrigDelChalMap[NSStringFromClass([self class])];
+  IMP orig = v ? (IMP)v.pointerValue : NULL;
+  if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, session, challenge, wrapped);
+}
+
+static void hooked_dynDelegateTaskChallenge(
+    id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task,
+    NSURLAuthenticationChallenge *challenge,
+    void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+  NSString *host = challenge.protectionSpace.host ?: @"";
+  NSString *method = challenge.protectionSpace.authenticationMethod ?: @"";
+  void (^wrapped)(NSURLSessionAuthChallengeDisposition, NSURLCredential *) =
+      ^(NSURLSessionAuthChallengeDisposition disp, NSURLCredential *cred) {
+        alog(@"GSA CHALLENGE(task) host=%@ method=%@ disp=%ld hasCred=%d",
+             host, method, (long)disp, cred != nil);
+        if (completionHandler) completionHandler(disp, cred);
+      };
+  NSValue *v = gOrigDelTaskChalMap[NSStringFromClass([self class])];
+  IMP orig = v ? (IMP)v.pointerValue : NULL;
+  if (orig) ((void (*)(id, SEL, id, id, id, id))orig)(self, _cmd, session, task, challenge, wrapped);
+}
+
+static void hookDelegateClassIfNeeded(Class cls) {
+  if (!cls) return;
+  NSString *name = NSStringFromClass(cls);
+  if (!name.length) return;
+  [gRespLock lock];
+  BOOL already = [gHookedDelegates containsObject:name];
+  if (!already) [gHookedDelegates addObject:name];
+  [gRespLock unlock];
+  if (already) return;
+
+  Method mr = class_getInstanceMethod(cls, @selector(URLSession:dataTask:didReceiveResponse:completionHandler:));
+  if (mr) {
+    IMP o = method_setImplementation(mr, (IMP)hooked_dynDelegateResp);
+    gOrigDelRespMap[name] = [NSValue valueWithPointer:(void *)o];
+  }
+  Method md = class_getInstanceMethod(cls, @selector(URLSession:dataTask:didReceiveData:));
+  if (md) {
+    IMP o = method_setImplementation(md, (IMP)hooked_dynDelegateData);
+    gOrigDelDataMap[name] = [NSValue valueWithPointer:(void *)o];
+  }
+  Method mc = class_getInstanceMethod(cls, @selector(URLSession:task:didCompleteWithError:));
+  if (mc) {
+    IMP o = method_setImplementation(mc, (IMP)hooked_dynDelegateComplete);
+    gOrigDelCompMap[name] = [NSValue valueWithPointer:(void *)o];
+  }
+  Method mch = class_getInstanceMethod(cls, @selector(URLSession:didReceiveChallenge:completionHandler:));
+  if (mch) {
+    IMP o = method_setImplementation(mch, (IMP)hooked_dynDelegateChallenge);
+    gOrigDelChalMap[name] = [NSValue valueWithPointer:(void *)o];
+  }
+  Method mtch = class_getInstanceMethod(cls, @selector(URLSession:task:didReceiveChallenge:completionHandler:));
+  if (mtch) {
+    IMP o = method_setImplementation(mtch, (IMP)hooked_dynDelegateTaskChallenge);
+    gOrigDelTaskChalMap[name] = [NSValue valueWithPointer:(void *)o];
+  }
+  alog(@"hooked delegate %@ (resp=%d data=%d comp=%d chal=%d tchal=%d)",
+       name, mr != NULL, md != NULL, mc != NULL, mch != NULL, mtch != NULL);
+}
+
+static id hooked_beginDataTask(
+    id self, SEL _cmd, NSURLRequest *request,
+    void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
+  NSURL *url = request.URL;
+  BOOL track = isGSATrackedURL(url);
+  NSString *u = url.absoluteString ?: @"";
+  void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completionHandler;
+  if (track && completionHandler) {
+    wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+      NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+      alog(@"AKURLSession beginDataTask done sc=%ld len=%lu err=%@(%ld) url=%@",
+           (long)sc, (unsigned long)data.length, err.domain, (long)err.code, u);
+      logRedactedGSAResponse(u, sc, data, err);
+      completionHandler(data, resp, err);
+    };
+  }
+  return ((id (*)(id, SEL, id, id))gOrigBeginDataTask)(self, _cmd, request, wrapped);
+}
+
+static id hooked_beginAuthDataTask(
+    id self, SEL _cmd, NSURLRequest *request, id serviceErrHandler,
+    void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
+  NSURL *url = request.URL;
+  BOOL track = isGSATrackedURL(url);
+  NSString *u = url.absoluteString ?: @"";
+  void (^wrapped)(NSData *, NSURLResponse *, NSError *) = completionHandler;
+  if (track && completionHandler) {
+    wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+      NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+      alog(@"AKURLSession beginAuthDataTask done sc=%ld len=%lu err=%@(%ld) url=%@",
+           (long)sc, (unsigned long)data.length, err.domain, (long)err.code, u);
+      logRedactedGSAResponse(u, sc, data, err);
+      completionHandler(data, resp, err);
+    };
+  }
+  return ((id (*)(id, SEL, id, id, id))gOrigBeginAuthDataTask)(self, _cmd, request, serviceErrHandler, wrapped);
+}
+
+static NSURLSessionDataTask *hooked_dataTaskWithReq(NSURLSession *self, SEL _cmd, NSURLRequest *request) {
+  if (self == gInternalSession) {
+    return ((NSURLSessionDataTask *(*)(id, SEL, id))gOrigDataTaskWithReq)(self, _cmd, request);
+  }
+  NSURLRequest *aligned = alignAnisetteHeaders(request);
+  BOOL track = isGSATrackedURL(aligned.URL) || (aligned.allHTTPHeaderFields[@"X-Apple-I-MD-M"] != nil);
+  if (track && self.delegate) {
+    hookDelegateClassIfNeeded([self.delegate class]);
+  }
+  NSURLSessionDataTask *task =
+      ((NSURLSessionDataTask *(*)(id, SEL, id))gOrigDataTaskWithReq)(self, _cmd, aligned);
+  if (task && track) {
+    NSString *u = aligned.URL.absoluteString ?: @"";
+    alog(@"AKD HTTP(delegate=%@ tid=%lu) %@ %@",
+         NSStringFromClass([self.delegate class]), (unsigned long)task.taskIdentifier,
+         aligned.HTTPMethod ?: @"GET", u);
+    if (isGSATrackedURL(aligned.URL)) {
+      NSNumber *tid = @(task.taskIdentifier);
+      [gRespLock lock];
+      gTaskURLs[tid] = u;
+      gTaskBodies[tid] = [NSMutableData data];
+      gTaskStatus[tid] = @(0);
+      [gRespLock unlock];
+    }
+  }
+  return task;
 }
 
 static void replaceMethodIfPresent(Class cls, const char *selName, IMP newImp) {
@@ -924,6 +1054,12 @@ static void idroid_anisette_init(void) {
     gTaskBodies = [NSMutableDictionary dictionary];
     gTaskStatus = [NSMutableDictionary dictionary];
     gTaskURLs = [NSMutableDictionary dictionary];
+    gHookedDelegates = [NSMutableSet set];
+    gOrigDelRespMap = [NSMutableDictionary dictionary];
+    gOrigDelDataMap = [NSMutableDictionary dictionary];
+    gOrigDelCompMap = [NSMutableDictionary dictionary];
+    gOrigDelChalMap = [NSMutableDictionary dictionary];
+    gOrigDelTaskChalMap = [NSMutableDictionary dictionary];
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     cfg.timeoutIntervalForRequest = 15.0;
     cfg.timeoutIntervalForResource = 30.0;
@@ -967,17 +1103,16 @@ static void idroid_anisette_init(void) {
 
     Class akUrlSess = NSClassFromString(@"AKURLSession");
     if (akUrlSess) {
-      Method mr = class_getInstanceMethod(
-          akUrlSess, @selector(URLSession:dataTask:didReceiveResponse:completionHandler:));
-      if (mr) gOrigDelegateResp = method_setImplementation(mr, (IMP)hooked_delegateDidReceiveResp);
-      Method md = class_getInstanceMethod(
-          akUrlSess, @selector(URLSession:dataTask:didReceiveData:));
-      if (md) gOrigDelegateData = method_setImplementation(md, (IMP)hooked_delegateDidReceiveData);
-      Method mc = class_getInstanceMethod(
-          akUrlSess, @selector(URLSession:task:didCompleteWithError:));
-      if (mc) gOrigDelegateComplete = method_setImplementation(mc, (IMP)hooked_delegateDidComplete);
-      alog(@"hooked AKURLSession delegate callbacks (resp=%d data=%d complete=%d)",
-           mr != NULL, md != NULL, mc != NULL);
+      hookDelegateClassIfNeeded(akUrlSess);
+      Method mb = class_getInstanceMethod(
+          akUrlSess, @selector(beginDataTaskWithRequest:completionHandler:));
+      if (mb) gOrigBeginDataTask = method_setImplementation(mb, (IMP)hooked_beginDataTask);
+      Method mba = class_getInstanceMethod(
+          akUrlSess,
+          @selector(beginAuthenticationDataTaskWithRequest:serviceErrorHandler:completionHandler:));
+      if (mba) gOrigBeginAuthDataTask = method_setImplementation(mba, (IMP)hooked_beginAuthDataTask);
+      alog(@"hooked AKURLSession beginDataTask=%d beginAuthDataTask=%d",
+           mb != NULL, mba != NULL);
     }
   }
 }

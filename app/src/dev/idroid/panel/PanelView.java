@@ -1193,8 +1193,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (wasUp && !up(now)) downSince = now;
         }
         if (respringResync) {
-            removeCallbacks(orientationResync);
-            postDelayed(orientationResync, 600);
+            post(() -> {
+                removeCallbacks(orientationResync);
+                postDelayed(orientationResync, 2000);
+            });
         }
         draw();
         post(this::keepMoving);
