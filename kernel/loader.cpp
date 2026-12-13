@@ -550,7 +550,13 @@ void patch_shared_cache_fast_svc() {
 }  // namespace
 
 namespace {
-struct KnownFile { uint64_t dev, ino; char path[512]; };
+struct KnownFile { uint64_t dev, ino; char path[path::kMax]; };
+
+// Main stack reservation shared between map_macho (to exclude it from PIE ASLR slides)
+// and build_stack.
+constexpr uint64_t kMainStackSize = 8 << 20;
+constexpr uint64_t kMainStackTop = 0x170000000ull;
+constexpr uint64_t kMainStackGuard = kMainStackTop - kMainStackSize - vm::kPage;
 KnownFile g_known[16];
 int g_nknown;
 }  // namespace
@@ -710,8 +716,8 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
-  char host[path::kMax];
-  if (int e = path::resolve(guest_path, true, host)) return e;
+  char host[path::kMax], canonical[path::kMax];
+  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
@@ -775,7 +781,37 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   uint32_t platform = 2;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
+  // PIE executables also receive a non-zero page-aligned ASLR slide, matching XNU
+  // (skipped when --probe/--poke is active so absolute guest addresses stay deterministic).
   uint64_t slide = 0, dyld_tramp = 0;
+  if (filetype == 2 && (header.flags & 0x200000u /* MH_PIE */) && !probes_configured()) {
+    uint64_t lo = ~0ull, hi = 0;
+    for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
+      uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+      if (!size) { close(fd); return 8; }
+      if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+        if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
+        uint64_t seg_vm = rd<uint64_t>(cmds + off + 24);
+        uint64_t seg_sz = rd<uint64_t>(cmds + off + 32);
+        if (seg_sz && seg_vm >= vm::kGuestLo) {
+          if (seg_vm < lo) lo = seg_vm;
+          if (seg_vm + seg_sz > hi) hi = seg_vm + seg_sz;
+        }
+      }
+      off += size;
+    }
+    uint64_t ceiling = g_cache.base ? g_cache.base : vm::guest_hi();
+    if (hi <= kMainStackGuard && kMainStackGuard < ceiling) ceiling = kMainStackGuard;
+    if (lo < hi && hi + vm::kPage <= ceiling) {
+      uint32_t r = 0;
+      if (getrandom(&r, sizeof r, 0) != sizeof r) r = static_cast<uint32_t>(getpid());
+      uint64_t max_pages = (ceiling - hi) / vm::kPage;
+      uint64_t cap = max_pages < 0x400ull ? max_pages : 0x400ull;  // up to 16 MiB
+      uint64_t cand = (1ull + (r % cap)) * vm::kPage;
+      // Exclude any slide that would overlap the fixed main stack or its guard page.
+      if (lo + cand >= kMainStackTop || hi + cand <= kMainStackGuard) slide = cand;
+    }
+  }
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
@@ -875,7 +911,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->platform = platform;
   if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
-  register_file(dev, st.st_ino, guest_path);
+  register_file(dev, st.st_ino, canonical);
   out->dev = dev;
   out->ino = st.st_ino;
   return 0;
@@ -887,8 +923,8 @@ int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_pa
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
   // iOS: a 1 MiB main stack just below the shared region's neighbourhood; we take 8 MiB.
-  constexpr uint64_t kSize = 8 << 20;
-  constexpr uint64_t kTop = 0x170000000ull;
+  constexpr uint64_t kSize = kMainStackSize;
+  constexpr uint64_t kTop = kMainStackTop;
   uint64_t lo = kTop - kSize;
   if (!vm::is_free(lo - vm::kPage, kSize + vm::kPage)) fatal("stack range taken");
   vm::mark(lo - vm::kPage, kSize + vm::kPage, true);  // guard page stays PROT_NONE
@@ -899,9 +935,17 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   *stack_hi = kTop;
 
   uint64_t rnd[6];
-  getrandom(rnd, sizeof rnd, 0);
+  if (getrandom(rnd, sizeof rnd, 0) != sizeof rnd) memset(rnd, 0, sizeof rnd);
+  // XNU populates apple[0] executable_path from vn_getpath(imgp->ip_vp) — the canonical
+  // symlink-resolved path (e.g. /private/var/containers/...) rather than the unresolved
+  // caller path (/var/containers/...). Frameworks such as Meta's PNGraphQLModel match
+  // _dyld_get_image_name(i) against NSBundle.mainBundle.bundlePath (which is canonicalized);
+  // passing /var/... caused every app-bundle image to miss the prefix check.
+  char host[path::kMax], canonical[path::kMax];
+  const char* exe_path =
+      path::resolve(guest_path, true, host, canonical) == 0 ? canonical : guest_path;
   char exec_apple[path::kMax + 32];
-  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", guest_path);
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", exe_path);
   char apple[12][160];
   int napple = 0;
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);
