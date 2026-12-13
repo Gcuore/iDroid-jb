@@ -36,6 +36,7 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
+    private LocationLink location;      // Android's GPS/network location, for iOS's locationd
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
     private boolean watch;
     private boolean mac;
@@ -113,7 +114,16 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        if (device.ios()) homeReady = new HomeReady(this, panel);
+        if (device.ios()) {
+            homeReady = new HomeReady(this, panel);
+            location = new LocationLink(this);
+            if (!LocationLink.hasPermission(this)) {
+                requestPermissions(new String[] {
+                        android.Manifest.permission.ACCESS_FINE_LOCATION,
+                        android.Manifest.permission.ACCESS_COARSE_LOCATION
+                }, LocationLink.REQUEST);
+            }
+        }
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) setContentView(withMacControls(panel));
         else if (device == Device.PAD) setContentView(panel.withZoomButton());
@@ -455,12 +465,14 @@ public final class MainActivity extends Activity {
         if (small) {
             panel.cancelTouches();
             if (camera != null) { camera.close(); camera = null; }
+            if (location != null) location.stop();
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
             // On while iOS's screen is (PanelView.onPower); off, Android's timeout applies.
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (resumed) {
                 openCameraLink();
+                if (location != null) location.start();
                 applyImmersiveMode();
                 updatePip();
             }
@@ -472,7 +484,10 @@ public final class MainActivity extends Activity {
         super.onResume();
         resumed = true;
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
-        if (panel != null && !isInPictureInPictureMode()) openCameraLink();
+        if (panel != null && !isInPictureInPictureMode()) {
+            openCameraLink();
+            if (location != null) location.start();
+        }
         updatePip();
         WindowBrightness.apply(this);
         applyImmersiveMode();
@@ -572,7 +587,10 @@ public final class MainActivity extends Activity {
             else BackgroundService.stop();
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
-        if (!isInPictureInPictureMode()) openCameraLink();
+        if (!isInPictureInPictureMode()) {
+            openCameraLink();
+            if (location != null) location.start();
+        }
         haptics = HapticLink.open(this);
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : null);
@@ -653,6 +671,20 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        if (request == LocationLink.REQUEST && location != null) {
+            boolean granted = false;
+            for (int r : results) {
+                if (r == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    granted = true;
+                    break;
+                }
+            }
+            if (granted) {
+                if (resumed && !isInPictureInPictureMode()) location.start();
+            } else {
+                location.invalidate();
+            }
+        }
     }
 
     /** Seeds macOS with Android's current media volume whenever the volume link connects. */
@@ -689,6 +721,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         if (camera != null) { camera.close(); camera = null; }
+        if (location != null) location.stop();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
         panel.sampleFrames();
