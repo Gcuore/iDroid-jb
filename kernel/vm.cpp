@@ -347,10 +347,12 @@ int protect(uint64_t a, uint64_t size, int prot, bool copy) {
   }
   memobj::on_protect(addr, len, prot);
   void* at = reinterpret_cast<void*>(addr);
-  bool ok = (!copy) && (mprotect(at, len, prot) == 0);
-  if (!ok && (copy || (prot & PROT_WRITE))) {
-    // VM_PROT_COPY (0x10) or mprotect(PROT_WRITE) on a read-only shared/file mapping
-    // (e.g. ElleKit/Substitute hooking code pages): atomically replace with private CoW pages.
+  // Almost all guest code/data mappings (shared cache, Mach-O binaries, anon) are MAP_PRIVATE,
+  // where Linux mprotect() already provides lazy Copy-on-Write without faulting untouched pages.
+  // Only fall back to private anonymous CoW when mprotect fails (e.g. a read-only MAP_SHARED
+  // mapping receiving PROT_WRITE / VM_PROT_COPY during code hooking).
+  bool ok = (mprotect(at, len, prot) == 0);
+  if (!ok && (copy || (prot & PROT_WRITE)) && len <= (16ull << 20)) {
     void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (tmp != MAP_FAILED) {
       memcpy(tmp, at, len);
@@ -362,7 +364,6 @@ int protect(uint64_t a, uint64_t size, int prot, bool copy) {
       }
     }
   }
-  if (!ok && copy) ok = mprotect(at, len, prot) == 0;
   if (ok && (prot & PROT_EXEC)) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
   }
