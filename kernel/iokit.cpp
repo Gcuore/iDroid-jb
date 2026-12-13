@@ -2144,6 +2144,21 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   hid_enqueue(d, &q, sizeof q);
 }
 
+// User devices and the event system live in different guest processes. Deliver reports
+// in order to the process that owns the consumer service's IODataQueue and Mach port.
+struct ButtonReport { uint64_t timestamp; bool down; };
+struct ButtonReports {
+  shm::Lock lock;
+  std::atomic<uint32_t> changed;
+  std::atomic<uint32_t> orientation;         // latest UIDeviceOrientation (1..6, 0=unset -> 1)
+  std::atomic<uint32_t> orientation_resync;  // bumped on SpringBoard exec so locationd re-pulses
+  uint32_t head, count;
+  ButtonReport pending[32];
+};
+ButtonReports* g_buttons;
+pid_t g_button_reader;
+pid_t g_orientation_reader;
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kStylus) {
@@ -2312,21 +2327,6 @@ void input_from_host(const hostlink::Input& in) {
     if (node >= 0) device_motion_from_host(node, in.motion, in.time_ns);
   }
 }
-
-// User devices and the event system live in different guest processes. Deliver reports
-// in order to the process that owns the consumer service's IODataQueue and Mach port.
-struct ButtonReport { uint64_t timestamp; bool down; };
-struct ButtonReports {
-  shm::Lock lock;
-  std::atomic<uint32_t> changed;
-  std::atomic<uint32_t> orientation;         // latest UIDeviceOrientation (1..6, 0=unset -> 1)
-  std::atomic<uint32_t> orientation_resync;  // bumped on SpringBoard exec so locationd re-pulses
-  uint32_t head, count;
-  ButtonReport pending[32];
-};
-ButtonReports* g_buttons;
-pid_t g_button_reader;
-pid_t g_orientation_reader;
 
 void* deliver_orientation_resync(void*) {
   // Runs in the process that owns the device-orientation HID service (locationd).
