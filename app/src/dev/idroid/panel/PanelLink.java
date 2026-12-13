@@ -62,6 +62,7 @@ final class PanelLink {
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
+    private volatile int displayQuarterTurns;
     private final Object queueLock = new Object();
     private final PanelOutbox outbox = new PanelOutbox();
     private volatile boolean running = true;
@@ -83,6 +84,7 @@ final class PanelLink {
         this.port = port;
         started = true;
         sensors = new MotionSensors(context, this);
+        sensors.setDisplayQuarterTurns(displayQuarterTurns);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
@@ -148,6 +150,20 @@ final class PanelLink {
         sendInput(true, nanos, b);
     }
 
+    /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
+    void setDisplayQuarterTurns(int quarterTurns) {
+        displayQuarterTurns = quarterTurns & 3;
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
+    }
+
+    /** Re-emits the current display orientation once iOS's Home Screen is up. */
+    void resyncOrientation() {
+        MotionSensors ms;
+        synchronized (this) { ms = sensors; }
+        if (ms != null) ms.resyncOrientation();
+    }
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
     void pointer(long nanos, int buttons, int flags, float x, float y) {
         sendInput(true, nanos, packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
@@ -243,6 +259,7 @@ final class PanelLink {
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
+                sensors.seedHostOrientation();
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
