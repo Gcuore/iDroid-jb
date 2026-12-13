@@ -1099,6 +1099,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
       *out = (e = path::chdir(gpath)) ? Sys::fail(e) : Sys::ok();
       return true;
+    // The calling thread's own working directory; fd -1 gives it the process's again.
+    case B___pthread_chdir:
+      *out = (e = path::chdir(gstr(a[0]), true)) ? Sys::fail(e) : Sys::ok();
+      return true;
+    case B___pthread_fchdir:
+      if (static_cast<int>(a[0]) == -1) { path::thread_cwd_clear(); *out = Sys::ok(); return true; }
+      if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
+      *out = (e = path::chdir(gpath, true)) ? Sys::fail(e) : Sys::ok();
+      return true;
     case B_pipe: {
       int fds[2];
       if (pipe(fds) != 0) { *out = Sys::fail(d::err(errno)); return true; }

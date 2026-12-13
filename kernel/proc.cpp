@@ -61,6 +61,7 @@ pid_t fork_guest() {
   trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  if (child == 0) path::fork_child();
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
