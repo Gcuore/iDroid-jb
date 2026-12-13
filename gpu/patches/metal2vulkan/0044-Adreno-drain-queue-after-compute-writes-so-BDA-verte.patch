@@ -1,31 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tqmane <nomu78@iwink.jp>
-Date: Sun, 13 Dec 2026 15:43:33 +0900
+Date: Sun, 13 Dec 2026 22:07:17 +0900
 Subject: [PATCH] Adreno: drain queue after compute writes so BDA vertex reads
  see them
 
-On Qualcomm proprietary Adreno drivers (measured on Adreno 830 with
-PencilKit paint_kernel -> paint_vertex), compute shader writes via
-PhysicalStorageBuffer (BDA) can race with subsequent vertex shader BDA
-reads across vkCmdPipelineBarrier2, vkCmdPipelineBarrier, separate
-vkQueueSubmit2 calls, and timeline semaphores, dropping strokes or
-drawing partial triangles.
+On Qualcomm proprietary Adreno drivers (measured on Adreno 830 with PencilKit paint_kernel -> paint_vertex), compute shader writes via PhysicalStorageBuffer (BDA) can race with subsequent vertex shader BDA reads across vkCmdPipelineBarrier2, vkCmdPipelineBarrier, separate vkQueueSubmit2 calls, and timeline semaphores, dropping strokes or drawing partial triangles.
 
-Track compute-writing segments on Qualcomm proprietary drivers, split
-the segment before a render pass in the same command buffer, stop
-merging SubmitInfo2 past a compute-write segment, and drain the queue
-(vkQueueWaitIdle) after submitting that chunk. Non-compute workloads and
-non-Qualcomm drivers keep the original single-submit fast path.
+Track compute-writing segments on Qualcomm proprietary drivers, split the segment before a render pass in the same command buffer, stop merging SubmitInfo2 past a compute-write segment, and drain the queue (vkQueueWaitIdle) after submitting that chunk. Account submission counts and submit_call timing around each individual vkQueueSubmit2 invocation rather than across queue_wait_idle. Non-compute workloads and non-Qualcomm drivers keep the original single-submit fast path.
 
+Upstream-Status: Pending
 Signed-off-by: tqmane <nomu78@iwink.jp>
 ---
- crates/metal2vulkan-runtime/src/command.rs    | 23 ++++++++++
+ crates/metal2vulkan-runtime/src/command.rs    | 23 +++++
  crates/metal2vulkan-runtime/src/encoder.rs    |  1 +
  .../src/render_encoder.rs                     |  1 +
- crates/metal2vulkan-runtime/src/submit.rs     | 44 +++++++++++++++++--
+ crates/metal2vulkan-runtime/src/submit.rs     | 89 +++++++++++++------
  .../src/tests/plane_parts.rs                  |  1 +
  .../src/tests/submit_infos.rs                 |  1 +
- 6 files changed, 68 insertions(+), 3 deletions(-)
+ 6 files changed, 91 insertions(+), 25 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
 index 2264105428cc67bdf82334234e35f8d3346d1af3..5a6d941eda5da9981df8c845d0aa5641a4ee0502 100644
@@ -81,7 +73,7 @@ index 9a83373d5df129eec68b51e1f36ae036bba5ab90..49ff76135eafd4cb78eb31e39b4f3639
          wrote
      }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 5da71b255a842c234dcda6b60abb15317ff351fa..e30bfd7b21a7d158c3935770c41f923f1318d9de 100644
+index 27564735f2f3b179602d9136025c03fe4bed0c90..e0e1535b4a68a0d96bef416dfbc9405c3739d5fa 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1258,6 +1258,7 @@ fn begin(
@@ -93,7 +85,7 @@ index 5da71b255a842c234dcda6b60abb15317ff351fa..e30bfd7b21a7d158c3935770c41f923f
      let opens = building.opens_command_buffer();
      let command = building.ordered_command()?;
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index eecc7c4284b56db0134f77d86f588ad6bb51fcb3..c9932188d66cab71a44df5ae7eb212c130711035 100644
+index eecc7c4284b56db0134f77d86f588ad6bb51fcb3..d7bac13db6e6ddc59cb374fe30f5804c277aac25 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -757,6 +757,8 @@ pub(crate) struct Staged {
@@ -141,12 +133,63 @@ index eecc7c4284b56db0134f77d86f588ad6bb51fcb3..c9932188d66cab71a44df5ae7eb212c1
          ..Staged::default()
      };
      for (event, value) in &segment.signals {
-@@ -3450,8 +3458,38 @@ fn submit(core: &Core, value: u64, alone: Option<u64>, mut uploads: Vec<Upload>,
-             // the one wait, a sparse bind's, is on a signal submitted earlier, and every signal
-             // raises its semaphore;
-             // the queue is held.
+@@ -3434,33 +3442,64 @@ fn submit(core: &Core, value: u64, alone: Option<u64>, mut uploads: Vec<Upload>,
+                         .signal_semaphore_infos(info.signals)
+                 })
+                 .collect();
+-            // Counted before the call: the work can complete, and a thread waiting on it go on to
+-            // read the metrics, before the call returns here.
+-            core.counters.count(Metric::Submissions);
+-            core.counters.submitted_infos(infos.len() as u64);
+-            // Inside the driver from here until the call returns, for the block-maker thread's
+-            // wait after its memory calls (`crate::submit_calls`). One made during a free is
+-            // counted before the call too; one a free began beside, as it returns.
+-            let call = core.submit_calls.enter();
+-            if call.entered_in_free() {
+-                core.counters.count(Metric::SubmissionsDuringFrees);
+-            }
+-            let began = times::host_time();
+-            // SAFETY: every command buffer is executable and in no other pending submission;
+-            // the one wait, a sparse bind's, is on a signal submitted earlier, and every signal
+-            // raises its semaphore;
+-            // the queue is held.
 -            ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
 -                .map_err(DeviceLoss::of("vkQueueSubmit2"));
+-            let nanos = times::host_time().saturating_sub(began);
+-            core.counters.submit_call(nanos);
+-            if call.met_free() {
+-                if !call.entered_in_free() {
++            let submit_slice = |slice: &[vk::SubmitInfo2<'_>]| -> Result<(), DeviceLoss> {
++                // Counted before the call: the work can complete, and a thread waiting on it go on
++                // to read the metrics, before the call returns here.
++                core.counters.count(Metric::Submissions);
++                core.counters.submitted_infos(slice.len() as u64);
++                // Inside the driver from here until the call returns, for the block-maker thread's
++                // wait after its memory calls (`crate::submit_calls`). One made during a free is
++                // counted before the call too; one a free began beside, as it returns.
++                let call = core.submit_calls.enter();
++                if call.entered_in_free() {
+                     core.counters.count(Metric::SubmissionsDuringFrees);
+                 }
+-                core.counters.submit_call_during_free(nanos);
++                let began = times::host_time();
++                // SAFETY: every command buffer is executable and in no other pending submission;
++                // the one wait, a sparse bind's, is on a signal submitted earlier, and every
++                // signal raises its semaphore;
++                // the queue is held.
++                let res = unsafe { device.queue_submit2(*queue, slice, vk::Fence::null()) }
++                    .map_err(DeviceLoss::of("vkQueueSubmit2"));
++                let nanos = times::host_time().saturating_sub(began);
++                core.counters.submit_call(nanos);
++                if call.met_free() {
++                    if !call.entered_in_free() {
++                        core.counters.count(Metric::SubmissionsDuringFrees);
++                    }
++                    core.counters.submit_call_during_free(nanos);
++                }
++                drop(call);
++                res
++            };
 +            // On Qualcomm proprietary Adreno drivers, compute shaders writing via
 +            // PhysicalStorageBuffer (BDA) can race with subsequent vertex shaders reading via BDA
 +            // across vkCmdPipelineBarrier2, vkCmdPipelineBarrier, and timeline semaphores
@@ -158,10 +201,7 @@ index eecc7c4284b56db0134f77d86f588ad6bb51fcb3..c9932188d66cab71a44df5ae7eb212c1
 +                for (idx, info) in merged.iter().enumerate() {
 +                    let is_last = idx + 1 == merged.len();
 +                    if info.drain_after || is_last {
-+                        ok = unsafe {
-+                            device.queue_submit2(*queue, &infos[start..=idx], vk::Fence::null())
-+                        }
-+                        .map_err(DeviceLoss::of("vkQueueSubmit2"));
++                        ok = submit_slice(&infos[start..=idx]);
 +                        if ok.is_err() {
 +                            break;
 +                        }
@@ -176,12 +216,12 @@ index eecc7c4284b56db0134f77d86f588ad6bb51fcb3..c9932188d66cab71a44df5ae7eb212c1
 +                    }
 +                }
 +            } else {
-+                ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
-+                    .map_err(DeviceLoss::of("vkQueueSubmit2"));
-+            }
-             let nanos = times::host_time().saturating_sub(began);
-             core.counters.submit_call(nanos);
-             if call.met_free() {
++                ok = submit_slice(&infos);
+             }
+-            drop(call);
+             if ok.is_err() {
+                 break;
+             }
 diff --git a/crates/metal2vulkan-runtime/src/tests/plane_parts.rs b/crates/metal2vulkan-runtime/src/tests/plane_parts.rs
 index c03f35644e1d9364ed95cc903e505299a771942e..229e9650cca2efe69838d82dca4b25c2e7af6e6b 100644
 --- a/crates/metal2vulkan-runtime/src/tests/plane_parts.rs
