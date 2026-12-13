@@ -9,6 +9,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.drawable.Icon;
 import android.os.IBinder;
 import android.util.Log;
 
@@ -50,12 +51,19 @@ public final class BackgroundService extends Service {
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent stop = PendingIntent.getBroadcast(this, 1,
+                new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_STOP),
+                PendingIntent.FLAG_IMMUTABLE);
         Notification n = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title)
                 .setContentText(getString(R.string.running_text))
                 .setContentIntent(open)
                 .setOngoing(true)
+                .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
+                        getString(R.string.running_notification_stop),
+                        stop).build())
                 .build();
         startForeground(NOTIFICATION, n);
         // Not restarted by the system: a new process has no system running until a boot.

@@ -135,6 +135,7 @@ jobs:
           scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-location.sh
+          scripts/build-anisette.sh
           scripts/build-sh.sh
       - name: Sileo and Procursus rootless bootstrap (dpkg/apt/CLI tools)
         if: steps.sileo.outputs.cache-hit != 'true'

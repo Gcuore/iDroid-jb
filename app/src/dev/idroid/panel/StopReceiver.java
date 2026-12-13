@@ -16,6 +16,7 @@ public final class StopReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || !ACTION_STOP.equals(intent.getAction())) return;
+        BackgroundService.stop();
         RunningNotification.cancel(context);
         MainActivity.finishCurrent();
         final PendingResult pr = goAsync();

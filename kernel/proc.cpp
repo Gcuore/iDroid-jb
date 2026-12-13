@@ -578,6 +578,54 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
         self().tweak_injected = true;
       }
     }
+
+    // Inject iDroid's clean-room Anisette v3 bridge into AuthKit's akd so Apple Account /
+    // iCloud sign-in can obtain valid Anisette headers without a physical SEP / FairPlay kext.
+    if (strcmp(path_buf, "/System/Library/PrivateFrameworks/AuthKit.framework/akd") == 0 &&
+        host_exists("/usr/libexec/libidroid-anisette.dylib")) {
+      bool anisette_disabled = false;
+      char conf_hp[path::kMax];
+      if (path::resolve("/private/var/idroid/anisette.conf", true, conf_hp) == 0) {
+        int cfd = open(conf_hp, O_RDONLY | O_CLOEXEC);
+        if (cfd >= 0) {
+          char cbuf[512];
+          ssize_t cn = read(cfd, cbuf, sizeof cbuf - 1);
+          close(cfd);
+          if (cn > 0) {
+            cbuf[cn] = 0;
+            if (strstr(cbuf, "enabled=0") != nullptr || strstr(cbuf, "enabled=false") != nullptr)
+              anisette_disabled = true;
+          }
+        }
+      }
+      if (!anisette_disabled) {
+        static constexpr char kAnisetteLib[] = "/usr/libexec/libidroid-anisette.dylib";
+        if (insert_idx >= 0) {
+          if (strstr(envp[insert_idx] + 22, kAnisetteLib) == nullptr) {
+            size_t need = strlen(envp[insert_idx]) + 1 + strlen(kAnisetteLib) + 1;
+            char* updated = static_cast<char*>(malloc(need));
+            if (updated) {
+              snprintf(updated, need, "%s:%s", envp[insert_idx], kAnisetteLib);
+              free(envp[insert_idx]);
+              envp[insert_idx] = updated;
+            }
+          }
+        } else {
+          char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+          if (new_envp) {
+            envp = new_envp;
+            size_t need = 22 + strlen(kAnisetteLib) + 1;
+            char* entry = static_cast<char*>(malloc(need));
+            if (entry) {
+              snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", kAnisetteLib);
+              envp[nenv++] = entry;
+              envp[nenv] = nullptr;
+            }
+          }
+        }
+        self().tweak_injected = true;
+      }
+    }
   }
   {
     // The host thread name shows the guest program in ps/top (15 characters).

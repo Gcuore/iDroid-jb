@@ -2,6 +2,7 @@
 
 package dev.idroid.panel;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -130,6 +131,19 @@ final class Gpu {
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                // On 6-12 GB phones, reserving 1024 MiB of pinned surface RAM pushes Android's
+                // lmkd into critical pressure and stalls Qualcomm kgsl page allocations in direct
+                // reclaim. Cap surface RAM to 512 MiB unless overridden in gpu-host.args.
+                if (device == Device.PHONE && !flags.contains("--surface-ram")) {
+                    ActivityManager am = c.getSystemService(ActivityManager.class);
+                    if (am != null) {
+                        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                        am.getMemoryInfo(mi);
+                        if (mi.totalMem > 0 && mi.totalMem <= 13L * 1024 * 1024 * 1024) {
+                            Collections.addAll(cmd, "--surface-ram", "512");
+                        }
+                    }
+                }
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
@@ -408,9 +422,21 @@ final class Gpu {
     static final String CAP_60 = "cap-60hz";
     static final float CAP_HZ = 60;
 
+    /** Whether this Android device uses a mid-range SoC (e.g. Snapdragon 6/7-series). */
+    static boolean isMidRangeSoC() {
+        if (Build.VERSION.SDK_INT < 31 || Build.SOC_MODEL == null) return false;
+        String soc = Build.SOC_MODEL.toUpperCase(java.util.Locale.US);
+        return soc.startsWith("SM7") || soc.startsWith("SM6") || soc.startsWith("SM4")
+                || soc.startsWith("SDM") || soc.startsWith("QCM") || soc.startsWith("QCS")
+                || soc.startsWith("MT67") || soc.startsWith("MT68")
+                || soc.startsWith("S5E88") || soc.startsWith("EXYNOS1");
+    }
+
     /** Whether Settings limits the guest's refresh rate to {@link #CAP_HZ}. */
     static boolean capped60(Context c) {
-        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CAP_60, false);
+        android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (prefs.contains(CAP_60)) return prefs.getBoolean(CAP_60, false);
+        return Device.current(c) == Device.PHONE && isMidRangeSoC();
     }
 
     /**

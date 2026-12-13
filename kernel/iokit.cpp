@@ -3484,13 +3484,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
       } else if (cls == "com_apple_driver_FairPlayIOKit") {
-        char hex[145] = {};
-        size_t n = inband.size() < 48 ? inband.size() : 48;
-        for (size_t i = 0; i < n; ++i)
-          snprintf(hex + i * 3, 4, "%02x ", static_cast<unsigned char>(inband[i]));
-        logf("ikernel: FairPlayIOKit type=%u sel=%u sc_in=%zu in=%zu sc_out=%u out=%u ool_out=%llu hex=[%s]",
-             cn.type, selector, scalars.size(), inband.size(), scalar_out, inband_out,
-             static_cast<unsigned long long>(ool_out), hex);
+        if (log_on(Log::kMissing)) {
+          char hex[145] = {};
+          size_t n = inband.size() < 48 ? inband.size() : 48;
+          for (size_t i = 0; i < n; ++i)
+            snprintf(hex + i * 3, 4, "%02x ", static_cast<unsigned char>(inband[i]));
+          logf("ikernel: FairPlayIOKit type=%u sel=%u sc_in=%zu in=%zu sc_out=%u out=%u ool_out=%llu hex=[%s]",
+               cn.type, selector, scalars.size(), inband.size(), scalar_out, inband_out,
+               static_cast<unsigned long long>(ool_out), hex);
+        }
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;

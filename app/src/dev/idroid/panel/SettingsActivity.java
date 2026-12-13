@@ -212,7 +212,7 @@ public final class SettingsActivity extends Activity {
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
             PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
+                    prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.defaultScale()));
             LinearLayout screen = group(getString(R.string.phone_display));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                     v -> chooseDisplay(prefs, display, true));
@@ -235,7 +235,7 @@ public final class SettingsActivity extends Activity {
         if (allowed > Gpu.CAP_HZ + 1) {
             // A screen faster than 60 Hz: iOS draws at its rate unless limited here.
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            boolean on = prefs.getBoolean(Gpu.CAP_60, false);
+            boolean on = Gpu.capped60(this);
             LinearLayout rate = group(null);
             ui.switchRow(rate, getString(R.string.settings_cap60),
                     on ? getString(R.string.settings_cap60_on)

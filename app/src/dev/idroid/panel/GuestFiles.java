@@ -404,21 +404,62 @@ final class GuestFiles {
             }
         }
         ensureSileoVirtualPackages(new File(jb, "Library/dpkg/status"));
+        byte[] respringHelper = (
+            "#!/var/jb/bin/sh\n"
+            + "export PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\n"
+            + "kill_proc() {\n"
+            + "  name=\"$1\"\n"
+            + "  hit=0\n"
+            + "  if command -v killall >/dev/null 2>&1; then\n"
+            + "    killall -9 \"$name\" 2>/dev/null && hit=1 || true\n"
+            + "  fi\n"
+            + "  if [ \"$hit\" = \"0\" ] && command -v pkill >/dev/null 2>&1; then\n"
+            + "    pkill -9 -x \"$name\" 2>/dev/null && hit=1 || true\n"
+            + "  fi\n"
+            + "  if [ \"$hit\" = \"0\" ]; then\n"
+            + "    for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk -v n=\"$name\" '$2 == n || $2 ~ (\"/\" n \"$\") { print $1 }'); do\n"
+            + "      kill -9 \"$pid\" 2>/dev/null || true\n"
+            + "    done\n"
+            + "  fi\n"
+            + "}\n"
+            + "kill_proc SpringBoard\n"
+            + "exit 0\n"
+        ).getBytes(StandardCharsets.UTF_8);
+        byte[] userspaceRebootHelper = (
+            "#!/var/jb/bin/sh\n"
+            + "export PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\n"
+            + "kill_proc() {\n"
+            + "  name=\"$1\"\n"
+            + "  hit=0\n"
+            + "  if command -v killall >/dev/null 2>&1; then\n"
+            + "    killall -9 \"$name\" 2>/dev/null && hit=1 || true\n"
+            + "  fi\n"
+            + "  if [ \"$hit\" = \"0\" ] && command -v pkill >/dev/null 2>&1; then\n"
+            + "    pkill -9 -x \"$name\" 2>/dev/null && hit=1 || true\n"
+            + "  fi\n"
+            + "  if [ \"$hit\" = \"0\" ]; then\n"
+            + "    for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk -v n=\"$name\" '$2 == n || $2 ~ (\"/\" n \"$\") { print $1 }'); do\n"
+            + "      kill -9 \"$pid\" 2>/dev/null || true\n"
+            + "    done\n"
+            + "  fi\n"
+            + "}\n"
+            + "# Restart SpringBoard, Preferences (for Choicy/PreferenceLoader bundles), and Sileo\n"
+            + "# so Sileo's blackout overlay clears cleanly and tweaks take effect immediately.\n"
+            + "kill_proc Preferences\n"
+            + "kill_proc SpringBoard\n"
+            + "kill_proc Sileo\n"
+            + "exit 0\n"
+        ).getBytes(StandardCharsets.UTF_8);
         byte[] launchctlShim = (
             "#!/var/jb/bin/sh\n"
             + "export PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\n"
             + "case \"${1:-}\" in\n"
-            + "  reboot|kickstart|stop)\n"
-            + "    if [ \"${1:-}\" = \"reboot\" ] || printf '%s' \"$*\" | grep -qi \"SpringBoard\"; then\n"
-            + "      if command -v killall >/dev/null 2>&1; then\n"
-            + "        killall -9 SpringBoard 2>/dev/null || true\n"
-            + "      elif command -v pkill >/dev/null 2>&1; then\n"
-            + "        pkill -9 SpringBoard 2>/dev/null || true\n"
-            + "      else\n"
-            + "        for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk '$2 == \"SpringBoard\" || $2 ~ /\\/SpringBoard$/ { print $1 }'); do\n"
-            + "          kill -9 \"$pid\" 2>/dev/null || true\n"
-            + "        done\n"
-            + "      fi\n"
+            + "  reboot)\n"
+            + "    exec /var/jb/usr/bin/ldrestart\n"
+            + "    ;;\n"
+            + "  kickstart|stop)\n"
+            + "    if printf '%s' \"$*\" | grep -qi \"SpringBoard\"; then\n"
+            + "      exec /var/jb/usr/bin/sbreload\n"
             + "    fi\n"
             + "    exit 0\n"
             + "    ;;\n"
@@ -427,6 +468,9 @@ final class GuestFiles {
             + "    ;;\n"
             + "esac\n"
         ).getBytes(StandardCharsets.UTF_8);
+        writeGiveMeRootWrapper(new File(jb, "usr/bin/sbreload"), respringHelper);
+        writeGiveMeRootWrapper(new File(jb, "usr/bin/ldrestart"), userspaceRebootHelper);
+        writeGiveMeRootWrapper(new File(jb, "sbin/reboot"), userspaceRebootHelper);
         writeGiveMeRootWrapper(new File(jb, "usr/bin/launchctl"), launchctlShim);
         byte[] wrapper = "#!/var/jb/bin/sh\nexport PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\nexec \"$@\"\n".getBytes(StandardCharsets.UTF_8);
         File jbGmr = new File(jb, "Applications/Sileo.app/giveMeRoot");
