@@ -25,6 +25,11 @@
 //     without their times iOS sees them bunched, and a finger's speed is taken from the
 //     times. 0, and a client that never says: each happened when it arrived;
 //   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
+//   Apple Pencil stylus pose for the next stylus report: u32 'IDPA', f32 pressure (0..1),
+//     f32 tilt_rad (0..pi/2 from vertical), f32 azimuth_rad (0..2*pi), u32 flags;
+//   Apple Pencil stylus report: u32 'IDPN', u32 phase (0 hover_enter, 1 hover_move,
+//     2 hover_exit, 3 down, 4 move, 5 up, 6 cancel), u32 flags (bit 0 in_range, bit 1 touch,
+//     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the panel);
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle), u32 flags (bit 0:
 //     absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
 //   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
@@ -86,12 +91,15 @@ enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMot
 inline constexpr int kSensors = 5;
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kTrackpad, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
+  enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer: buttons, flags
-  float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; pointer: buttons, flags
+  float x, y, z;  // touch / stylus: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
+  float pressure;  // stylus tip pressure (0..1)
+  float altitude;  // stylus tilt from vertical in radians (0..pi/2, 0 = perpendicular)
+  float azimuth;   // stylus azimuth angle in radians (0..2*pi, 0 = +X right, pi/2 = +Y down)
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
-  uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
+  uint64_t time_ns;  // touch, stylus, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
 

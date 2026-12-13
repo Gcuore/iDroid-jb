@@ -191,6 +191,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
     /** Where each finger last was on the panel (0 to 1 each way), for a cancel that no event brings. */
     private final float[] fingerX = new float[MAX_FINGERS], fingerY = new float[MAX_FINGERS];
+    /** Active stylus contact forwarded to the current link, and its last normalized position. */
+    private int stylusPointerId = -1;
+    private float stylusX, stylusY;
     private boolean mouseHasLast;
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
@@ -578,6 +581,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (pointerOfFinger[f] < 0) continue;  // free, or the back gesture's own
             link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f], relativeTouch);
             pointerOfFinger[f] = -1;
+        }
+        if (stylusPointerId >= 0) {
+            link.stylus(now, PanelLink.STYLUS_CANCEL, 0, stylusX, stylusY, 0f, 0f, 0f);
+            stylusPointerId = -1;
         }
         if (waking) {
             waking = false;
@@ -1127,6 +1134,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, readyAtLatest);
         if (!isConnected) {
             java.util.Arrays.fill(pointerOfFinger, -1);
+            stylusPointerId = -1;
             mouseHasLast = false;
             mouseButtons = 0;
             mouseSplashPress = false;
@@ -1540,6 +1548,87 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return super.onGenericMotionEvent(e);
     }
 
+    private static boolean isStylus(MotionEvent e, int pointerIndex) {
+        int tt = e.getToolType(pointerIndex);
+        return tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER;
+    }
+
+    private static float clamp01(float v) {
+        return v < 0f ? 0f : (v > 1f ? 1f : v);
+    }
+
+    private void sendStylusSample(long nanos, int phase, boolean inRange, boolean touching,
+                                  MotionEvent e, int i, int historyIndex) {
+        float px = historyIndex < 0 ? e.getX(i) : e.getHistoricalX(i, historyIndex);
+        float py = historyIndex < 0 ? e.getY(i) : e.getHistoricalY(i, historyIndex);
+        float pressure = historyIndex < 0 ? e.getPressure(i) : e.getHistoricalPressure(i, historyIndex);
+        float tiltRad = historyIndex < 0
+                ? e.getAxisValue(MotionEvent.AXIS_TILT, i)
+                : e.getHistoricalAxisValue(MotionEvent.AXIS_TILT, i, historyIndex);
+        float orientRad = historyIndex < 0
+                ? e.getAxisValue(MotionEvent.AXIS_ORIENTATION, i)
+                : e.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, i, historyIndex);
+        float x, y;
+        synchronized (lock) {
+            float sw = screen.width(), sh = screen.height();
+            x = sw > 0f ? clamp01((px - screen.left) / sw) : 0.5f;
+            y = sh > 0f ? clamp01((py - screen.top) / sh) : 0.5f;
+        }
+        float clampedPressure = clamp01(pressure);
+        float halfPi = (float) (Math.PI * 0.5);
+        float twoPi = (float) (Math.PI * 2.0);
+        float tiltFromVerticalRad = Math.max(0f, Math.min(halfPi, tiltRad));
+        float azimuthRad = ((orientRad + halfPi) % twoPi + twoPi) % twoPi;
+        int flags = 0;
+        if (inRange) flags |= PanelLink.STYLUS_FLAG_IN_RANGE;
+        if (touching) {
+            flags |= PanelLink.STYLUS_FLAG_TOUCH;
+            stylusX = x;
+            stylusY = y;
+        }
+        if (e.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) flags |= PanelLink.STYLUS_FLAG_ERASER;
+        int buttons = e.getButtonState();
+        if ((buttons & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
+            flags |= PanelLink.STYLUS_FLAG_BARREL;
+        }
+        link.stylus(nanos, phase, flags, x, y, clampedPressure, tiltFromVerticalRad, azimuthRad);
+    }
+
+    @Override
+    public boolean onHoverEvent(MotionEvent e) {
+        if (link == null || mac || !showsIos()) return super.onHoverEvent(e);
+        if (e.getPointerCount() <= 0 || !isStylus(e, 0)) return super.onHoverEvent(e);
+        android.graphics.Matrix back = null;
+        if (canPose()) {
+            synchronized (lock) {
+                if (away) return true;
+                if (posed) back = new android.graphics.Matrix(poseBack);
+            }
+        }
+        MotionEvent on = back == null ? e : MotionEvent.obtain(e);
+        if (back != null) on.transform(back);
+        try {
+            switch (on.getActionMasked()) {
+                case MotionEvent.ACTION_HOVER_ENTER:
+                    sendStylusSample(timeOf(on), PanelLink.STYLUS_HOVER_ENTER, true, false, on, 0, -1);
+                    return true;
+                case MotionEvent.ACTION_HOVER_MOVE:
+                    for (int h = 0; h < on.getHistorySize(); ++h) {
+                        sendStylusSample(timeOf(on, h), PanelLink.STYLUS_HOVER_MOVE, true, false, on, 0, h);
+                    }
+                    sendStylusSample(timeOf(on), PanelLink.STYLUS_HOVER_MOVE, true, false, on, 0, -1);
+                    return true;
+                case MotionEvent.ACTION_HOVER_EXIT:
+                    sendStylusSample(timeOf(on), PanelLink.STYLUS_HOVER_EXIT, false, false, on, 0, -1);
+                    return true;
+                default:
+                    return super.onHoverEvent(e);
+            }
+        } finally {
+            if (on != e) on.recycle();
+        }
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
@@ -1594,8 +1683,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int i = e.getActionIndex();
-                int f = fingerOf(e.getPointerId(i), true);
-                if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));
+                if (!mac && isStylus(e, i)) {
+                    int pid = e.getPointerId(i);
+                    if (stylusPointerId >= 0 && stylusPointerId != pid) {
+                        link.stylus(timeOf(e), PanelLink.STYLUS_CANCEL, 0, stylusX, stylusY, 0f, 0f, 0f);
+                    }
+                    stylusPointerId = pid;
+                    sendStylusSample(timeOf(e), PanelLink.STYLUS_DOWN, true, true, e, i, -1);
+                } else {
+                    int f = fingerOf(e.getPointerId(i), true);
+                    if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));
+                }
                 break;
             }
             case MotionEvent.ACTION_MOVE:
@@ -1605,6 +1703,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     boolean last = h == e.getHistorySize();
                     long at = last ? timeOf(e) : timeOf(e, h);
                     for (int i = 0; i < e.getPointerCount(); ++i) {
+                        if (!mac && isStylus(e, i)) {
+                            if (stylusPointerId >= 0 && e.getPointerId(i) == stylusPointerId) {
+                                sendStylusSample(at, PanelLink.STYLUS_MOVE, true, true, e, i, last ? -1 : h);
+                            }
+                            continue;
+                        }
                         int f = fingerOf(e.getPointerId(i), false);
                         if (f < 0) continue;
                         if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i));
@@ -1615,15 +1719,29 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 int i = e.getActionIndex();
-                int f = fingerOf(e.getPointerId(i), false);
-                if (f >= 0) {
-                    send(timeOf(e), f, PanelLink.UP, e.getX(i), e.getY(i));
-                    pointerOfFinger[f] = -1;
+                if (!mac && isStylus(e, i)) {
+                    if (stylusPointerId >= 0 && e.getPointerId(i) == stylusPointerId) {
+                        sendStylusSample(timeOf(e), PanelLink.STYLUS_UP, false, false, e, i, -1);
+                        stylusPointerId = -1;
+                    }
+                } else {
+                    int f = fingerOf(e.getPointerId(i), false);
+                    if (f >= 0) {
+                        send(timeOf(e), f, PanelLink.UP, e.getX(i), e.getY(i));
+                        pointerOfFinger[f] = -1;
+                    }
                 }
                 break;
             }
             case MotionEvent.ACTION_CANCEL:
                 for (int i = 0; i < e.getPointerCount(); ++i) {
+                    if (!mac && isStylus(e, i)) {
+                        if (stylusPointerId >= 0 && e.getPointerId(i) == stylusPointerId) {
+                            sendStylusSample(timeOf(e), PanelLink.STYLUS_CANCEL, false, false, e, i, -1);
+                            stylusPointerId = -1;
+                        }
+                        continue;
+                    }
                     int f = fingerOf(e.getPointerId(i), false);
                     if (f >= 0) {
                         send(timeOf(e), f, PanelLink.CANCEL, e.getX(i), e.getY(i));

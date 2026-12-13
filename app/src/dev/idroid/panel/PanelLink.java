@@ -30,8 +30,14 @@ final class PanelLink {
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int STYLUS_ATTR = 0x41504449;    // 'IDPA'
+    private static final int STYLUS = 0x4E504449;         // 'IDPN'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
+            STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
+    static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
+            STYLUS_FLAG_ERASER = 4, STYLUS_FLAG_BARREL = 8;
     static final int POINTER_ABSOLUTE = 1;
     /** HID usage pages. */
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
@@ -129,6 +135,17 @@ final class PanelLink {
         }
         if (refresh) sensors.refreshOrientation();
         sendInput(true, nanos, packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+    }
+
+    /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
+    void stylus(long nanos, int phase, int flags, float x, float y,
+                float pressure, float tiltRad, float azimuthRad) {
+        // Pack STYLUS_ATTR + STYLUS into one input payload so PanelOutbox emits TIME, pose,
+        // and report contiguously in wire order without splitting across batches or threads.
+        ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(STYLUS_ATTR).putFloat(pressure).putFloat(tiltRad).putFloat(azimuthRad).putInt(flags)
+                .putInt(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y);
+        sendInput(true, nanos, b);
     }
 
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
