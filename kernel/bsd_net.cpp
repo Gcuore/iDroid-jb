@@ -9,6 +9,7 @@
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -782,6 +783,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   bool nosigpipe = false;
   bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
   bool is_timeval = false;
+  unsigned long ioctl_q = 0;  // FIONREAD / TIOCOUTQ for SO_NREAD / SO_NWRITE
   if (level == 0xffff) {
     level = SOL_SOCKET;
     switch (opt) {
@@ -795,16 +797,26 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
       case 0x1007: opt = SO_ERROR; break;
       case 0x1008: opt = SO_TYPE; break;
+      case 0x1020:  // SO_NREAD (Darwin sys/socket.h)
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        ioctl_q = FIONREAD;
+        break;
       case 0x1022:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
+        break;
+      case 0x1024:  // SO_NWRITE (Darwin sys/socket.h)
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        ioctl_q = TIOCOUTQ;
         break;
       case 0x80: opt = SO_LINGER; break;
       case 0x100: opt = SO_OOBINLINE; break;
       case 0x1003: opt = SO_SNDLOWAT; break;
       case 0x1004: opt = SO_RCVLOWAT; break;
-      // Darwin network/QoS/interface policy options: accept on set, answer 0 on get.
-      case 0x1080:  // SO_NOADDRERR
+      // Darwin network/QoS/interface policy options (XNU bsd/sys/socket.h, socket_private.h):
+      // accept on set, answer 0 on get.
+      case 0x1023:  // SO_NOADDRERR
+      case 0x1080:  // SO_NOADDRERR (legacy)
       case 0x1081:  // SO_RESTRICTIONS
       case 0x1082:  // SO_LABEL
       case 0x1086:  // SO_NET_SERVICE_TYPE
@@ -813,18 +825,22 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1104:  // SO_RECV_ANYIF
       case 0x1105:  // SO_TRAFFIC_CLASS
       case 0x1106:  // SO_RECV_TRAFFIC_CLASS
-      case 0x1108:  // SO_NOAPNFALLBK
-      case 0x1110:  // SO_NECP_CLIENTUUID
-      case 0x1112:  // SO_NECP_ATTRIBUTES
+      case 0x1108:  // SO_TIMESTAMP_MONOTONIC / legacy
+      case 0x1109:  // SO_NECP_ATTRIBUTES
+      case 0x1110:  // SO_NECP_CLIENTUUID (legacy)
+      case 0x1111:  // SO_NECP_CLIENTUUID
+      case 0x1112:  // SO_NECP_ATTRIBUTES (legacy)
       case 0x1113:  // SO_NECP_LISTENQLIMIT
       case 0x1114:  // SO_DELEGATED
       case 0x1115:  // SO_DELEGATED_UUID
       case 0x1116:  // SO_NECP_PASSIVE_KEEPALIVE
       case 0x1117:  // SO_NUMRCVPKT
       case 0x1120:  // SO_NOWAKEFROMSLEEP
-      case 0x1121:  // SO_NOAPNFALLBK (alt)
+      case 0x1121:  // SO_NOAPNFALLBK (legacy)
       case 0x1122:  // SO_EXTBKIDLE
       case 0x1123:  // SO_NOWAKEFROMSLEEP (alt)
+      case 0x1137:  // SO_CONNECTION_IDLE
+      case 0x20000: // SO_NOAPNFALLBK
         if (!get) return Sys::ok();
         policy = true;
         break;
@@ -914,12 +930,14 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (out_if || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (out_if || nosigpipe || policy || ioctl_q || (level == SOL_SOCKET && opt == SO_ERROR)) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
     *len = sizeof value;
-    if (nosigpipe) {
+    if (ioctl_q) {
+      if (ioctl(fd, ioctl_q, &value) < 0) return Sys::fail(d::err(errno));
+    } else if (nosigpipe) {
       value = 1;
     } else if (policy) {
       value = 0;

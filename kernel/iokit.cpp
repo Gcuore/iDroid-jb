@@ -1552,7 +1552,6 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-uint32_t g_orientation = 1;      // latest UIDeviceOrientation from host (1 portrait .. 6 face down)
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
@@ -2300,7 +2299,8 @@ void input_from_host(const hostlink::Input& in) {
       if (!d) return;
       if (m.sensor == hostlink::kOrientation) {
         uint32_t orient = static_cast<uint32_t>(in.x);
-        if (orient >= 1 && orient <= 6) g_orientation = orient;
+        if (orient >= 1 && orient <= 6 && g_buttons)
+          g_buttons->orientation.store(orient, std::memory_order_release);
         orientation_from_host(*d, orient, in.time_ns);
         return;
       }
@@ -2319,37 +2319,49 @@ struct ButtonReport { uint64_t timestamp; bool down; };
 struct ButtonReports {
   shm::Lock lock;
   std::atomic<uint32_t> changed;
-  std::atomic<uint32_t> orientation_resync;
+  std::atomic<uint32_t> orientation;         // latest UIDeviceOrientation (1..6, 0=unset -> 1)
+  std::atomic<uint32_t> orientation_resync;  // bumped on SpringBoard exec so locationd re-pulses
   uint32_t head, count;
   ButtonReport pending[32];
 };
 ButtonReports* g_buttons;
 pid_t g_button_reader;
+pid_t g_orientation_reader;
 
-void* pulse_orientation_resync(void*) {
-  // Wait for respawned SpringBoard to finish registering its orientation listener, then
-  // pulse portrait -> current landscape orientation so a respring does not stay portrait.
-  usleep(3000000);
-  uint32_t target = 1;
-  {
-    std::lock_guard<std::mutex> hold(g_hid_lock);
-    target = g_orientation;
-    if (target <= 1 || target > 4) return nullptr;
-    if (auto* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation))
+void* deliver_orientation_resync(void*) {
+  // Runs in the process that owns the device-orientation HID service (locationd).
+  // When SpringBoard restarts (respring), wait for it to finish registering its
+  // orientation listener, then pulse portrait -> current landscape orientation so a
+  // tablet respring does not stay sideways.
+  uint32_t seen = g_buttons->orientation_resync.load(std::memory_order_acquire);
+  for (;;) {
+    shm::wait(&g_buttons->orientation_resync, seen, -1);
+    seen = g_buttons->orientation_resync.load(std::memory_order_acquire);
+    auto pulse = [&]() {
+      std::lock_guard<std::mutex> hold(g_hid_lock);
+      uint32_t target = g_buttons->orientation.load(std::memory_order_acquire);
+      if (target <= 1 || target > 4) return false;
+      HidService* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation);
+      if (!d) return false;
       orientation_from_host(*d, 1, 0);
-    else
-      return nullptr;
-  }
-  usleep(200000);
-  {
-    std::lock_guard<std::mutex> hold(g_hid_lock);
-    target = g_orientation;
-    if (target >= 1 && target <= 6) {
-      if (auto* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation))
+      return true;
+    };
+    auto restore = [&]() {
+      std::lock_guard<std::mutex> hold(g_hid_lock);
+      uint32_t target = g_buttons->orientation.load(std::memory_order_acquire);
+      if (target < 1 || target > 6) return;
+      if (HidService* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation))
         orientation_from_host(*d, target, 0);
+    };
+    // First attempt at 4.5s (normal respring), second at 9s (slower respring with tweaks).
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      usleep(4500000);
+      if (g_buttons->orientation_resync.load(std::memory_order_acquire) != seen) break;
+      if (!pulse()) break;
+      usleep(200000);
+      restore();
     }
   }
-  return nullptr;
 }
 
 int32_t submit_button(ButtonReport report) {
@@ -2363,13 +2375,9 @@ int32_t submit_button(ButtonReport report) {
 }
 
 void* deliver_buttons(void*) {
-  uint32_t seen_resync = g_buttons->orientation_resync.load(std::memory_order_acquire);
   for (;;) {
     ButtonReport report;
     const uint32_t seen = g_buttons->changed.load();
-    uint32_t cur_resync = g_buttons->orientation_resync.load(std::memory_order_acquire);
-    bool do_resync = (cur_resync != seen_resync);
-    if (do_resync) seen_resync = cur_resync;
     bool have;
     {
       shm::Hold hold(g_buttons->lock);
@@ -2380,12 +2388,8 @@ void* deliver_buttons(void*) {
         --g_buttons->count;
       }
     }
-    if (do_resync) {
-      pthread_t t;
-      if (create_host_thread(&t, nullptr, pulse_orientation_resync, nullptr) == 0) pthread_detach(t);
-    }
     if (!have) {
-      if (!do_resync) shm::wait(&g_buttons->changed, seen, -1);
+      shm::wait(&g_buttons->changed, seen, -1);
       continue;
     }
     std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -2924,6 +2928,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_button_reader = getpid();
           }
         }
+        if (h->usage_page == kUsagePageSensor && h->usage == kUsageDeviceOrientation &&
+            g_orientation_reader != getpid()) {
+          pthread_t reader;
+          if (create_host_thread(&reader, nullptr, deliver_orientation_resync, nullptr) == 0) {
+            pthread_detach(reader);
+            g_orientation_reader = getpid();
+          }
+        }
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
@@ -3242,10 +3254,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             oq.e.size = sizeof oq.e;
             oq.e.type = 10;  // kIOHIDEventTypeOrientation
             oq.e.orientation_type = 1;
-            {
-              std::lock_guard<std::mutex> hold(g_hid_lock);
-              oq.e.usage = 100 + g_orientation;
-            }
+            uint32_t cur_orient = g_buttons ? g_buttons->orientation.load(std::memory_order_acquire) : 1;
+            if (cur_orient < 1 || cur_orient > 6) cur_orient = 1;
+            oq.e.usage = 100 + cur_orient;
             if (ool_addr && ool_out) {
               if (ool_out < sizeof oq || !vm::range_in_guest(ool_addr, sizeof oq)) { out.ret = kIOReturnBadArgument; return true; }
               memcpy(reinterpret_cast<void*>(ool_addr), &oq, sizeof oq);
@@ -3320,7 +3331,7 @@ void init() { g_latest_motion = shm::make<LatestMotion>(); }
 void on_springboard_exec() {
   if (!g_buttons) return;
   g_buttons->orientation_resync.fetch_add(1, std::memory_order_release);
-  shm::wake_all(&g_buttons->changed);
+  shm::wake_all(&g_buttons->orientation_resync);
 }
 
 }  // namespace idroid::iokit
