@@ -48,6 +48,10 @@ const Identity& get() {
   static Identity i;
   return i;
 }
+const Smbios& smbios() {
+  static Smbios s{};
+  return s;
+}
 }  // namespace identity
 
 namespace proc {

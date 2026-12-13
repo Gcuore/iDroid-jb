@@ -20,6 +20,7 @@ type cameraLens struct {
 }
 
 const cameraFrameworkDir = "System/Library/PrivateFrameworks/CMCapture.framework"
+const cameraProfile = cameraFrameworkDir + "/D27/AVCaptureSession.plist"
 
 func findCameraProfile(root string) (string, error) {
 	base := filepath.Join(root, cameraFrameworkDir)
