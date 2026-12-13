@@ -244,6 +244,48 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       out[10] = 1;  // policy
       return cap < 12 ? cap : 12;
     }
+    case 22: {  // TASK_VM_INFO (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
+      uint64_t vsize = 512ull << 20;
+      uint64_t rss = 64ull << 20;
+      int32_t pid = ipc::pid_of_task(task);
+      int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
+      char statm_path[64];
+      if (hpid > 0) snprintf(statm_path, sizeof statm_path, "/proc/%d/statm", hpid);
+      else snprintf(statm_path, sizeof statm_path, "/proc/self/statm");
+      if (FILE* f = fopen(statm_path, "r")) {
+        unsigned long long s_vm = 0, s_rss = 0;
+        if (fscanf(f, "%llu %llu", &s_vm, &s_rss) == 2) {
+          long host_pg = sysconf(_SC_PAGESIZE);
+          if (host_pg > 0) {
+            if (s_vm) vsize = s_vm * static_cast<uint64_t>(host_pg);
+            if (s_rss) rss = s_rss * static_cast<uint64_t>(host_pg);
+          }
+        }
+        fclose(f);
+      }
+      uint64_t total = memsize();
+      uint64_t limit = total / 2;
+      if (limit < (1536ull << 20)) limit = 1536ull << 20;
+      uint64_t remaining = limit > rss ? limit - rss : (128ull << 20);
+      uint8_t raw[372] = {};
+      auto put64 = [&](size_t off, uint64_t val) { memcpy(raw + off, &val, 8); };
+      auto put32 = [&](size_t off, uint32_t val) { memcpy(raw + off, &val, 4); };
+      put64(0, vsize);            // virtual_size
+      put32(8, 256);              // region_count
+      put32(12, vm::kPage);       // page_size
+      put64(16, rss);             // resident_size
+      put64(24, rss);             // resident_size_peak
+      put64(48, rss);             // internal
+      put64(56, rss);             // internal_peak
+      put64(144, rss);            // phys_footprint
+      put64(152, 0x100000000ull); // min_address
+      put64(160, 0xfc0000000ull); // max_address
+      put64(168, rss);            // ledger_phys_footprint_peak
+      put64(336, remaining);      // limit_bytes_remaining
+      uint32_t n = cap < 93 ? cap : 93;
+      memcpy(out, raw, n * 4);
+      return n;
+    }
     default:
       ILOG(kMissing, "task_info flavor %d: zeroes", flavor);
       return cap > 128 ? 128 : cap;
@@ -477,11 +519,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_vm_deallocate:
       n = r.simple(vm::deallocate(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8)));
       return 0;
-    case gen::MIG_mach_vm_protect:
+    case gen::MIG_mach_vm_protect: {
       // address, size, set_maximum, new_protection
+      int32_t req_prot = arg<int32_t>(rq, 20);
       n = r.simple(arg<int32_t>(rq, 16) ? KERN_SUCCESS
-                                        : vm::protect(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8), arg<int32_t>(rq, 20) & 7));
+                                        : vm::protect(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8),
+                                                      req_prot & 7, (req_prot & 0x10) != 0));
       return 0;
+    }
     case gen::MIG_mach_ports_lookup: {
       // _kernelrpc_mach_ports_lookup3 (same id): three port descriptors
       uint32_t names[3] = {0, 0, 0}, disp[3] = {MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND};
@@ -638,7 +683,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       return 0;
     }
-    case gen::MIG_mach_vm_region: {
+    case gen::MIG_mach_vm_region:
+    case gen::MIG_vm_region_64: {
       // (address, flavor, infoCnt) -> address, size, info, object_name: the first mapped
       // region at or above address in the caller's space, from the host's map (a region
       // here is one host mapping; the PROT_NONE reservation counts as unmapped).
@@ -697,6 +743,83 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       memcpy(info, v32, 20);
       if (flavor == 9) memcpy(info + 20, &off, 8);
       else { uint32_t o32 = static_cast<uint32_t>(off); memcpy(info + 20, &o32, 4); }
+      sp.u32(words);
+      sp.append(info, words * 4);
+      n = r.spec(sp);
+      return 0;
+    }
+    case gen::MIG_mach_vm_region_recurse:
+    case gen::MIG_vm_region_recurse_64: {
+      // (address, nesting_depth, infoCnt) -> (address, size, nesting_depth, infoCnt, info[])
+      // Used by ElleKit / Substitute / dyld to query page protections and CoW/submap status.
+      uint64_t want = arg<uint64_t>(rq, 0);
+      uint32_t cnt = arg<uint32_t>(rq, 12);
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        ILOG(kMissing, "vm_region_recurse task %llu: not self", (unsigned long long)rq.kobj_data);
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t lo = 0, hi = 0, off = 0;
+      int prot = 0;
+      bool shared = false;
+      int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        static thread_local char text[1 << 16];
+        static thread_local char line[512];
+        size_t have = 0, ll = 0;
+        bool found = false;
+        while (!found) {
+          ssize_t got = read(fd, text, sizeof text);
+          if (got <= 0) break;
+          have = static_cast<size_t>(got);
+          for (size_t i = 0; i < have && !found; ++i) {
+            if (text[i] != '\n') { if (ll < sizeof line - 1) line[ll++] = text[i]; continue; }
+            line[ll] = 0;
+            ll = 0;
+            unsigned long long a = 0, b2 = 0, o = 0;
+            char perm[8] = {};
+            if (sscanf(line, "%llx-%llx %7s %llx", &a, &b2, perm, &o) != 4) continue;
+            if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::kGuestHi) continue;
+            if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
+            lo = a < vm::kGuestLo ? vm::kGuestLo : a;
+            hi = b2;
+            off = o;
+            prot = (perm[0] == 'r' ? 1 : 0) | (perm[1] == 'w' ? 2 : 0) | (perm[2] == 'x' ? 4 : 0);
+            prot = memobj::logical_prot(lo, prot);
+            shared = perm[3] == 's';
+            found = true;
+          }
+        }
+        close(fd);
+      }
+      if (!hi) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS
+      ReplySpec sp;
+      sp.u64(lo);
+      sp.u64(hi - lo);
+      sp.u32(0);  // nesting_depth (leaf host mapping, not a submap)
+      uint8_t info[76] = {};
+      auto put32 = [&](size_t o, uint32_t v) { memcpy(info + o, &v, 4); };
+      auto put64 = [&](size_t o, uint64_t v) { memcpy(info + o, &v, 8); };
+      put32(0, static_cast<uint32_t>(prot));  // protection
+      put32(4, 7);                            // max_protection (VM_PROT_ALL)
+      put32(8, 1);                            // inheritance (VM_INHERIT_COPY)
+      put64(12, off);                         // offset
+      put32(20, 0);                           // user_tag
+      const uint8_t share_mode = shared ? 4 /*SM_SHARED*/ : 2 /*SM_PRIVATE*/;
+      uint32_t words;
+      if (cnt <= 12) {
+        // vm_region_submap_short_info_64 (12 natural_t = 48 bytes, pack(4))
+        words = cnt < 12 ? cnt : 12;
+        put32(24, 1);           // ref_count
+        info[31] = share_mode;  // share_mode
+      } else {
+        // vm_region_submap_info_64 (19 natural_t = 76 bytes, pack(4))
+        words = cnt < 19 ? cnt : 19;
+        uint32_t pages = static_cast<uint32_t>((hi - lo) / vm::kPage);
+        put32(24, pages);       // pages_resident
+        put32(40, 1);           // ref_count
+        info[47] = share_mode;  // share_mode
+      }
       sp.u32(words);
       sp.append(info, words * 4);
       n = r.spec(sp);

@@ -102,6 +102,8 @@ int32_t asid_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
+// Whether tweak / DYLD_INSERT_LIBRARIES injection is active for this process.
+bool tweak_injected(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);

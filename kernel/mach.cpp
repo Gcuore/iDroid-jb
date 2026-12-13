@@ -199,7 +199,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return static_cast<uint64_t>(vm::deallocate(a[1], a[2]));
     case M__kernelrpc_mach_vm_protect_trap:
       if (a[3]) return KERN_SUCCESS;  // set_maximum: no maximum protections kept
-      return static_cast<uint64_t>(vm::protect(a[1], a[2], host_prot(a[4])));
+      return static_cast<uint64_t>(vm::protect(a[1], a[2], host_prot(a[4]), (a[4] & 0x10) != 0));
     case M__kernelrpc_mach_vm_purgable_control_trap:
       if (a[3]) put<int32_t>(a[3], 0);
       return KERN_SUCCESS;

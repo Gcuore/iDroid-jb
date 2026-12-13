@@ -109,7 +109,9 @@ public final class MainActivity extends Activity {
         mac = device == Device.MAC;
         setRequestedOrientation(mac
                 ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+                : (watch
+                        ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER));
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);

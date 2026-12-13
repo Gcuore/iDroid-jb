@@ -10,6 +10,7 @@
 #include "iosurface.h"
 #include "torch.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -88,6 +89,7 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  bool tweak_injected;            // DYLD_INSERT_LIBRARIES / ElleKit tweak injection active
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
   uint64_t all_image_info_addr;   // dyld_all_image_infos address (TASK_DYLD_INFO)
@@ -437,6 +439,92 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
+  // Inject rootless ElleKit / TweakInject into SpringBoard and UIKit apps when the injector
+  // and at least one tweak dylib are installed and safe mode is not active.
+  {
+    self().tweak_injected = false;
+    bool has_dyld_insert = false;
+    bool safe_mode_env = false;
+    int insert_idx = -1;
+    for (int i = 0; i < nenv; ++i) {
+      if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+        has_dyld_insert = true;
+        insert_idx = i;
+      } else if (strcmp(envp[i], "_SafeMode=1") == 0 || strcmp(envp[i], "_MSSafeMode=1") == 0) {
+        safe_mode_env = true;
+      }
+    }
+    if (has_dyld_insert) self().tweak_injected = true;
+
+    auto is_tweak_target = [](const char* p) -> bool {
+      if (strcmp(p, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) return true;
+      if (!strstr(p, ".app/")) return false;
+      return strncmp(p, "/Applications/", 14) == 0 ||
+             strncmp(p, "/System/Applications/", 21) == 0 ||
+             strncmp(p, "/var/containers/Bundle/Application/", 35) == 0 ||
+             strncmp(p, "/private/var/containers/Bundle/Application/", 43) == 0 ||
+             strncmp(p, "/var/jb/Applications/", 21) == 0 ||
+             strncmp(p, "/private/var/jb/Applications/", 29) == 0;
+    };
+    auto host_exists = [](const char* gpath) -> bool {
+      char hp[path::kMax];
+      return path::resolve(gpath, true, hp) == 0 && access(hp, R_OK) == 0;
+    };
+    auto dir_has_dylib = [](const char* gdir) -> bool {
+      char hp[path::kMax];
+      if (path::resolve(gdir, true, hp) != 0) return false;
+      DIR* d = opendir(hp);
+      if (!d) return false;
+      bool found = false;
+      while (dirent* e = readdir(d)) {
+        size_t l = strlen(e->d_name);
+        if (l > 6 && strcmp(e->d_name + l - 6, ".dylib") == 0) {
+          found = true;
+          break;
+        }
+      }
+      closedir(d);
+      return found;
+    };
+
+    if (!safe_mode_env && is_tweak_target(path_buf) &&
+        !host_exists("/var/mobile/.eksafemode") &&
+        !host_exists("/var/jb/var/mobile/.eksafemode") &&
+        !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {
+      const char* injector = nullptr;
+      if (host_exists("/var/jb/usr/lib/TweakInject.dylib"))
+        injector = "/var/jb/usr/lib/TweakInject.dylib";
+      else if (host_exists("/var/jb/usr/lib/ellekit/libinjector.dylib"))
+        injector = "/var/jb/usr/lib/ellekit/libinjector.dylib";
+      if (injector && (dir_has_dylib("/var/jb/usr/lib/TweakInject") ||
+                       dir_has_dylib("/var/jb/Library/MobileSubstrate/DynamicLibraries"))) {
+        if (insert_idx >= 0) {
+          if (strstr(envp[insert_idx] + 22, injector) == nullptr) {
+            size_t need = strlen(envp[insert_idx]) + 1 + strlen(injector) + 1;
+            char* updated = static_cast<char*>(malloc(need));
+            if (updated) {
+              snprintf(updated, need, "%s:%s", envp[insert_idx], injector);
+              free(envp[insert_idx]);
+              envp[insert_idx] = updated;
+            }
+          }
+        } else {
+          char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+          if (new_envp) {
+            envp = new_envp;
+            size_t need = 22 + strlen(injector) + 1;
+            char* entry = static_cast<char*>(malloc(need));
+            if (entry) {
+              snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", injector);
+              envp[nenv++] = entry;
+              envp[nenv] = nullptr;
+            }
+          }
+        }
+        self().tweak_injected = true;
+      }
+    }
+  }
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -1160,6 +1248,12 @@ bool sandboxed(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   return p && p->sandboxed;
+}
+
+bool tweak_injected(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return p && p->tweak_injected;
 }
 
 void set_container(int32_t pid, const char* path) {

@@ -368,16 +368,25 @@ Sys csops(Ctx&, const uint64_t* a) {
   uint32_t ops = static_cast<uint32_t>(a[1]);
   uint64_t uaddr = a[2], usize = a[3];
   char gpath[512];
-  if (!proc::path_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath)) return Sys::fail(d::ESRCH_);
+  int32_t target_pid = pid ? pid : proc::self_pid();
+  if (!proc::path_of(target_pid, gpath, sizeof gpath)) return Sys::fail(d::ESRCH_);
   const bool is_user_app = strncmp(gpath, "/private/var/containers/Bundle/Application/", 43) == 0 ||
                            strncmp(gpath, "/var/containers/Bundle/Application/", 35) == 0;
+  const bool is_jb_bin = strncmp(gpath, "/var/jb/", 8) == 0 ||
+                         strncmp(gpath, "/private/var/jb/", 16) == 0;
   switch (ops) {
     case 0: {  // STATUS: platform binaries carry full platform flags; third-party user apps
-               // must NOT carry CS_PLATFORM_BINARY / CS_DYLD_PLATFORM / CS_REQUIRE_LV so dyld
-               // allows loading their embedded third-party frameworks and dylibs.
-      uint32_t flags = is_user_app
+               // and /var/jb binaries must NOT carry CS_PLATFORM_BINARY / CS_DYLD_PLATFORM /
+               // CS_REQUIRE_LV so dyld allows loading their embedded third-party frameworks and
+               // dylibs. Tweak-injected platform processes (e.g. SpringBoard with ElleKit) also
+               // drop CS_RESTRICT / CS_REQUIRE_LV / CS_HARD / CS_KILL and carry CS_DEBUGGED.
+      uint32_t flags = (is_user_app || is_jb_bin)
           ? (0x1 | 0x2 | 0x4000 | 0x20000000)  // CS_VALID | CS_ADHOC | CS_ENTITLEMENTS_VALIDATED | CS_SIGNED
           : (0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x4000000 | 0x20000000);
+      if (proc::tweak_injected(target_pid)) {
+        flags &= ~(0x100u | 0x200u | 0x800u | 0x2000u);
+        flags |= 0x10000000u;  // CS_DEBUGGED
+      }
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &flags, 4);
       return Sys::ok();
     }

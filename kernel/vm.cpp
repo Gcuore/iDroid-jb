@@ -337,13 +337,36 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   return 0;
 }
 
-int protect(uint64_t a, uint64_t size, int prot) {
+int protect(uint64_t a, uint64_t size, int prot, bool copy) {
   uint64_t addr = round_down(a), len = round_up(a + size - addr);
   if (!len) return 0;
   if (!range_in_guest(addr, len)) return 1;
-  if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
+  if (prot & PROT_WRITE) {
+    memobj::prepare_write(addr, len);
+    note_ro_cache_write(addr, len);
+  }
   memobj::on_protect(addr, len, prot);
-  return mprotect(reinterpret_cast<void*>(addr), len, prot) == 0 ? 0 : 2;  // KERN_PROTECTION_FAILURE
+  void* at = reinterpret_cast<void*>(addr);
+  bool ok = (!copy) && (mprotect(at, len, prot) == 0);
+  if (!ok && (copy || (prot & PROT_WRITE))) {
+    // VM_PROT_COPY (0x10) or mprotect(PROT_WRITE) on a read-only shared/file mapping
+    // (e.g. ElleKit/Substitute hooking code pages): atomically replace with private CoW pages.
+    void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tmp != MAP_FAILED) {
+      memcpy(tmp, at, len);
+      if (mprotect(tmp, len, prot) == 0 &&
+          mremap(tmp, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, at) != MAP_FAILED) {
+        ok = true;
+      } else {
+        munmap(tmp, len);
+      }
+    }
+  }
+  if (!ok && copy) ok = mprotect(at, len, prot) == 0;
+  if (ok && (prot & PROT_EXEC)) {
+    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  }
+  return ok ? 0 : 2;  // KERN_PROTECTION_FAILURE
 }
 
 int deallocate(uint64_t a, uint64_t size) {
