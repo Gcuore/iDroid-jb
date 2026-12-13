@@ -990,6 +990,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Whether iOS's Home Screen is up, its boot screen gone (HomeReady). Any thread. */
     void onReady(boolean isReady) {
+        boolean respringResync = false;
         synchronized (lock) {
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
@@ -998,10 +999,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 readyAt = now;
                 framesAtReady = framesSeen = DisplayLink.frames() + linkFrames;
                 firstFrameAt = 0;
+            } else if (isReady && ready) {
+                // idroid-installd atomically rewrites home-ready on every
+                // com.apple.springboard.finishedstartup (respring). SpringBoard starts in
+                // portrait until it sees an orientation transition, so re-pulse the
+                // tablet's current orientation once the restarted SpringBoard is ready.
+                respringResync = true;
             }
             if (!isReady) orientationSynced = false;
             ready = isReady;
             if (wasUp && !up(now)) downSince = now;
+        }
+        if (respringResync) {
+            postDelayed(() -> {
+                updateQuarterTurns(getWidth(), getHeight());
+                PanelLink target;
+                synchronized (lock) { target = link; }
+                if (target != null) target.resyncOrientation();
+            }, 300);
         }
         draw();
         post(this::keepMoving);

@@ -787,7 +787,35 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   uint32_t platform = 2;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
+  // PIE executables also receive a non-zero page-aligned ASLR slide, matching XNU
+  // (some frameworks such as Meta's PNGraphQLModel treat _dyld_get_image_vmaddr_slide(0) == 0
+  // as an unslid/invalid image and skip scanning the main binary).
   uint64_t slide = 0, dyld_tramp = 0;
+  if (filetype == 2 && (header.flags & 0x200000u /* MH_PIE */)) {
+    uint64_t lo = ~0ull, hi = 0;
+    for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
+      uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+      if (!size) { close(fd); return 8; }
+      if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+        if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
+        uint64_t seg_vm = rd<uint64_t>(cmds + off + 24);
+        uint64_t seg_sz = rd<uint64_t>(cmds + off + 32);
+        if (seg_sz && seg_vm >= vm::kGuestLo) {
+          if (seg_vm < lo) lo = seg_vm;
+          if (seg_vm + seg_sz > hi) hi = seg_vm + seg_sz;
+        }
+      }
+      off += size;
+    }
+    const uint64_t ceiling = g_cache.base ? g_cache.base : vm::kGuestHi;
+    if (lo < hi && hi + vm::kPage <= ceiling) {
+      uint32_t r = 0;
+      getrandom(&r, sizeof r, 0);
+      uint64_t max_pages = (ceiling - hi) / vm::kPage;
+      uint64_t cap = max_pages < 0x400ull ? max_pages : 0x400ull;  // up to 16 MiB
+      slide = (1ull + (r % cap)) * vm::kPage;
+    }
+  }
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {

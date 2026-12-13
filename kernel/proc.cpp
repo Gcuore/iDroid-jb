@@ -110,6 +110,8 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
+  std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
+  std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -493,7 +495,23 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       return found;
     };
 
-    if (!safe_mode_env && is_tweak_target(path_buf) &&
+    const bool is_springboard =
+        strcmp(path_buf, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
+    bool sb_safe_mode = false;
+    if (is_springboard && g) {
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      g->sb_last_exec_ns.store(now_ns, std::memory_order_release);
+      uint32_t crashes = g->sb_tweak_crashes.load(std::memory_order_acquire);
+      if (crashes >= 2) {
+        sb_safe_mode = true;
+        logf("ikernel: SpringBoard crashed %u times with tweaks; booting SpringBoard in safe mode",
+             crashes);
+      }
+    }
+
+    if (!safe_mode_env && !sb_safe_mode && is_tweak_target(path_buf) &&
         !host_exists("/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/var/mobile/.eksafemode") &&
         !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {
@@ -536,8 +554,6 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     const char* base = strrchr(path_buf, '/');
     prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
     log_program(base ? base + 1 : path_buf);
-    if (strcmp(path_buf, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0)
-      iokit::on_springboard_exec();
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
@@ -601,6 +617,23 @@ void on_exit(int status) {
   if (!g) return;
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
+  if (self().tweak_injected &&
+      strcmp(self().path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
+    int sig = status & 0x7f;
+    if (sig == 4 || sig == 5 || sig == 6 || sig == 10 || sig == 11) {
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      const int64_t started = g->sb_last_exec_ns.load(std::memory_order_acquire);
+      if (started > 0 && now_ns - started < 60LL * 1000000000LL) {
+        uint32_t n = g->sb_tweak_crashes.fetch_add(1, std::memory_order_acq_rel) + 1;
+        logf("ikernel: SpringBoard crashed on signal %d with tweaks (%u/2 before safe mode)",
+             sig, n);
+      } else {
+        g->sb_tweak_crashes.store(0, std::memory_order_release);
+      }
+    }
+  }
   {
     shm::Hold h(g->lock);
     self().status = status;
@@ -651,6 +684,7 @@ bool protected_daemon(const char* path) {
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
+      "/usr/libexec/idroid-locationd",
       "/usr/libexec/cameracaptured",
   };
   const std::string_view p(path);
@@ -672,7 +706,7 @@ bool protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "cameracaptured",
+      "idroid-dns",           "idroid-locationd",    "cameracaptured",
   };
   for (std::string_view k : kCore)
     if (base == k) return true;

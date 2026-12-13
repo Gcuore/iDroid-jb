@@ -39,7 +39,4 @@ void reset_after_fork();
 // Allocate the built-in display state once, before the first guest fork.
 void init_panel_power();
 
-// Called when SpringBoard execs so backboardd re-pulses non-portrait orientation after a respring.
-void on_springboard_exec();
-
 }  // namespace idroid::iokit

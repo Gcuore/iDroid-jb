@@ -37,6 +37,7 @@ public final class MainActivity extends Activity {
     private AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
+    private LocationLink location;      // Android's GPS/network location, for iOS's locationd
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
     private android.media.AudioManager audio;
     private int maxVolume;
@@ -115,7 +116,10 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        if (device.ios()) homeReady = new HomeReady(this, panel);
+        if (device.ios()) {
+            homeReady = new HomeReady(this, panel);
+            location = new LocationLink(this);
+        }
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) setContentView(withMacControls(panel));
         else if (device.ipad()) setContentView(panel.withZoomButton());
@@ -128,10 +132,20 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         active = new java.lang.ref.WeakReference<>(this);
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+        {
+            java.util.List<String> needPerms = new java.util.ArrayList<>();
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                needPerms.add(android.Manifest.permission.POST_NOTIFICATIONS);
+            }
+            if (location != null && !LocationLink.hasPermission(this)) {
+                needPerms.add(android.Manifest.permission.ACCESS_FINE_LOCATION);
+                needPerms.add(android.Manifest.permission.ACCESS_COARSE_LOCATION);
+            }
+            if (!needPerms.isEmpty()) {
+                requestPermissions(needPerms.toArray(new String[0]), REQUEST_NOTIFICATIONS);
+            }
         }
         if (!watch) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
@@ -586,6 +600,7 @@ public final class MainActivity extends Activity {
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
+        if (location != null) location.start();
         haptics = HapticLink.open(this);
         volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
         volume.start();
@@ -664,11 +679,17 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
-        if (request == REQUEST_NOTIFICATIONS
-                && results.length != 0
-                && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
-                && Kernel.started()) {
-            RunningNotification.show(getApplicationContext());
+        if (request == REQUEST_NOTIFICATIONS || request == LocationLink.REQUEST) {
+            for (int i = 0; i < permissions.length && i < results.length; i++) {
+                if (results[i] != android.content.pm.PackageManager.PERMISSION_GRANTED) continue;
+                if (android.Manifest.permission.POST_NOTIFICATIONS.equals(permissions[i]) && Kernel.started()) {
+                    RunningNotification.show(getApplicationContext());
+                } else if ((android.Manifest.permission.ACCESS_FINE_LOCATION.equals(permissions[i])
+                        || android.Manifest.permission.ACCESS_COARSE_LOCATION.equals(permissions[i]))
+                        && location != null) {
+                    location.start();
+                }
+            }
         }
     }
 
@@ -699,6 +720,7 @@ public final class MainActivity extends Activity {
     protected void onStop() {
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         if (camera != null) { camera.close(); camera = null; }
+        if (location != null) location.stop();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
         panel.sampleFrames();

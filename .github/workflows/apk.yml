@@ -128,12 +128,13 @@ jobs:
           path: build/guest-sileo/jb.tar.gz
           key: sileo-${{ hashFiles('scripts/build-sileo.sh') }}
 
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and shell (iOS)
+      - name: Camera provider, speaker driver, IPA installer, DNS, location and shell (iOS)
         run: |
           scripts/build-camera.sh
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
+          scripts/build-location.sh
           scripts/build-sh.sh
       - name: Sileo and Procursus rootless bootstrap (dpkg/apt/CLI tools)
         if: steps.sileo.outputs.cache-hit != 'true'

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tqmane <tqmane@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:59:07 +0900
+Subject: [PATCH] bundle: do not wait for replaceRegion: blit completion
+
+rgfxCopyRegionByBlit: committed a blit on rgfxCopyQueue and immediately called
+[cb waitUntilCompleted] for both getBytes: (toBytes == YES) and replaceRegion:
+(toBytes == NO). During UI bursts (e.g. CoreAnimation/backboardd uploading
+hundreds of small glyph or image tiles per second), each replaceRegion: stalled
+the caller on a full host round-trip (4/0x107 WaitCompletions), dropping frame
+rate to 3-12 FPS.
+
+For CPU->GPU uploads (toBytes == NO) on non-exported textures, the caller's
+bytes are already copied into the staging buffer before [cb commit], the
+command buffer retains both `stage` and `self` until completion, subsequent
+copies on rgfxCopyQueue execute in FIFO order, and later command buffers on
+other queues of the same process are ordered after the upload via
+RgfxCommitOrder (RGFX_OP_COMMIT_ORDER). Return YES right after [cb commit] and
+keep the synchronous wait for readbacks and exported shared textures.
+
+Signed-off-by: Tqmane <tqmane@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxTexture.mm | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 702d2a170f4377ad39a44da3df568a8bba062cfe..a86ebdfd0e55bed0c75df3b90fd42ae3ff392188 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -2680,6 +2680,15 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 	}
+ 	[blit endEncoding];
+ 	[cb commit];
++	// For CPU->GPU uploads (replaceRegion:), the caller's bytes are already copied into
++	// `stage`, which `cb` retains until completion. Subsequent work on this queue executes
++	// in FIFO order, and work on other queues of this process is ordered after this commit
++	// via RgfxCommitOrder (RGFX_OP_COMMIT_ORDER), so waiting synchronously for host
++	// completion stalls CoreAnimation/backboardd during bursts of small texture uploads.
++	// Keep the synchronous wait for readbacks (`toBytes`) and exported shared textures.
++	if (!toBytes && _shareToken == nil) {
++		return YES;
++	}
+ 	[cb waitUntilCompleted];
+ 	if (cb.status != MTLCommandBufferStatusCompleted) {
+ 		static std::atomic<bool> logged{false};

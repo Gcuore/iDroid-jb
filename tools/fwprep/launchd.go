@@ -561,6 +561,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 // GuestFiles installs the bundled daemons in /usr/libexec before launchd starts.
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
+const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -639,6 +640,24 @@ func ownJobs(root string, lds map[string]any) bool {
 	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
 		delete(lds, dnsJobKey)
 		services[service] = true
+		changed = true
+	}
+	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-locationd"))
+	if locErr == nil {
+		locJob := map[string]any{
+			"Label":            "dev.idroid.location",
+			"ProgramArguments": []any{"/usr/libexec/idroid-locationd"},
+			"UserName":         "mobile",
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
+			"ProcessType":      "Background",
+		}
+		if !reflect.DeepEqual(lds[locationJobKey], locJob) {
+			lds[locationJobKey] = locJob
+			changed = true
+		}
+	} else if os.IsNotExist(locErr) && lds[locationJobKey] != nil {
+		delete(lds, locationJobKey)
 		changed = true
 	}
 	return changed
