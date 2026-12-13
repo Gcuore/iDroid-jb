@@ -57,6 +57,7 @@ final class GuestFiles {
         ensureFallbackShell(root);
         daemonJobs(c, root);
         shallowFramebuffer(root);
+        new File(root, "private/var/mobile/Downloads").mkdirs();
         timeZone(root);
         registry(c, root);
         camera(c, root);

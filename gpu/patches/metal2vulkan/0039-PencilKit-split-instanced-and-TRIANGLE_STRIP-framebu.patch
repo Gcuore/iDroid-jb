@@ -5,12 +5,12 @@ Subject: [PATCH] PencilKit: split instanced and TRIANGLE_STRIP
  framebuffer-fetch draws and fix Adreno subpass barrier
 
 ---
- .../src/render_encoder.rs                     | 228 +++++++++++++++++-
+ .../src/render_encoder.rs                     | 236 +++++++++++++++++-
  .../metal2vulkan-runtime/src/render_pass.rs   |   6 +-
- 2 files changed, 225 insertions(+), 9 deletions(-)
+ 2 files changed, 229 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d5bb33034022523c77937965e745f8e1a3dfe82a 100644
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..5da71b255a842c234dcda6b60abb15317ff351fa 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -979,6 +979,9 @@ pub struct RenderCommandEncoder {
@@ -45,17 +45,20 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d5bb33034022523c77937965e745f8e1
              self.in_place_first_pending
          } else {
              self.in_place_owed || self.in_place_first_pending
-@@ -2843,6 +2852,9 @@ impl RenderCommandEncoder {
+@@ -2843,9 +2852,10 @@ impl RenderCommandEncoder {
      /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
      /// mark pending writes stale in case a fetched attachment uses a shadow.
      fn order_fetch_split(&mut self) -> Result<(), Error> {
-+        if self.splitting_fetch {
+-        if self.drew {
+-            self.shadowed.iter_mut().for_each(Shadowed::barrier);
++        if self.splitting_fetch || !self.drew {
 +            return Ok(());
-+        }
-         if self.drew {
-             self.shadowed.iter_mut().for_each(Shadowed::barrier);
          }
-@@ -3834,23 +3846,158 @@ impl RenderCommandEncoder {
++        self.shadowed.iter_mut().for_each(Shadowed::barrier);
+         self.ordered()
+     }
+ 
+@@ -3834,23 +3844,158 @@ impl RenderCommandEncoder {
          // Restart before the list to store and reload the attachments. On Adreno 750 this
          // avoids black edges on in-place reads, without copying attachments per triangle.
          // Skip draws whose shaders can observe the split or whose results prevent it.
@@ -70,7 +73,8 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d5bb33034022523c77937965e745f8e1
 -            && topology == vk::PrimitiveTopology::TRIANGLE_LIST
 -            && !restart
 -            && instances.is_some_and(|[count, _]| count == 1)
-             && !draws.in_place_colors.is_empty()
+-            && !draws.in_place_colors.is_empty()
++            && (!draws.in_place_colors.is_empty() || !draws.fetched.is_empty())
              && draws.planes_fetched.is_empty()
              && !draws.patches
              && !draws.reads_primitive_id
@@ -219,14 +223,14 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d5bb33034022523c77937965e745f8e1
                          && vertex_count > 3
                          && vertex_count.is_multiple_of(3)
                          && vertex_start.checked_add(vertex_count).is_some() =>
-@@ -3868,11 +4015,39 @@ impl RenderCommandEncoder {
+@@ -3868,11 +4013,39 @@ impl RenderCommandEncoder {
                      }
                      return Ok(());
                  }
 +                Call::Direct { vertex_start, vertex_count }
 +                    if is_strip
 +                        && !draws.reads_draw_bases
-+                        && vertex_count > 3
++                        && vertex_count > 4
 +                        && vertex_start.checked_add(vertex_count).is_some() =>
 +                {
 +                    let saved = self.winding;
@@ -260,7 +264,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d5bb33034022523c77937965e745f8e1
                  {
                      let size = match indices.index_type {
                          IndexType::UInt16 => 2,
-@@ -3896,6 +4071,45 @@ impl RenderCommandEncoder {
+@@ -3896,6 +4069,45 @@ impl RenderCommandEncoder {
                      }
                      return Ok(());
                  }
@@ -268,7 +272,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d5bb33034022523c77937965e745f8e1
 +                    index_count,
 +                    indices,
 +                    base_vertex,
-+                } if is_strip && index_count > 3 =>
++                } if is_strip && index_count > 4 =>
 +                {
 +                    let size = match indices.index_type {
 +                        IndexType::UInt16 => 2,
@@ -306,6 +310,17 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..d5bb33034022523c77937965e745f8e1
                  _ => {}
              }
          }
+@@ -3970,7 +4182,9 @@ impl RenderCommandEncoder {
+         // the pass, with no barrier from the program: after a draw of the pass, a draw that reads
+         // one pays the barrier a memory barrier owes, through the feedback loop, and without it
+         // copies again what it reads of what the earlier draws left out of date in the shadow.
+-        if (!draws.fetched.is_empty() || (self.own_inputs() && !draws.in_place_colors.is_empty()))
++        if (!draws.fetched.is_empty()
++            || (self.own_inputs()
++                && (!draws.in_place_colors.is_empty() || !draws.in_place_textures.is_empty())))
+             && self.drew
+         {
+             (self.owed, self.in_place_owed) = (true, true);
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
 index 4374d3489ce6dc9dc276305bba75f9b416bdce29..04e645fda71c54420fd71132fd13599923a41710 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs

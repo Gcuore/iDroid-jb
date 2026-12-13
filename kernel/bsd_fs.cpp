@@ -892,16 +892,29 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(rmd ? rmdir(hp) : path::unlink_file(hp));
       return true;
     }
-    case B_rename: case B_renameat: case B_renameatx_np: {
-      bool isat = n != B_rename;
+    case B_rename: case B_renameat: case B_renameatx_np: case B_exchangedata: {
+      bool is_exch = n == B_exchangedata;
+      bool isat = n == B_renameat || n == B_renameatx_np;
       int64_t fd1 = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, fd2 = isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_;
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp)) || (e = at(fd2, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
-      uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : 0;
-      // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
+      uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : (is_exch ? 0x2u : 0u);
+      // RENAME_SECLUDE 0x1 / RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
-      if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
-      *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
+      if (fl & ~0x7u) ILOG(kMissing, "renameatx_np flags %#x", fl);
+      long r = lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2);
+      if (r < 0 && (lf & 2u) && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)) {
+        // Fallback 3-step swap when host filesystem (e.g. Android f2fs/fuse) lacks RENAME_EXCHANGE.
+        char tmp[path::kMax];
+        snprintf(tmp, sizeof tmp, "%s.idroid-swap-%d", hp2, getpid());
+        if (rename(hp, tmp) == 0) {
+          if (rename(hp2, hp) == 0) {
+            if (rename(tmp, hp2) == 0) { r = 0; }
+            else { int se = errno; rename(hp, hp2); rename(tmp, hp); errno = se; }
+          } else { int se = errno; rename(tmp, hp); errno = se; }
+        }
+      }
+      *out = host(r);
       return true;
     }
     case B_symlink: case B_symlinkat: {
@@ -1388,7 +1401,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
         r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
       }
-      if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
+      if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP || errno == EACCES || errno == EPERM)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
       return true;
     }
@@ -1402,9 +1415,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       } else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
+        r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], 0) : setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
       }
-      *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) ? Sys::ok() : host(r);
+      *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == EACCES || errno == EPERM)) ? Sys::ok() : host(r);
       return true;
     }
     case B_removexattr: case B_fremovexattr: {
@@ -1415,11 +1428,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fremovexattr(static_cast<int>(a[0]), nm);
       } else {
-        if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+        if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = removexattr(hp, nm);
+        r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
-      if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
+      if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP || errno == EACCES || errno == EPERM)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
       return true;
     }
