@@ -76,8 +76,16 @@ final class MotionSensors implements SensorEventListener {
             micros[sensor] = us;
             held = 0;
             if (us != 0) {
-                held = displayOrientation;
-                link.sensor(System.nanoTime(), ORIENTATION, held, 0, 0);
+                int target = displayOrientation;
+                if (target != 1) {
+                    // Pulse portrait -> target so locationd / SpringBoard observe a transition
+                    // when launching directly in landscape or upside-down.
+                    pendingResync = false;
+                    pulseOrientation(target);
+                } else {
+                    held = target;
+                    link.sensor(System.nanoTime(), ORIENTATION, held, 0, 0);
+                }
             }
         } else {
             if (sensors[sensor] == null) return;
@@ -93,6 +101,7 @@ final class MotionSensors implements SensorEventListener {
         manager.unregisterListener(motion);
         manager.unregisterListener(orientation);
         java.util.Arrays.fill(micros, 0);
+        pendingResync = false;
     }
 
     void quit() {
@@ -161,6 +170,7 @@ final class MotionSensors implements SensorEventListener {
     private final Sensor gravity;
     private int displayOrientation = 1;  // UIDeviceOrientation synced to Android's display rotation
     private int held;  // what was sent last; 0: none since it was turned on
+    private boolean pendingResync;  // resync requested before iOS enabled ORIENTATION
 
     /** Syncs iOS's UIDeviceOrientation directly with Android's display quarter-turns (0..3). */
     synchronized void setDisplayQuarterTurns(int q) {
@@ -179,13 +189,22 @@ final class MotionSensors implements SensorEventListener {
     }
 
     /**
-     * Re-emits a non-portrait orientation once SpringBoard is ready. Early boot sends the
-     * initial orientation as soon as locationd sets ReportInterval, before SpringBoard is
-     * listening; pulsing portrait -> current orientation lets SpringBoard pick up landscape
-     * on first boot without requiring a physical rotation.
+     * Re-emits a non-portrait orientation once SpringBoard actually shows the Home Screen.
+     * Early boot sends the initial orientation as soon as locationd sets ReportInterval,
+     * before SpringBoard is listening; pulsing portrait -> current orientation lets
+     * SpringBoard pick up landscape on first boot without requiring a physical rotation.
      */
     synchronized void resyncOrientation() {
-        if (micros[ORIENTATION] == 0 || displayOrientation == 1) return;
+        if (displayOrientation == 1) return;
+        if (micros[ORIENTATION] == 0) {
+            pendingResync = true;
+            return;
+        }
+        pendingResync = false;
+        pulseOrientation(displayOrientation);
+    }
+
+    private void pulseOrientation(int target) {
         held = 1;
         link.sensor(System.nanoTime(), ORIENTATION, 1, 0, 0);
         handler.postDelayed(() -> {
@@ -195,7 +214,7 @@ final class MotionSensors implements SensorEventListener {
                 held = cur;
                 link.sensor(System.nanoTime(), ORIENTATION, cur, 0, 0);
             }
-        }, 150);
+        }, 200);
     }
     private final SensorEventListener orientation = new SensorEventListener() {
         @Override

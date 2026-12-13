@@ -197,6 +197,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
     private long splashStart;          // guarded by lock; when the animation began, 0 while it is not shown
     private long splashFade;           // guarded by lock; when it began to fade into the picture, or 0
+    private boolean orientationSynced; // guarded by lock; resynced orientation once Home Screen appeared
     private boolean ticking;           // main thread: a frame callback is pending
     private final Choreographer.FrameCallback tick = nanos -> {
         ticking = false;
@@ -261,6 +262,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         failed = false;
         status = "";
         statusDetail = "";
+        synchronized (lock) { orientationSynced = false; }
         draw();
     }
 
@@ -545,6 +547,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (drawLock) {  // the link's thread, the main one and a boot's all draw
             float alpha;
             boolean byFrame;
+            boolean triggerOrientationResync = false;
             synchronized (lock) {
                 if (!surfaceReady) return;
                 byFrame = frame == null;  // the link's pictures, not the GPU's, are the panel here
@@ -596,6 +599,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     getHolder().unlockCanvasAndPost(c);
                 }
                 alpha = shown(SystemClock.uptimeMillis());
+                if (!failed && alpha > 0f && !orientationSynced) {
+                    orientationSynced = true;
+                    triggerOrientationResync = true;
+                }
+            }
+            if (triggerOrientationResync) {
+                postDelayed(() -> {
+                    updateQuarterTurns(getWidth(), getHeight());
+                    PanelLink target;
+                    synchronized (lock) { target = link; }
+                    if (target != null) target.resyncOrientation();
+                }, 300);
             }
             // A failure shows nothing of the GPU's own layer, whatever the link says it has
             // ready: the reason is the screen.
@@ -936,6 +951,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
             connected = isConnected;
             connectedAt = now;
+            if (!isConnected) orientationSynced = false;
             if (wasUp) downSince = now;
         }
         if (isConnected) {
@@ -952,27 +968,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Whether iOS's Home Screen is up, its boot screen gone (HomeReady). Any thread. */
     void onReady(boolean isReady) {
-        boolean becameReady = false;
         synchronized (lock) {
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
             if (isReady && stats != null) stats.home(android.os.SystemClock.elapsedRealtime());
             if (isReady && !ready) {
-                becameReady = true;
                 readyAt = now;
                 framesAtReady = framesSeen = DisplayLink.frames() + linkFrames;
                 firstFrameAt = 0;
             }
+            if (!isReady) orientationSynced = false;
             ready = isReady;
             if (wasUp && !up(now)) downSince = now;
-        }
-        if (becameReady) {
-            postDelayed(() -> {
-                updateQuarterTurns(getWidth(), getHeight());
-                PanelLink target;
-                synchronized (lock) { target = link; }
-                if (target != null) target.resyncOrientation();
-            }, 500);
         }
         draw();
         post(this::keepMoving);
