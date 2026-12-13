@@ -3087,10 +3087,30 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = r;
           return true;
         }
-        if (so.size() > inband_out) so.resize(inband_out);
-        if (!so.empty() || selector == 0 || selector == 4 || selector == 13 || selector == 34) {
-          obytes = so;
-          inband_out = static_cast<uint32_t>(so.size());
+        if (ool_addr && ool_out) {
+          if (so.size() > ool_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          if (!so.empty()) {
+            if (!vm::range_in_guest(ool_addr, so.size())) {
+              out.ret = kIOReturnBadArgument;
+              return true;
+            }
+            memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          }
+          ool_written = so.size();
+          inband_out = 0;
+        } else {
+          if (selector == 10 && so.size() > inband_out) {
+            out.ret = kIOReturnNoSpace;
+            return true;
+          }
+          if (so.size() > inband_out) so.resize(inband_out);
+          if (!so.empty() || selector == 0 || selector == 4 || selector == 13 || selector == 34) {
+            obytes = so;
+            inband_out = static_cast<uint32_t>(so.size());
+          }
         }
       } else if (cls == "IOMobileFramebufferShim") {
         // The panel geometry (CLI --panel override or identity::get()). Everything else answers
