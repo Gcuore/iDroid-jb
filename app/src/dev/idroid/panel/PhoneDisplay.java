@@ -8,9 +8,6 @@ final class PhoneDisplay {
     static final int[] WIDTHS = {320, 346, 390, 460, 520};
     final int points, quality, scale, width, height;
 
-    /** Default backing scale when unset: 2x on mid-range SoCs (e.g. SM7xxx), 3x on flagships. */
-    static int defaultScale() { return Gpu.isMidRangeSoC() ? 2 : 3; }
-
     PhoneDisplay(int requested, int quality) {
         this(requested, quality, false);
     }

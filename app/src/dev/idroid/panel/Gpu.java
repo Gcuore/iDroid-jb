@@ -459,6 +459,11 @@ final class Gpu {
         }
     }
 
+    /** Default phone backing scale when unset: 2x on mid-range SoCs (e.g. SM7xxx), 3x on flagships. */
+    static int defaultPhoneScale() {
+        return isMidRangeSoC() ? 2 : 3;
+    }
+
     /** Whether this Android device uses a mid-range SoC (e.g. Snapdragon 6/7-series). */
     static boolean isMidRangeSoC() {
         if (Build.VERSION.SDK_INT < 31 || Build.SOC_MODEL == null) return false;

@@ -504,15 +504,15 @@ func TestBacklightEDRClamped(t *testing.T) {
 		t.Fatalf("missing backlight (%v) or driver (%v)", bl != nil, drv != nil)
 	}
 	for _, k := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
-		v, ok := bl.props.get(k)
-		if !ok {
+		v, idx := bl.props.get(k)
+		if idx < 0 {
 			t.Fatalf("missing %s", k)
 		}
 		if got := binary.LittleEndian.Uint32(v.(vData)); got != 0x10000 {
 			t.Errorf("%s = %#x, want 0x10000", k, got)
 		}
 	}
-	if _, ok := bl.props.get("has-2dbl"); ok {
+	if _, idx := bl.props.get("has-2dbl"); idx >= 0 {
 		t.Error("has-2dbl was not removed")
 	}
 	if v, _ := bl.props.get("LmaxProduct"); binary.LittleEndian.Uint32(v.(vData)) != 600<<16 {
