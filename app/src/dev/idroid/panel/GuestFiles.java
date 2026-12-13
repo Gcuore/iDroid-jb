@@ -401,6 +401,30 @@ final class GuestFiles {
             }
         }
         ensureSileoVirtualPackages(new File(jb, "Library/dpkg/status"));
+        byte[] launchctlShim = (
+            "#!/var/jb/bin/sh\n"
+            + "export PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\n"
+            + "case \"${1:-}\" in\n"
+            + "  reboot|kickstart|stop)\n"
+            + "    if [ \"${1:-}\" = \"reboot\" ] || printf '%s' \"$*\" | grep -qi \"SpringBoard\"; then\n"
+            + "      if command -v killall >/dev/null 2>&1; then\n"
+            + "        killall -9 SpringBoard 2>/dev/null || true\n"
+            + "      elif command -v pkill >/dev/null 2>&1; then\n"
+            + "        pkill -9 SpringBoard 2>/dev/null || true\n"
+            + "      else\n"
+            + "        for pid in $(ps -ax -o pid=,comm= 2>/dev/null | awk '$2 == \"SpringBoard\" || $2 ~ /\\/SpringBoard$/ { print $1 }'); do\n"
+            + "          kill -9 \"$pid\" 2>/dev/null || true\n"
+            + "        done\n"
+            + "      fi\n"
+            + "    fi\n"
+            + "    exit 0\n"
+            + "    ;;\n"
+            + "  *)\n"
+            + "    exit 0\n"
+            + "    ;;\n"
+            + "esac\n"
+        ).getBytes(StandardCharsets.UTF_8);
+        writeGiveMeRootWrapper(new File(jb, "usr/bin/launchctl"), launchctlShim);
         byte[] wrapper = "#!/var/jb/bin/sh\nexport PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\nexec \"$@\"\n".getBytes(StandardCharsets.UTF_8);
         File jbGmr = new File(jb, "Applications/Sileo.app/giveMeRoot");
         writeGiveMeRootWrapper(jbGmr, wrapper);
@@ -437,6 +461,11 @@ final class GuestFiles {
             String updated = txt.replace(
                 "Package: launchctl\nStatus: install ok installed\n",
                 "Package: launchctl\nStatus: hold ok installed\n");
+            // Pin launchctl to epoch 99 so Sileo's apt-get --allow-change-held-packages
+            // does not overwrite the iOS 27 launchctl shim with Procursus's binary.
+            updated = updated.replaceAll(
+                "(?m)(^Package: launchctl\\n(?:[^\\n]+\\n)*?^Version: )(?!99:1\\.2\\.0-idroid$)[^\\n]+",
+                "$199:1.2.0-idroid");
             boolean heldChanged = !updated.equals(txt);
             if (heldChanged) {
                 try (OutputStream out = new FileOutputStream(statusFile)) {

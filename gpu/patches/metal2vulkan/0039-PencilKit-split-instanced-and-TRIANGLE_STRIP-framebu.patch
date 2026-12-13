@@ -5,31 +5,12 @@ Subject: [PATCH] PencilKit: split instanced and TRIANGLE_STRIP
  framebuffer-fetch draws and fix Adreno subpass barrier
 
 ---
- crates/metal2vulkan-runtime/src/device.rs     |   7 +-
- .../src/render_encoder.rs                     | 221 +++++++++++++++++-
+ .../src/render_encoder.rs                     | 228 +++++++++++++++++-
  .../metal2vulkan-runtime/src/render_pass.rs   |   6 +-
- 3 files changed, 225 insertions(+), 9 deletions(-)
+ 2 files changed, 225 insertions(+), 9 deletions(-)
 
-diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 283413eea289e8967ae24e2a23bdd94c8109bde6..4abf97e34a39ef3ac23160e0af1ee3734de2f34c 100644
---- a/crates/metal2vulkan-runtime/src/device.rs
-+++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1031,7 +1031,12 @@ impl Device {
-             ticks,
-             calibrated,
-             feedback_loop: capabilities.feedback_loop,
--            raster_order: capabilities.raster_order,
-+            // Qualcomm proprietary Adreno 8xx advertises VK_EXT_rasterization_order_attachment_access,
-+            // but its implementation drops consecutive and intra-draw framebuffer-fetch writes (e.g.
-+            // PencilKit stroke baking) and conflicts with two-subpass FlexRender passes. Keep
-+            // `raster_order` off on Qualcomm proprietary drivers so in-place reads always use
-+            // on-tile BY_REGION subpass barriers and primitive/instance splitting.
-+            raster_order: capabilities.raster_order && !fill_skips,
-             tile_image_color_read: capabilities.tile_image_color_read,
-             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
-             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..5552069c67acd24d8f738846cf34c3ab2b115ac8 100644
+index e7ec603..d5bb330 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -979,6 +979,9 @@ pub struct RenderCommandEncoder {
@@ -50,7 +31,21 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..5552069c67acd24d8f738846cf34c3ab
                      inputs: None,
                      inputs_bound: false,
                      facts: Facts::default(),
-@@ -2843,6 +2847,9 @@ impl RenderCommandEncoder {
+@@ -2814,7 +2818,12 @@ impl RenderCommandEncoder {
+         // writes in rasterization order without a per-draw subpass barrier, while
+         // `in_place_first_pending` still guarantees one load-to-first-read barrier in each
+         // rendering instance (even after ordinary draws or an `interrupt()` restart).
+-        let needs_barrier = if core.raster_order {
++        // On Qualcomm proprietary drivers (adreno_two_subpasses), keep hardware rasterization-order
++        // attachment access active for intra-draw and indirect draws (e.g. PencilKit stroke baking
++        // and backboardd UI compositing), while still issuing the lightweight on-tile BY_REGION
++        // subpass barrier between consecutive draws in the same pass so rapid in-place writes are
++        // never dropped.
++        let needs_barrier = if core.raster_order && !core.adreno_two_subpasses {
+             self.in_place_first_pending
+         } else {
+             self.in_place_owed || self.in_place_first_pending
+@@ -2843,6 +2852,9 @@ impl RenderCommandEncoder {
      /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
      /// mark pending writes stale in case a fetched attachment uses a shadow.
      fn order_fetch_split(&mut self) -> Result<(), Error> {
@@ -60,7 +55,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..5552069c67acd24d8f738846cf34c3ab
          if self.drew {
              self.shadowed.iter_mut().for_each(Shadowed::barrier);
          }
-@@ -3834,23 +3841,158 @@ impl RenderCommandEncoder {
+@@ -3834,23 +3846,158 @@ impl RenderCommandEncoder {
          // Restart before the list to store and reload the attachments. On Adreno 750 this
          // avoids black edges on in-place reads, without copying attachments per triangle.
          // Skip draws whose shaders can observe the split or whose results prevent it.
@@ -224,7 +219,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..5552069c67acd24d8f738846cf34c3ab
                          && vertex_count > 3
                          && vertex_count.is_multiple_of(3)
                          && vertex_start.checked_add(vertex_count).is_some() =>
-@@ -3868,11 +4010,39 @@ impl RenderCommandEncoder {
+@@ -3868,11 +4015,39 @@ impl RenderCommandEncoder {
                      }
                      return Ok(());
                  }
@@ -265,7 +260,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..5552069c67acd24d8f738846cf34c3ab
                  {
                      let size = match indices.index_type {
                          IndexType::UInt16 => 2,
-@@ -3896,6 +4066,45 @@ impl RenderCommandEncoder {
+@@ -3896,6 +4071,45 @@ impl RenderCommandEncoder {
                      }
                      return Ok(());
                  }
@@ -312,7 +307,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..5552069c67acd24d8f738846cf34c3ab
              }
          }
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 4374d3489ce6dc9dc276305bba75f9b416bdce29..04e645fda71c54420fd71132fd13599923a41710 100644
+index 4374d34..04e645f 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -315,7 +315,8 @@ impl Shape {
@@ -335,3 +330,6 @@ index 4374d3489ce6dc9dc276305bba75f9b416bdce29..04e645fda71c54420fd71132fd135999
                  dst_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                      | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
              }
+-- 
+2.39.5
+

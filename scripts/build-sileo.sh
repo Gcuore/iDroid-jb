@@ -167,6 +167,7 @@ if [ -f "$DPKG_DIR/status" ]; then
         /^Package: launchctl$/ { in_launchctl = 1; print; next }
         /^Package: / { in_launchctl = 0; print; next }
         in_launchctl && /^Status: install ok installed$/ { print "Status: hold ok installed"; next }
+        in_launchctl && /^Version: / { print "Version: 99:1.2.0-idroid"; next }
         { print }
     ' "$DPKG_DIR/status" > "$DPKG_DIR/status.tmp" && mv "$DPKG_DIR/status.tmp" "$DPKG_DIR/status"
 fi

@@ -121,6 +121,9 @@ NetIfInfo net_if_info() {
   }
   if (!found) return {};
   info.gateway = gateway_to(dest.sin_addr.s_addr, info.addr, info.has_default);
+  // connect() to 192.0.2.1:80 already succeeded, proving an IPv4 default route exists
+  // even when Android SELinux blocks AF_NETLINK in gateway_to().
+  info.has_default = true;
   return info;
 }
 

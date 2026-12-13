@@ -269,7 +269,7 @@ extern int sc_error(void) __asm__("_SCError");
 extern const char* sc_error_string(int) __asm__("_SCErrorString");
 
 #define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
-enum { kRecheckSeconds = 10 };
+enum { kRecheckSeconds = 2, kDownGraceTicks = 2 };
 
 enum { kNetRtFlags = 2, kRtfGateway = 0x2, kRtaxDst = 0, kRtaxGateway = 1, kRtaxMax = 8 };
 struct RouteMessage {
@@ -409,6 +409,7 @@ static void publish_service(void) {
   __block SCDynamicStoreRef store = NULL;
   __block struct Lease last;
   __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
+  __block int down_ticks = 0;
   dispatch_source_set_event_handler(timer, ^{
     if (!store && !(store = store_create(NULL, CFSTR("dev.idroid.dns"), NULL, NULL))) {
       fprintf(stderr, "idroid-dns: no configd store: %s\n", sc_error_string(sc_error()));
@@ -417,6 +418,12 @@ static void publish_service(void) {
     struct Lease now;
     int up = read_lease(&now);
     if (up < 0) return;
+    if (!up) {
+      // Avoid tearing down en0's configd service on brief Android Wi-Fi roams or handovers.
+      if (have == 1 && ++down_ticks < kDownGraceTicks) return;
+    } else {
+      down_ticks = 0;
+    }
     if (up == have && (!up || (!memcmp(&now, &last, sizeof now) && still_published(store)))) return;
     // Remembered only once the store has it, so a refused change is made again next time.
     if (!publish(store, up ? &now : NULL)) {

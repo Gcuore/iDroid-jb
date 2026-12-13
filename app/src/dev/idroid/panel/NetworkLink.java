@@ -33,12 +33,24 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         try {
             if (current != null) cm.unregisterNetworkCallback(current);
             current = new NetworkLink(home);
+            current.cm = cm;
             current.active = cm.getActiveNetwork();
             current.write(current.active == null ? null : cm.getLinkProperties(current.active));
             cm.registerDefaultNetworkCallback(current);
         } catch (RuntimeException e) {
             current = null;
             Log.w("iDroid", "Default network unavailable", e);
+        }
+    }
+
+    private ConnectivityManager cm;
+
+    @Override public void onAvailable(Network network) {
+        synchronized (NetworkLink.class) {
+            if (current != this || cm == null) return;
+            active = network;
+            LinkProperties lp = cm.getLinkProperties(network);
+            if (lp != null) write(lp);
         }
     }
 
@@ -53,6 +65,16 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     @Override public void onLost(Network network) {
         synchronized (NetworkLink.class) {
             if (current != this || !network.equals(active)) return;
+            // During Wi-Fi roam or handover, Android may already have a replacement active network.
+            Network next = cm == null ? null : cm.getActiveNetwork();
+            if (next != null && !next.equals(network)) {
+                LinkProperties lp = cm.getLinkProperties(next);
+                if (lp != null) {
+                    active = next;
+                    write(lp);
+                    return;
+                }
+            }
             active = null;
             write(null);
         }

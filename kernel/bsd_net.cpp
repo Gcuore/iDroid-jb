@@ -1227,17 +1227,48 @@ Sys resolve4(const uint64_t* a) {
   int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", int(a[5]), name) + 1;
   char status[4];
   bool used_android_dns = false;
-  if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server) == 0) {
+  auto retry_recv_all = [&](void* buf, size_t need) -> bool {
+    auto* p = static_cast<uint8_t*>(buf);
+    size_t got = 0;
+    while (got < need) {
+      ssize_t r = recv(fd, p + got, need - got, MSG_WAITALL);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      if (r == 0) return false;
+      got += static_cast<size_t>(r);
+    }
+    return true;
+  };
+  auto retry_send_all = [&](const void* buf, size_t need) -> bool {
+    auto* p = static_cast<const uint8_t*>(buf);
+    size_t sent_n = 0;
+    while (sent_n < need) {
+      ssize_t r = send(fd, p + sent_n, need - sent_n, MSG_NOSIGNAL);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      sent_n += static_cast<size_t>(r);
+    }
+    return true;
+  };
+  int cr;
+  do {
+    cr = connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof server);
+  } while (cr < 0 && errno == EINTR);
+  if (cr == 0) {
     used_android_dns = true;
-    if (send(fd, query, n, MSG_NOSIGNAL) == n && recv(fd, status, 4, MSG_WAITALL) == 4 &&
+    if (retry_send_all(query, static_cast<size_t>(n)) && retry_recv_all(status, 4) &&
         !memcmp(status, "222", 4)) {
       // Presence, flags, family, type, protocol and address length are big-endian.
       // The sockaddr itself is native. No canonical name was requested.
       uint32_t present;
       struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
       static_assert(sizeof(Result) == 40);
-      while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
-             recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
+      while (*len + 4 <= cap && retry_recv_all(&present, sizeof present) && present &&
+             retry_recv_all(&result, sizeof result) &&
              ntohl(result.header[4]) == sizeof(sockaddr_in) &&
              result.addr.sin_family == AF_INET && !result.canon_len) {
         memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
