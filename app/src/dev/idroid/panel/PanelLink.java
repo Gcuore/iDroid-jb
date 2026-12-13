@@ -121,9 +121,9 @@ final class PanelLink {
 
     /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
     synchronized void stylus(long nanos, int phase, int flags, float x, float y,
-                             float pressure, float altitudeDeg, float azimuthDeg) {
+                             float pressure, float tiltRad, float azimuthRad) {
         time(nanos);
-        send(packet(STYLUS_ATTR).putFloat(pressure).putFloat(altitudeDeg).putFloat(azimuthDeg).putInt(flags));
+        send(packet(STYLUS_ATTR).putFloat(pressure).putFloat(tiltRad).putFloat(azimuthRad).putInt(flags));
         send(packet(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y));
     }
 

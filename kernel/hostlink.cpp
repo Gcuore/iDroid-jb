@@ -105,7 +105,7 @@ void* touch_main(void* arg) {
   uint8_t pkt[20];
   size_t have = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
-  float pen_pressure = 0.f, pen_altitude = 90.f, pen_azimuth = 0.f;
+  float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
   while (true) {
     ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
     if (r < 0 && errno == EINTR) continue;

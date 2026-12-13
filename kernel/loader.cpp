@@ -722,8 +722,8 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
-  char host[path::kMax];
-  if (int e = path::resolve(guest_path, true, host)) return e;
+  char host[path::kMax], canonical[path::kMax];
+  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
@@ -925,7 +925,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->platform = platform;
   if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
-  register_file(dev, st.st_ino, guest_path);
+  register_file(dev, st.st_ino, canonical);
   out->dev = dev;
   out->ino = st.st_ino;
   return 0;
@@ -950,8 +950,16 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
 
   uint64_t rnd[6];
   getrandom(rnd, sizeof rnd, 0);
+  // XNU sets apple[0] executable_path from vn_getpath(imgp->ip_vp) — the canonical
+  // symlink-resolved path (e.g. /private/var/containers/...) rather than the raw caller
+  // string (/var/containers/...). Frameworks such as Meta's PNGraphQLModel compare
+  // _dyld_get_image_name(i) against NSBundle.mainBundle.bundlePath (which is canonicalized);
+  // passing the unresolved /var/... path caused every bundle image to fail the prefix match.
+  char host[path::kMax], canonical[path::kMax];
+  const char* exe_path =
+      path::resolve(guest_path, true, host, canonical) == 0 ? canonical : guest_path;
   char exec_apple[path::kMax + 32];
-  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", guest_path);
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", exe_path);
   char apple[12][160];
   int napple = 0;
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);

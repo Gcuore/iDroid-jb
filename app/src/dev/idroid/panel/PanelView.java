@@ -1011,12 +1011,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (wasUp && !up(now)) downSince = now;
         }
         if (respringResync) {
-            postDelayed(() -> {
+            Runnable resync = () -> {
                 updateQuarterTurns(getWidth(), getHeight());
                 PanelLink target;
                 synchronized (lock) { target = link; }
                 if (target != null) target.resyncOrientation();
-            }, 300);
+            };
+            postDelayed(resync, 600);
+            postDelayed(resync, 1800);
         }
         draw();
         post(this::keepMoving);
@@ -1229,10 +1231,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int q = mapToPanel(px, py, pt);
         float x = pt[0], y = pt[1];
         float clampedPressure = clamp01(pressure);
-        float altitudeDeg = Math.max(0f, Math.min(90f, 90f - (float) Math.toDegrees(tiltRad)));
-        // Android AXIS_ORIENTATION: 0 rad = up (-Y), +PI/2 = right (+X);
-        // iOS IOHID polar azimuth: 0 deg = right (+X), 90 deg = down (+Y), 270 deg = up (-Y).
-        float azimuthDeg = (((float) Math.toDegrees(orientRad) + 270f + q * 90f) % 360f + 360f) % 360f;
+        // iOS UIKitCore computes UITouch.altitudeAngle = (PI/2) - IOHIDEventGetFloatValue(0xb000f),
+        // so HID polar altitude is tilt from vertical in radians [0, PI/2] — matching Android AXIS_TILT.
+        float halfPi = (float) (Math.PI * 0.5);
+        float twoPi = (float) (Math.PI * 2.0);
+        float tiltFromVerticalRad = Math.max(0f, Math.min(halfPi, tiltRad));
+        // Android AXIS_ORIENTATION: 0 rad = up (-Y), +PI/2 = right (+X).
+        // iOS UIKitCore stores 0xb0010 polar azimuth directly in radians [0, 2*PI):
+        // 0 = right (+X), +PI/2 = down (+Y), 3*PI/2 = up (-Y), rotated by q * PI/2 to match mapToPanel.
+        float azimuthRad = ((orientRad - halfPi + q * halfPi) % twoPi + twoPi) % twoPi;
         int flags = 0;
         if (inRange) flags |= PanelLink.STYLUS_FLAG_IN_RANGE;
         if (touching) flags |= PanelLink.STYLUS_FLAG_TOUCH;
@@ -1241,7 +1248,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if ((buttons & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
             flags |= PanelLink.STYLUS_FLAG_BARREL;
         }
-        link.stylus(nanos, phase, flags, x, y, clampedPressure, altitudeDeg, azimuthDeg);
+        link.stylus(nanos, phase, flags, x, y, clampedPressure, tiltFromVerticalRad, azimuthRad);
     }
 
     @Override

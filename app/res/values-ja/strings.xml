@@ -3,4 +3,9 @@
     <string name="running_notification_channel">iDroidの起動状態</string>
     <string name="running_notification_text">起動中です</string>
     <string name="running_notification_stop">停止</string>
+    <string name="safemode_channel">セーフモード通知</string>
+    <string name="safemode_title">セーフモードで起動しました</string>
+    <string name="safemode_body_culprit">SpringBoard が Tweak 有効状態で繰り返しクラッシュしたため、一時的に Tweak を無効化して起動しました。\n\n原因とみられる Tweak: %1$s\n\nSileo からこの Tweak を削除してください。</string>
+    <string name="safemode_body_loaded">SpringBoard が Tweak 有効状態で繰り返しクラッシュしたため、一時的に Tweak を無効化して起動しました。\n\n読み込み済みの Tweak: %1$s\n\nSileo から互換性のない Tweak を削除してください。</string>
+    <string name="safemode_body_unknown">SpringBoard が Tweak 有効状態で繰り返しクラッシュしたため、一時的に Tweak を無効化して起動しました。\n\nSileo から最近インストールした Tweak を削除してください。</string>
 </resources>

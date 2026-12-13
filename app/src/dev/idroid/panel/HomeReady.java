@@ -2,6 +2,7 @@
 
 package dev.idroid.panel;
 
+import android.app.Activity;
 import android.content.Context;
 import android.os.FileObserver;
 
@@ -35,11 +36,13 @@ final class HomeReady {
 
     private final File dir;
     private final PanelView panel;
+    private final Activity activity;
     private FileObserver observer;
 
-    HomeReady(Context c, PanelView panel) {
+    HomeReady(Activity c, PanelView panel) {
         this.dir = dir(c);
         this.panel = panel;
+        this.activity = c;
     }
 
     /** Tells the panel now, and when the file comes. */
@@ -51,6 +54,7 @@ final class HomeReady {
             @Override
             public void onEvent(int event, String path) {
                 if (NAME.equals(path)) check();
+                else if (SafeModeNotice.NAME.equals(path)) SafeModeNotice.checkAndShow(activity);
             }
         };
         observer.startWatching();
@@ -64,5 +68,6 @@ final class HomeReady {
 
     private void check() {
         panel.onReady(new File(dir, NAME).exists());
+        SafeModeNotice.checkAndShow(activity);
     }
 }

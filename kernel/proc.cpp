@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -112,6 +113,8 @@ struct Table {
                                    // so forks and other processes read pid 1's live value)
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
+  bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
+  char sb_culprit[256];                    // culprit tweak .dylib name(s) recorded before safe mode
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -506,8 +509,29 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       uint32_t crashes = g->sb_tweak_crashes.load(std::memory_order_acquire);
       if (crashes >= 2) {
         sb_safe_mode = true;
-        logf("ikernel: SpringBoard crashed %u times with tweaks; booting SpringBoard in safe mode",
-             crashes);
+        char culprit[256] = {};
+        bool exact = false;
+        {
+          shm::Hold h(g->lock);
+          snprintf(culprit, sizeof culprit, "%s", g->sb_culprit);
+          exact = g->sb_culprit_exact;
+        }
+        logf("ikernel: SpringBoard crashed %u times with tweaks (culprit: %s); booting SpringBoard in safe mode",
+             crashes, culprit[0] ? culprit : "unknown");
+        char dir_hp[path::kMax], part_hp[path::kMax], final_hp[path::kMax];
+        if (path::resolve("/private/var/idroid", true, dir_hp) == 0) mkdir(dir_hp, 0755);
+        if (path::resolve("/private/var/idroid/safe-mode.txt.part", false, part_hp) == 0 &&
+            path::resolve("/private/var/idroid/safe-mode.txt", false, final_hp) == 0) {
+          int sfd = open(part_hp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+          if (sfd >= 0) {
+            char msg[384];
+            int n = snprintf(msg, sizeof msg, "crashes=%u\nexact=%d\nculprit=%s\n",
+                             crashes, exact ? 1 : 0, culprit[0] ? culprit : "unknown");
+            if (n > 0) (void)write(sfd, msg, static_cast<size_t>(n));
+            close(sfd);
+            rename(part_hp, final_hp);
+          }
+        }
       }
     }
 
@@ -611,6 +635,17 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   r.pc = dyld.entry;
   r.sp = sp;
   idroid_enter_guest_regs(&r.x[0]);
+}
+
+void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
+  if (!g || !dylib_name || !dylib_name[0]) return;
+  if (!self().tweak_injected ||
+      strcmp(self().path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") != 0)
+    return;
+  shm::Hold h(g->lock);
+  if (g->sb_culprit_exact && !from_backtrace) return;
+  snprintf(g->sb_culprit, sizeof g->sb_culprit, "%s", dylib_name);
+  g->sb_culprit_exact = from_backtrace;
 }
 
 void on_exit(int status) {

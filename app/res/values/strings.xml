@@ -212,6 +212,13 @@
     <string name="running_notification_text">Running</string>
     <string name="running_notification_stop">Stop</string>
 
+    <!-- Automatic SpringBoard Safe Mode notice (SafeModeNotice). -->
+    <string name="safemode_channel">Safe Mode alerts</string>
+    <string name="safemode_title">SpringBoard started in Safe Mode</string>
+    <string name="safemode_body_culprit">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nSuspected tweak: %1$s\n\nOpen Sileo and remove this tweak, then respring.</string>
+    <string name="safemode_body_loaded">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nLoaded tweaks: %1$s\n\nOpen Sileo and remove the incompatible tweak, then respring.</string>
+    <string name="safemode_body_unknown">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nOpen Sileo and remove recently installed tweaks, then respring.</string>
+
     <string name="diag_title">Boot and display diagnostics</string>
     <string name="diag_none">No local boot recorded in this app session.</string>
     <string name="diag_ended">Ended</string>

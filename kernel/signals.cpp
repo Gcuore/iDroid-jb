@@ -876,6 +876,108 @@ void log_vma_for(const char* tag, uint64_t addr) {
   if (!found) logf("  %s VMA: <unmapped %#llx>", tag, (unsigned long long)addr);
 }
 
+namespace {
+
+bool is_tweak_dylib_path(const char* path, const char** base_out) {
+  if (!path) return false;
+  const bool in_tweak_dir = strstr(path, "/MobileSubstrate/DynamicLibraries/") != nullptr ||
+                            strstr(path, "/TweakInject/") != nullptr ||
+                            strstr(path, "/var/jb/") != nullptr;
+  if (!in_tweak_dir) return false;
+  size_t len = strlen(path);
+  if (len <= 6 || strcmp(path + len - 6, ".dylib") != 0) return false;
+  const char* base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  // Exclude injectors, hooking engines, and safe-mode loaders themselves.
+  static const char* const kInfra[] = {
+      "TweakInject.dylib",    "libinjector.dylib",      "libellekit.dylib",
+      "libsubstrate.dylib",   "CydiaSubstrate.dylib",   "MobileSafety.dylib",
+      "libhooker.dylib",      "libsubstitute.dylib",    "Substitute.dylib",
+      "SubstrateLoader.dylib","SubstrateInserter.dylib","libobjc-trampolines.dylib",
+      "libSandy.dylib",       "libSandySupport.dylib",
+  };
+  for (const char* inf : kInfra)
+    if (strcmp(base, inf) == 0) return false;
+  // Require tweak dir (not generic /var/jb/usr/lib dependency) unless matched directly in backtrace.
+  *base_out = base;
+  return strstr(path, "/MobileSubstrate/DynamicLibraries/") != nullptr ||
+         strstr(path, "/TweakInject/") != nullptr;
+}
+
+void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
+  uint64_t addrs[66];
+  int naddrs = 0;
+  addrs[naddrs++] = pc & 0x0000007FFFFFFFFFull;
+  addrs[naddrs++] = lr & 0x0000007FFFFFFFFFull;
+  for (int i = 0; i < 64 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+    uint64_t pair[2] = {};
+    if (!read_guest(fp, pair, sizeof pair)) break;
+    addrs[naddrs++] = pair[1] & 0x0000007FFFFFFFFFull;
+    if (pair[0] <= fp) break;
+    fp = pair[0];
+  }
+
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+
+  int best_idx = 9999;
+  char best_name[128] = {};
+  char loaded[240] = {};
+  size_t loaded_len = 0;
+
+  char buf[4096];
+  char line[512];
+  size_t linelen = 0;
+  auto process_line = [&]() {
+    line[linelen] = 0;
+    unsigned long long lo = 0, hi = 0;
+    if (sscanf(line, "%llx-%llx", &lo, &hi) != 2) return;
+    const char* p = strchr(line, '/');
+    if (!p) return;
+    const char* base = nullptr;
+    if (!is_tweak_dylib_path(p, &base)) return;
+    for (int i = 0; i < naddrs; ++i) {
+      if (addrs[i] >= lo && addrs[i] < hi && i < best_idx) {
+        best_idx = i;
+        snprintf(best_name, sizeof best_name, "%s", base);
+        break;
+      }
+    }
+    if (strstr(loaded, base) == nullptr && loaded_len + strlen(base) + 3 < sizeof loaded) {
+      if (loaded_len > 0) {
+        loaded[loaded_len++] = ',';
+        loaded[loaded_len++] = ' ';
+      }
+      size_t bl = strlen(base);
+      memcpy(loaded + loaded_len, base, bl);
+      loaded_len += bl;
+      loaded[loaded_len] = 0;
+    }
+  };
+  for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) {
+    for (ssize_t i = 0; i < n; ++i) {
+      if (buf[i] == '\n') {
+        process_line();
+        linelen = 0;
+      } else if (linelen + 1 < sizeof line) {
+        line[linelen++] = buf[i];
+      }
+    }
+  }
+  if (linelen > 0) process_line();
+  close(fd);
+
+  if (best_name[0]) {
+    logf("ikernel: crash backtrace matched tweak %s (frame %d)", best_name, best_idx);
+    proc::note_tweak_culprit(best_name, true);
+  } else if (loaded[0]) {
+    logf("ikernel: crash with loaded tweaks: %s", loaded);
+    proc::note_tweak_culprit(loaded, false);
+  }
+}
+
+}  // namespace
+
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -891,6 +993,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_frames(m.regs[29]);
+  identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
   log_crash_messages();
 }
 

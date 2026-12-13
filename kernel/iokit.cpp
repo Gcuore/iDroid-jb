@@ -1787,8 +1787,14 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
 }
 
 // Apple Pencil stylus digitizer event (transducer_type = 0, orientation_type = 1 Polar).
-// Verified against IOHIDEventCreateDigitizerStylusEventWithPolarOrientation in IOKit:
-// altitude (0..90 deg) sits in `quality` (+0x60) and azimuth (0..360 deg) in `density` (+0x68).
+// Verified against IOHIDEventCreateDigitizerStylusEventWithPolarOrientation in IOKit and
+// UITouch in UIKitCore (iOS 27.2.1):
+// - tip_pressure (+0x40, 0xb000a): raw force units divided by 120.0 in -[UITouch force]
+//   (120.0 -> force 1.0 nominal; 500.0 -> force 4.1667 Apple Pencil max).
+// - quality (+0x60, 0xb000f): polar tilt from vertical in radians [0, pi/2]; UIKitCore
+//   computes UITouch.altitudeAngle = (pi/2) - quality.
+// - density (+0x68, 0xb0010): polar azimuth in radians [0, 2*pi); UIKitCore stores it
+//   directly as UITouch._azimuthAngleInWindow.
 void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, float y,
                       float pressure, float altitude, float azimuth, uint64_t time_ns) {
   const float cx = x < 0.f ? 0.f : x > 1.f ? 1.f : x;
@@ -1856,11 +1862,19 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
   tip.identity = 1;
   tip.event_mask = change;
   tip.button_mask = (touch ? 1u : 0u) | (barrel ? 2u : 0u);
-  tip.tip_pressure = touch ? (pressure > 0.f ? (pressure > 1.f ? 1.f : pressure) : 0.35f) : 0.0;
+  constexpr double kMaxPencilPressure = 500.0;  // 500 / 120 = 4.1667 UITouch.force
+  constexpr double kNominalPencilPressure = 120.0;  // 120 / 120 = 1.0 UITouch.force
+  constexpr double kHalfPi = 1.5707963267948966;
+  constexpr double kTwoPi = 6.2831853071795865;
+  tip.tip_pressure =
+      touch ? (pressure > 0.f ? (pressure > 1.f ? kMaxPencilPressure
+                                                : static_cast<double>(pressure) * kMaxPencilPressure)
+                              : kNominalPencilPressure)
+            : 0.0;
   tip.barrel_pressure = barrel ? 1.0 : 0.0;
   tip.orientation_type = 1;  // kIOHIDDigitizerOrientationTypePolar
-  tip.quality = altitude < 0.f ? 0.0 : altitude > 90.f ? 90.0 : altitude;   // +0x60: altitude (deg)
-  tip.density = azimuth < 0.f ? 0.0 : azimuth >= 360.f ? 0.0 : azimuth;     // +0x68: azimuth (deg)
+  tip.quality = altitude < 0.f ? 0.0 : altitude > kHalfPi ? kHalfPi : static_cast<double>(altitude);
+  tip.density = azimuth < 0.f ? 0.0 : azimuth >= kTwoPi ? 0.0 : static_cast<double>(azimuth);
   tip.irregularity = 1.0;                                                   // +0x70: quality
   tip.major_radius = tip.minor_radius = 0.5;
 
@@ -2170,7 +2184,7 @@ void input_from_host(const hostlink::Input& in) {
         (g_stylus.in_range || g_stylus.touching) && g_stylus.source == in.source) {
       HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
       if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-      if (s) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 90.f, 0.f, 0);
+      if (s) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
     }
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       if (in.kind == hostlink::Input::kDisconnected) {
