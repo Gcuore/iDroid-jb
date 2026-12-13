@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tqmane <tqmane@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 19:59:07 +0900
+Date: Sun, 13 Dec 2026 20:06:21 +0900
 Subject: [PATCH] bundle: do not wait for replaceRegion: blit completion
 
 rgfxCopyRegionByBlit: committed a blit on rgfxCopyQueue and immediately called
@@ -24,10 +24,10 @@ Signed-off-by: Tqmane <tqmane@users.noreply.github.com>
  1 file changed, 9 insertions(+)
 
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
-index 702d2a170f4377ad39a44da3df568a8bba062cfe..a86ebdfd0e55bed0c75df3b90fd42ae3ff392188 100644
+index b0b160bf4812227b19412cf631f9ed5df3987f86..02e7054409d2ab12a7ea85adcc2bfe0b5f2e6453 100644
 --- a/guest/bundle/src/RgfxTexture.mm
 +++ b/guest/bundle/src/RgfxTexture.mm
-@@ -2680,6 +2680,15 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+@@ -2693,6 +2693,15 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
  	}
  	[blit endEncoding];
  	[cb commit];
