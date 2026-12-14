@@ -1127,13 +1127,9 @@ void clamp_backlight_edr() {
         write_u32(v, 0x10000u);
       else if (key == "LmaxProduct" && user_max > 0 && read_u32(v, &cur) && cur > user_max)
         write_u32(v, user_max);
-      else if (key == "LmidProduct" && user_max > 0 && read_u32(v, &cur) && cur < user_max)
-        write_u32(v, user_max);
     }
     auto& d = n.props.dict;
-    d.erase(std::remove_if(d.begin(), d.end(), [](const auto& kv) {
-      return kv.first == "has-2dbl" || kv.first == "supports-edm" || kv.first == "dcp-brightness-node";
-    }), d.end());
+    d.erase(std::remove_if(d.begin(), d.end(), [](const auto& kv) { return kv.first == "has-2dbl"; }), d.end());
   }
   // Detach mini-LED 2D local-dimming backlight child nodes (twodbl) so CoreBrightness / libEDR
   // never classifies the panel as an XDR display and dims SDR content in EDR apps (Instagram).
@@ -1152,20 +1148,13 @@ void clamp_backlight_edr() {
         for (auto& [pk, pv] : v.dict) {
           if (pk == "BrightnessMilliNits" && pv.t == Value::kDict) {
             for (auto& [lk, lv] : pv.dict) {
-              if (lk == "max" && lv.t == Value::kNumber && lv.num > max_milli) lv.num = max_milli;
-              else if (lk == "value" && lv.t == Value::kNumber) lv.num = max_milli;
-            }
-          } else if (pk == "brightness" && pv.t == Value::kDict) {
-            for (auto& [lk, lv] : pv.dict) {
-              if (lk == "value" && lv.t == Value::kNumber) lv.num = 0x10000;
+              if ((lk == "max" || lk == "value") && lv.t == Value::kNumber && lv.num > max_milli) lv.num = max_milli;
             }
           }
         }
       } else if (key == "backlight-calibration-parameters" && v.t == Value::kDict) {
         for (auto& [ck, cv] : v.dict) {
           if ((ck == "lMaxProduct" || ck == "lMaxPanel") && cv.t == Value::kNumber && cv.num > user_max)
-            cv.num = user_max;
-          else if ((ck == "lMidProduct" || ck == "lMidPanel") && cv.t == Value::kNumber && cv.num < user_max)
             cv.num = user_max;
         }
       }

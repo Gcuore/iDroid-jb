@@ -75,20 +75,25 @@ final class MotionSensors implements SensorEventListener {
             if (rate != null) manager.registerListener(motion, rate, at, handler);
             if (userAcceleration != null) manager.registerListener(motion, userAcceleration, at, handler);
         } else if (sensor == ORIENTATION) {
-            if (micros[sensor] != 0 && gravity != null) manager.unregisterListener(orientation, gravity);
+            int prevUs = micros[sensor];
+            if (prevUs != 0 && gravity != null) manager.unregisterListener(orientation, gravity);
             micros[sensor] = us;
             held = 0;
             flatOrientation = 0;
-            if (us != 0) {
+            if (us == 0) {
+                if (prevUs != 0) orientationDroppedWhileConnected = true;
+            } else {
                 if (gravity != null) manager.registerListener(orientation, gravity, Math.max(us, 50_000), handler);
-                if (pendingResync && displayOrientation != 1) {
-                    // A resync was requested while ORIENTATION was still off; complete it now
-                    // so SpringBoard observes portrait -> displayOrientation.
-                    pendingResync = false;
+                boolean resync = pendingResync || orientationDroppedWhileConnected;
+                pendingResync = false;
+                orientationDroppedWhileConnected = false;
+                if (resync && displayOrientation != 1) {
+                    // Initial boot resync or SpringBoard respring while connected: pulse
+                    // portrait -> displayOrientation so SpringBoard snaps back to landscape.
                     pulseOrientation();
                 } else {
-                    // Ordinary enable or reconnect: report the current orientation directly
-                    // without pulsing portrait.
+                    // Ordinary enable or Activity reconnect: report the current orientation
+                    // directly without pulsing portrait.
                     int cur = effectiveOrientation();
                     held = cur;
                     link.sensor(System.nanoTime(), ORIENTATION, held, 0, 0);
@@ -111,6 +116,7 @@ final class MotionSensors implements SensorEventListener {
         java.util.Arrays.fill(micros, 0);
         flatOrientation = 0;
         pendingResync = false;
+        orientationDroppedWhileConnected = false;
     }
 
     void quit() {
@@ -236,6 +242,7 @@ final class MotionSensors implements SensorEventListener {
     private int flatOrientation;         // 0=upright, 5=face up, 6=face down (from gravity Z)
     private int held;  // what was sent last; 0: none since it was turned on
     private boolean pendingResync;  // resync requested before iOS enabled ORIENTATION
+    private boolean orientationDroppedWhileConnected;  // SpringBoard respring dropped ORIENTATION while link stayed up
     private final Runnable pulseFollowup = this::completeOrientationPulse;
 
     private synchronized void completeOrientationPulse() {

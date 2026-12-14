@@ -526,23 +526,26 @@ func TestBacklightEDRClamped(t *testing.T) {
 			t.Errorf("%s = %#x, want 0x10000", k, got)
 		}
 	}
-	for _, k := range []string{"has-2dbl", "supports-edm", "dcp-brightness-node"} {
-		if _, idx := bl.props.get(k); idx >= 0 {
-			t.Errorf("%s was not removed", k)
+	if _, idx := bl.props.get("has-2dbl"); idx >= 0 {
+		t.Errorf("has-2dbl was not removed")
+	}
+	for _, k := range []string{"supports-edm", "dcp-brightness-node"} {
+		if _, idx := bl.props.get(k); idx < 0 {
+			t.Errorf("%s must be preserved for OLED CoreBrightness", k)
 		}
 	}
 	if v, _ := bl.props.get("LmaxProduct"); binary.LittleEndian.Uint32(v.(vData)) != 600<<16 {
 		t.Errorf("LmaxProduct not clamped to user-accessible-max-nits")
 	}
-	if v, _ := bl.props.get("LmidProduct"); binary.LittleEndian.Uint32(v.(vData)) != 600<<16 {
-		t.Errorf("LmidProduct not raised to user-accessible-max-nits")
+	if v, _ := bl.props.get("LmidProduct"); binary.LittleEndian.Uint32(v.(vData)) != 140<<16 {
+		t.Errorf("LmidProduct should be preserved")
 	}
 	cal, _ := drv.props.get("backlight-calibration-parameters")
 	if lmax, _ := cal.(vDict).get("lMaxProduct"); uint64(lmax.(vNum)) != 600<<16 {
 		t.Errorf("lMaxProduct = %#x, want %#x", uint64(lmax.(vNum)), uint64(600<<16))
 	}
-	if lmid, _ := cal.(vDict).get("lMidProduct"); uint64(lmid.(vNum)) != 600<<16 {
-		t.Errorf("lMidProduct = %#x, want %#x", uint64(lmid.(vNum)), uint64(600<<16))
+	if lmid, _ := cal.(vDict).get("lMidProduct"); uint64(lmid.(vNum)) != 140<<16 {
+		t.Errorf("lMidProduct = %#x, want %#x", uint64(lmid.(vNum)), uint64(140<<16))
 	}
 }
 

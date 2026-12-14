@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <nomu78@iwink.jp>
+Date: Mon, 14 Dec 2026 20:26:03 +0900
+Subject: [PATCH] bundle: batch replaceRegion: blits into a shared staging slab
+ and command buffer
+
+Coalesce bursts of non-shared CPU->GPU replaceRegion: uploads into one open blit encoder and 4 MiB staging slab per copy queue, flushed automatically before any other queue names cross-queue commit order or before any readback. This cuts 180-blit/frame bursts (e.g. Instagram/backboardd) to 1-3 batched submits.
+
+Upstream-Status: Pending
+Signed-off-by: tqmane <nomu78@iwink.jp>
+---
+ guest/bundle/src/RgfxCommandObjects.mm |   5 +
+ guest/bundle/src/RgfxTexture.h         |   4 +
+ guest/bundle/src/RgfxTexture.mm        | 226 +++++++++++++++++++++++--
+ 3 files changed, 219 insertions(+), 16 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 509dc6daf25e98f43ebae93a159614724f6cf349..264595b1ca5ddc0ab07057342a1fa37623aa0ff6 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -63,6 +63,7 @@
+ #import "RgfxRenderPipelineState.h"
+ #import "RgfxResidencySet.h"
+ #import "RgfxRotatedSurface.h"
++#import "RgfxTexture.h"
+ #import "RgfxUnsupported.h"
+ #import "RgfxUploads.h"
+ 
+@@ -2578,6 +2579,10 @@ enum RgfxStage : unsigned {
+ 			whileWaiting = [reader] { reader->pump(); };
+ 	}
+ 
++	// Flush any batched replaceRegion: blits on other queues (the device copy queue) before
++	// naming process-wide commit order so this buffer waits on all prior CPU->GPU uploads.
++	rgfxFlushCopyBatches(queue);
++
+ 	// The buffers of the process's other queues put on their rings since this queue last named
+ 	// them, which the host commits this one after, as Metal orders a tracked resource across
+ 	// queues by commit (RgfxCommitOrder.hpp); read before this one goes on its ring.
+diff --git a/guest/bundle/src/RgfxTexture.h b/guest/bundle/src/RgfxTexture.h
+index f446024b80f32f0a77a9dc4d7fdc2bfc37068c85..749622d90e1521b63cdd66d102c4d1b75315df07 100644
+--- a/guest/bundle/src/RgfxTexture.h
++++ b/guest/bundle/src/RgfxTexture.h
+@@ -333,6 +333,10 @@ void rgfxEndAtUnalignableLinearFormat(MTLPixelFormat format, id<MTLDevice> _Null
+ /// and kept with the device; nil for a nil device.
+ id<MTLCommandQueue> _Nullable rgfxCopyQueue(id<MTLDevice> _Nullable device);
+ 
++/// Flushes any batched CPU->GPU replaceRegion: blits pending on copy queues other than
++/// `callerQueue` so cross-queue commit order observes them before `callerQueue` posts.
++void rgfxFlushCopyBatches(id<MTLCommandQueue> _Nullable callerQueue);
++
+ /// What minimumLinearTextureAlignmentForPixelFormat: does at `format` on `device`
+ /// (rgfxEndAtUnalignableLinearFormat): answers it, or ends the process as at a compressed format,
+ /// a depth or stencil one, or one the device lacks (Invalid).
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index d9f79047052953de703fec9ec6bc053640e2a7af..bbaacdb251ae27e673bb491f74e15f97f6b72b5c 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -486,6 +486,85 @@ id<MTLCommandQueue> rgfxCopyQueue(id<MTLDevice> device)
+ 
+ namespace {
+ 
++struct RgfxCopyBatch {
++	__unsafe_unretained id<MTLCommandQueue> queue = nil;
++	id<MTLCommandBuffer> cb = nil;
++	id<MTLBlitCommandEncoder> blit = nil;
++	id<MTLBuffer> slab = nil;
++	uint8_t *slabPtr = nullptr;
++	uint64_t slabUsed = 0;
++	uint64_t slabSize = 0;
++	uint32_t count = 0;
++};
++
++static std::mutex &rgfxCopyBatchLock()
++{
++	static std::mutex &lock = *new std::mutex();
++	return lock;
++}
++
++static std::vector<RgfxCopyBatch> &rgfxCopyBatches()
++{
++	static std::vector<RgfxCopyBatch> &batches = *new std::vector<RgfxCopyBatch>();
++	return batches;
++}
++
++static std::atomic<uint32_t> gRgfxPendingCopyBatches{0};
++static thread_local bool tRgfxFlushingCopyBatch = false;
++
++static void rgfxCommitCopyBatchLocked(RgfxCopyBatch &b)
++{
++	if (b.blit == nil && b.cb == nil) {
++		return;
++	}
++	id<MTLBlitCommandEncoder> blit = b.blit;
++	id<MTLCommandBuffer> cb = b.cb;
++	b.blit = nil;
++	b.cb = nil;
++	b.slab = nil;
++	b.slabPtr = nullptr;
++	b.slabUsed = 0;
++	b.slabSize = 0;
++	b.count = 0;
++	gRgfxPendingCopyBatches.fetch_sub(1, std::memory_order_acq_rel);
++
++	const bool prev = tRgfxFlushingCopyBatch;
++	tRgfxFlushingCopyBatch = true;
++	[blit endEncoding];
++	[cb commit];
++	tRgfxFlushingCopyBatch = prev;
++}
++
++static RgfxCopyBatch &rgfxFindCopyBatchLocked(id<MTLCommandQueue> queue)
++{
++	auto &batches = rgfxCopyBatches();
++	for (auto &b : batches) {
++		if (b.queue == queue) {
++			return b;
++		}
++	}
++	batches.push_back(RgfxCopyBatch{});
++	batches.back().queue = queue;
++	return batches.back();
++}
++
++}  // namespace
++
++void rgfxFlushCopyBatches(id<MTLCommandQueue> callerQueue)
++{
++	if (tRgfxFlushingCopyBatch || gRgfxPendingCopyBatches.load(std::memory_order_acquire) == 0) {
++		return;
++	}
++	std::lock_guard<std::mutex> hold(rgfxCopyBatchLock());
++	for (auto &b : rgfxCopyBatches()) {
++		if (b.blit != nil && b.queue != callerQueue) {
++			rgfxCommitCopyBatchLocked(b);
++		}
++	}
++}
++
++namespace {
++
+ // --- views ---------------------------------------------------------------------
+ 
+ // MTLTextureSwizzleChannelsDefault, one byte a channel, red lowest.
+@@ -2658,8 +2737,126 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 	};
+ 	id<MTLDevice> device = self.device;
+ 	id<MTLCommandQueue> queue = rgfxCopyQueue(device);
+-	uint64_t stageImage = shape.rowBytes * shape.rows;
+-	id<MTLBuffer> stage = [device newBufferWithLength:stageImage * shape.images
++	const uint64_t stageImage = shape.rowBytes * shape.rows;
++	const uint64_t totalBytes = stageImage * shape.images;
++
++	// Coalesce bursts of non-shared CPU->GPU uploads (replaceRegion:) into one open blit
++	// encoder and shared 4 MiB staging slab per copy queue, flushed automatically before any
++	// other queue names cross-queue commit order (rgfxFlushCopyBatches) or before any readback.
++	// This avoids creating a separate staging buffer + command buffer + vkQueueSubmit per tile.
++	const bool canBatch = !toBytes && _share == nullptr && self.iosurface == nullptr &&
++	                      [queue isKindOfClass:[RgfxCommandQueue class]] &&
++	                      [(RgfxCommandQueue *)queue rgfxHasCommitOrder];
++	if (canBatch) {
++		constexpr uint64_t kSlabBytes = 4u * 1024u * 1024u;
++		constexpr uint64_t kSmallUploadMax = 512u * 1024u;
++		constexpr uint32_t kMaxBatchOps = 64u;
++		if (totalBytes <= kSmallUploadMax) {
++			std::lock_guard<std::mutex> hold(rgfxCopyBatchLock());
++			RgfxCopyBatch &b = rgfxFindCopyBatchLocked(queue);
++			uint64_t offset = (b.slabUsed + 255u) & ~uint64_t{255u};
++			if (b.blit != nil &&
++			    (b.count >= kMaxBatchOps || (b.slab != nil && offset + totalBytes > b.slabSize))) {
++				rgfxCommitCopyBatchLocked(b);
++				offset = 0;
++			}
++			if (b.blit == nil) {
++				b.cb = [queue commandBuffer];
++				b.blit = [b.cb blitCommandEncoder];
++				if (b.blit == nil) {
++					b.cb = nil;
++					static std::atomic<bool> logged{false};
++					rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
++					return NO;
++				}
++				gRgfxPendingCopyBatches.fetch_add(1, std::memory_order_acq_rel);
++			}
++			if (b.slab == nil) {
++				id<MTLBuffer> slab = [device newBufferWithLength:kSlabBytes
++				                                         options:MTLResourceStorageModeShared];
++				uint8_t *ptr = static_cast<uint8_t *>([slab contents]);
++				if (ptr != nullptr) {
++					b.slab = slab;
++					b.slabPtr = ptr;
++					b.slabSize = kSlabBytes;
++					b.slabUsed = 0;
++					offset = 0;
++				}
++			}
++			id<MTLBuffer> srcBuf = nil;
++			uint64_t srcOff = 0;
++			if (b.slab != nil && b.slabPtr != nullptr && offset + totalBytes <= b.slabSize) {
++				copyRows(b.slabPtr + offset, shape.rowBytes, stageImage, caller, bytesPerRow, imageBytes);
++				b.slabUsed = offset + totalBytes;
++				srcBuf = b.slab;
++				srcOff = offset;
++			} else {
++				srcBuf = [device newBufferWithLength:totalBytes
++				                             options:MTLResourceStorageModeShared];
++				uint8_t *staged = static_cast<uint8_t *>([srcBuf contents]);
++				if (staged == nullptr) {
++					static std::atomic<bool> logged{false};
++					rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
++					return NO;
++				}
++				copyRows(staged, shape.rowBytes, stageImage, caller, bytesPerRow, imageBytes);
++				srcOff = 0;
++			}
++			[b.blit copyFromBuffer:srcBuf
++			          sourceOffset:srcOff
++			     sourceBytesPerRow:shape.rowBytes
++			   sourceBytesPerImage:stageImage
++			            sourceSize:region.size
++			             toTexture:self
++			      destinationSlice:slice
++			      destinationLevel:level
++			     destinationOrigin:region.origin];
++			b.count++;
++			return YES;
++		}
++		// Larger upload (>512 KiB): allocate and populate dedicated staging buffer outside the lock.
++		id<MTLBuffer> stage = [device newBufferWithLength:totalBytes
++		                                          options:MTLResourceStorageModeShared];
++		uint8_t *staged = static_cast<uint8_t *>([stage contents]);
++		if (staged == nullptr) {
++			static std::atomic<bool> logged{false};
++			rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
++			return NO;
++		}
++		copyRows(staged, shape.rowBytes, stageImage, caller, bytesPerRow, imageBytes);
++		std::lock_guard<std::mutex> hold(rgfxCopyBatchLock());
++		RgfxCopyBatch &b = rgfxFindCopyBatchLocked(queue);
++		if (b.blit != nil && b.count >= kMaxBatchOps) {
++			rgfxCommitCopyBatchLocked(b);
++		}
++		if (b.blit == nil) {
++			b.cb = [queue commandBuffer];
++			b.blit = [b.cb blitCommandEncoder];
++			if (b.blit == nil) {
++				b.cb = nil;
++				static std::atomic<bool> logged{false};
++				rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
++				return NO;
++			}
++			gRgfxPendingCopyBatches.fetch_add(1, std::memory_order_acq_rel);
++		}
++		[b.blit copyFromBuffer:stage
++		          sourceOffset:0
++		     sourceBytesPerRow:shape.rowBytes
++		   sourceBytesPerImage:stageImage
++		            sourceSize:region.size
++		             toTexture:self
++		      destinationSlice:slice
++		      destinationLevel:level
++		     destinationOrigin:region.origin];
++		b.count++;
++		if (totalBytes >= kSlabBytes) {
++			rgfxCommitCopyBatchLocked(b);
++		}
++		return YES;
++	}
++
++	id<MTLBuffer> stage = [device newBufferWithLength:totalBytes
+ 	                                          options:MTLResourceStorageModeShared];
+ 	uint8_t *staged = static_cast<uint8_t *>([stage contents]);
+ 	if (staged == nullptr) {
+@@ -2670,14 +2867,15 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 	if (!toBytes) {
+ 		copyRows(staged, shape.rowBytes, stageImage, caller, bytesPerRow, imageBytes);
+ 	}
+-	// Serialize command-buffer allocation, blit encoding and commit on the shared copy queue
+-	// so concurrent replaceRegion: callers never enqueue behind an uncommitted sibling buffer
+-	// and return before their blit is posted to the process-wide commit-order table.
+-	// Staging allocation and CPU row copies remain outside this lock.
++	// Serialize command-buffer allocation, blit encoding and commit on the shared copy queue,
++	// flushing any batched uploads first so readbacks and shared uploads see prior writes.
+ 	id<MTLCommandBuffer> cb = nil;
+ 	{
+-		static std::mutex &copyCommitLock = *new std::mutex();
+-		std::lock_guard<std::mutex> hold(copyCommitLock);
++		std::lock_guard<std::mutex> hold(rgfxCopyBatchLock());
++		RgfxCopyBatch &b = rgfxFindCopyBatchLocked(queue);
++		if (b.blit != nil) {
++			rgfxCommitCopyBatchLocked(b);
++		}
+ 		cb = [queue commandBuffer];
+ 		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+ 		if (blit == nil) {
+@@ -2707,16 +2905,12 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 			      destinationOrigin:region.origin];
+ 		}
+ 		[blit endEncoding];
++		const bool prev = tRgfxFlushingCopyBatch;
++		tRgfxFlushingCopyBatch = true;
+ 		[cb commit];
++		tRgfxFlushingCopyBatch = prev;
+ 	}
+-	// For CPU->GPU uploads (replaceRegion:), the caller's bytes are already copied into
+-	// `stage`, which `cb` retains until completion. Once `cb` has actually been posted to its
+-	// ring and recorded in process-wide commit order (RGFX_FEATURE_COMMIT_ORDER), work
+-	// committed later on any queue of this process is ordered after this blit, so waiting
+-	// synchronously for host completion only stalls callers during bursts of small uploads.
+-	// Retain the synchronous wait for readbacks (`toBytes`), shared textures, and any buffer
+-	// whose commit-order publication did not complete synchronously.
+-	if (!toBytes && _share == nullptr &&
++	if (!toBytes && _share == nullptr && self.iosurface == nullptr &&
+ 	    [cb isKindOfClass:[RgfxCmdBuffer class]] &&
+ 	    [(RgfxCmdBuffer *)cb rgfxCommitOrderPosted]) {
+ 		return YES;

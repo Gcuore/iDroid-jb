@@ -644,13 +644,8 @@ func clampBacklightEDR(node *regNode) {
 		if lmax, ok := readU32("LmaxProduct"); ok && lmax > userMax {
 			writeU32("LmaxProduct", userMax)
 		}
-		if lmid, ok := readU32("LmidProduct"); ok && lmid < userMax {
-			writeU32("LmidProduct", userMax)
-		}
 	}
 	node.props.del("has-2dbl")
-	node.props.del("supports-edm")
-	node.props.del("dcp-brightness-node")
 }
 
 // The backlight's driver, which an LCD has (AppleARMBacklight), the child of the tree's
@@ -862,7 +857,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "7\n"
+const registryVersion = "8\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -873,7 +868,7 @@ const watchRegistryVersion = "3.2\n"
 const macRegistryVersion = "mac-4\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "2\n"
+const padRegistryVersion = "3\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -928,7 +923,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
