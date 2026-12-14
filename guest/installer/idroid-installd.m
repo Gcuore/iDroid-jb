@@ -1049,14 +1049,16 @@ static void pkgKillByExactPath(const char* const* targets, size_t nTargets) {
 }
 
 static void pkgRestartSpringBoard(void) {
-  // Always restart Preferences, SpringBoard, and Sileo so Sileo's blackout transition
-  // overlay clears cleanly and newly installed PreferenceLoader/Choicy bundles take effect.
+  // Restart backboardd together with SpringBoard/Preferences/Sileo so backboardd's HID
+  // orientation pipeline cleanly rebinds on iPadOS (restarting SpringBoard alone leaves
+  // backboardd wedged in portrait) and newly installed PreferenceLoader/Choicy bundles take effect.
   static const char* const kTargets[] = {
       "/Applications/Preferences.app/Preferences",
+      "/usr/libexec/backboardd",
       "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
       "Sileo",
   };
-  pkgKillByExactPath(kTargets, 3);
+  pkgKillByExactPath(kTargets, 4);
 }
 
 static void pkgRestartUserspace(void) {

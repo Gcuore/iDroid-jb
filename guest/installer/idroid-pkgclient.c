@@ -87,10 +87,11 @@ static void kill_userspace_as_root(void) {
   size_t n = got > 0 ? (size_t)got / sizeof(int32_t) : 0;
   static const char *const kTargets[] = {
       "/Applications/Preferences.app/Preferences",
+      "/usr/libexec/backboardd",
       "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
       "Sileo",
   };
-  for (size_t t = 0; t < 3; ++t) {
+  for (size_t t = 0; t < 4; ++t) {
     for (size_t i = 0; i < n; ++i) {
       if (pids[i] <= 1) continue;
       char p[4096];

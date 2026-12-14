@@ -1022,8 +1022,10 @@ bool poll_children() {
       if (!p.used || p.exited || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
       // It ended without saying so: by a signal of the host's (the guest's own faults and
       // exits are reported by the process itself).
-      logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
-           si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
+      logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d (si_code=%d si_uid=%u)",
+           p.pid, p.path, kids[i].host,
+           si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status,
+           si.si_code, static_cast<unsigned>(si.si_uid));
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       p.exited = true;
       task = take_task(p);

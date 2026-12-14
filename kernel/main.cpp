@@ -148,6 +148,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
     else if (!strcmp(argv[i], "--android-storage") && i + 1 < argc) android_storage = argv[++i];
+    else if (!strcmp(argv[i], "--hw-keyboard")) iokit::g_hw_keyboard = true;
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its

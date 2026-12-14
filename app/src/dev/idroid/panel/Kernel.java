@@ -160,6 +160,9 @@ final class Kernel {
                 cmd.add(ext.getPath());
             }
         }
+        if (device.ios() && hasExternalKeyboard()) {
+            cmd.add("--hw-keyboard");
+        }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
@@ -352,6 +355,18 @@ final class Kernel {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
         switchTo(c, Device.PHONE);
         boot(c);
+    }
+
+    /** True when a real external alphabetic keyboard (e.g. tablet folio or Bluetooth keyboard) is attached. */
+    static boolean hasExternalKeyboard() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
+            if (dev != null && !dev.isVirtual() && dev.isExternal()
+                    && dev.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Restarts macOS with freshly resolved panel geometry when desktop settings change. */

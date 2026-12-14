@@ -686,9 +686,10 @@ public final class MainActivity extends Activity {
                 quickActions.show();
             }
             applyImmersiveMode();
+            if (panel != null) panel.onPanelWindowFocus(true);
         } else {
             iosKeyboard.releaseAll();
-            if (panel != null) panel.releaseMouseCapture(false);
+            if (panel != null) panel.onPanelWindowFocus(false);
             if (macControls != null) scheduleModifierRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }

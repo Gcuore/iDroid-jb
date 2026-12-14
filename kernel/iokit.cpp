@@ -47,6 +47,7 @@ uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
+bool g_hw_keyboard = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -733,8 +734,13 @@ void add_virtual_services() {
     };
     publish_hid("stylus", "Apple Pencil", "SPI", true, 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}},
                 {{"DisplayIntegrated", make_bool(true)}});
-    publish_hid("keyboard", "iDroid Keyboard", "USB", false, 0x01, 0x06, {{0x01, 0x06}},
-                {{"CountryCode", make_num(0)}, {"StandardType", make_num(0)}});
+    // Only expose the external USB keyboard HID service when a physical keyboard is actually
+    // attached (--hw-keyboard); otherwise iOS treats a hardware keyboard as connected and hides
+    // the on-screen software keyboard on iPhone and standalone iPad.
+    if (g_hw_keyboard) {
+      publish_hid("keyboard", "iDroid Keyboard", "USB", false, 0x01, 0x06, {{0x01, 0x06}},
+                  {{"CountryCode", make_num(0)}, {"StandardType", make_num(0)}});
+    }
     publish_hid("pointer", "iDroid Mouse", "USB", false, 0x01, 0x02, {{0x01, 0x02}},
                 {{"PointerResolution", make_num(400ull << 16)}});
   }

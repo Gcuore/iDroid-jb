@@ -216,9 +216,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
+    private boolean mouseSeen;
     private boolean capturedPrimaryDown;
     private boolean capturedPadHasLast;
     private float capturedPadLastX, capturedPadLastY;
+    private boolean capturedPadScrollActive;
+    private float capturedPadScrollX, capturedPadScrollY;
+    private long padTapDownMs;
+    private float padTapStartX, padTapStartY;
+    private int padTapMaxPointers;
+    private boolean padTapMoved, padTapClicked;
     private boolean pointerCaptureUserReleased;  // set on Esc long-press; cleared on next click/focus
     private volatile boolean naturalScroll;
     /**
@@ -284,6 +291,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         saverOn = saverOnNow();
         padZoomEnabled = device.ipad() && isPadZoomEnabled(context);
         pointerCaptureEnabled = !watch && !mac && isPointerCaptureEnabled(context);
+        mouseSeen = !watch && !mac && hasExternalPointerDevice();
         zoomButton = device.ipad() ? new ZoomButton(context) : null;
         getHolder().addCallback(this);
         textPaint.setColor(Color.LTGRAY);
@@ -436,11 +444,38 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return context.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(POINTER_CAPTURE, true);
     }
 
+    private static boolean hasExternalPointerDevice() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice dev = InputDevice.getDevice(id);
+            if (dev != null && !dev.isVirtual() && dev.isExternal()
+                    && (dev.supportsSource(InputDevice.SOURCE_MOUSE)
+                        || dev.supportsSource(InputDevice.SOURCE_TOUCHPAD))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void reloadPointerCapturePref() {
         if (watch || mac) return;
         boolean enabled = isPointerCaptureEnabled(getContext());
         pointerCaptureEnabled = enabled;
-        if (!enabled) releaseMouseCapture(false);
+        if (!enabled) {
+            releaseMouseCapture(false);
+        } else if (hasWindowFocus() && !pointerCaptureUserReleased && (mouseSeen || hasExternalPointerDevice())) {
+            post(this::ensurePointerCapture);
+        }
+    }
+
+    void onPanelWindowFocus(boolean hasFocus) {
+        if (watch || mac) return;
+        if (hasFocus) {
+            if (pointerCaptureEnabled && !pointerCaptureUserReleased && (mouseSeen || hasExternalPointerDevice())) {
+                post(this::ensurePointerCapture);
+            }
+        } else {
+            releaseMouseCapture(false);
+        }
     }
 
     void ensurePointerCapture() {
@@ -457,6 +492,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (byUser) pointerCaptureUserReleased = true;
         capturedPrimaryDown = false;
         capturedPadHasLast = false;
+        capturedPadScrollActive = false;
         mouseHasLast = false;
         if (hasPointerCapture()) releasePointerCapture();
         if (mouseButtons != 0 && link != null) {
@@ -470,6 +506,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         super.onPointerCaptureChange(hasCapture);
         mouseHasLast = false;
         capturedPadHasLast = false;
+        capturedPadScrollActive = false;
         if (!hasCapture) {
             capturedPrimaryDown = false;
             if (mouseButtons != 0 && link != null) {
@@ -1825,7 +1862,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Routes physical mouse and trackpad MotionEvents to host pointer/scroll packets (macOS & iOS/iPadOS). */
     boolean handleMouseEvent(MotionEvent e, int viewW, int viewH) {
         if (watch || link == null || !isMouseEvent(e)) return false;
+        mouseSeen = true;
         int action = e.getActionMasked();
+        if (!mac && pointerCaptureEnabled) {
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS) {
+                pointerCaptureUserReleased = false;
+            }
+            if (!pointerCaptureUserReleased && hasWindowFocus() && !hasPointerCapture()
+                    && action != MotionEvent.ACTION_HOVER_EXIT && action != MotionEvent.ACTION_CANCEL) {
+                ensurePointerCapture();
+            }
+        }
         synchronized (lock) {
             if (splashStart != 0) {
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
@@ -1880,20 +1927,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             buttons = 1;
         }
         if (!mac) {
-            // Engage Android pointer capture on physical mouse/touchpad input so Android's
-            // hidden cursor never clamps at screen edges or triggers OEM edge/taskbar bars.
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS) {
-                pointerCaptureUserReleased = false;
-            }
-            if (pointerCaptureEnabled && !pointerCaptureUserReleased && hasWindowFocus()
-                    && !hasPointerCapture()
-                    && (action == MotionEvent.ACTION_HOVER_ENTER
-                        || action == MotionEvent.ACTION_HOVER_MOVE
-                        || action == MotionEvent.ACTION_DOWN
-                        || action == MotionEvent.ACTION_BUTTON_PRESS
-                        || action == MotionEvent.ACTION_MOVE)) {
-                ensurePointerCapture();
-            }
             // iOS / iPadOS backboardd expects relative pointer deltas (in logical points).
             float density = Math.max(1f, getResources().getDisplayMetrics().density);
             float dx = 0f, dy = 0f;
@@ -1940,6 +1973,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public boolean onCapturedPointerEvent(MotionEvent e) {
         if (watch || link == null) return super.onCapturedPointerEvent(e);
+        mouseSeen = true;
         int action = e.getActionMasked();
         synchronized (lock) {
             if (splashStart != 0) {
@@ -1963,12 +1997,132 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (action == MotionEvent.ACTION_CANCEL) {
             capturedPrimaryDown = false;
             capturedPadHasLast = false;
+            capturedPadScrollActive = false;
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
             }
             return true;
         }
+
+        float density = Math.max(1f, getResources().getDisplayMetrics().density);
+        boolean isTouchpad = e.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+                && !e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE);
+
+        if (isTouchpad) {
+            // Captured touchpads emit ACTION_DOWN when a finger merely touches the pad surface
+            // (buttonState == 0). Never synthesize a left-click from ACTION_DOWN: use actual
+            // physical button state (mouseButtonMask / ACTION_BUTTON_PRESS), tap-to-click for
+            // quick taps, 1-finger move for pointer deltas, and 2-finger move for scrolling.
+            int buttons = mouseButtonMask(e);
+            if (action == MotionEvent.ACTION_BUTTON_PRESS) {
+                int ab = e.getActionButton();
+                if (ab == MotionEvent.BUTTON_PRIMARY) buttons |= 1;
+                else if (ab == MotionEvent.BUTTON_SECONDARY) buttons |= 2;
+                else if (ab == MotionEvent.BUTTON_TERTIARY) buttons |= 4;
+                else if (ab == MotionEvent.BUTTON_BACK) buttons |= 8;
+                else if (ab == MotionEvent.BUTTON_FORWARD) buttons |= 16;
+            }
+            if (buttons != 0) padTapClicked = true;
+
+            int ptrs = e.getPointerCount();
+            if (action == MotionEvent.ACTION_DOWN) {
+                padTapDownMs = e.getEventTime();
+                padTapStartX = e.getX(0);
+                padTapStartY = e.getY(0);
+                padTapMaxPointers = ptrs;
+                padTapMoved = false;
+                padTapClicked = buttons != 0;
+                capturedPadLastX = padTapStartX;
+                capturedPadLastY = padTapStartY;
+                capturedPadHasLast = true;
+                capturedPadScrollActive = false;
+                if (buttons != mouseButtons) {
+                    mouseButtons = buttons;
+                    link.pointer(timeOf(e), buttons, 0, 0f, 0f);
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                padTapMaxPointers = Math.max(padTapMaxPointers, ptrs);
+                capturedPadHasLast = false;
+                if (ptrs >= 2) {
+                    capturedPadScrollX = 0.5f * (e.getX(0) + e.getX(1));
+                    capturedPadScrollY = 0.5f * (e.getY(0) + e.getY(1));
+                    capturedPadScrollActive = true;
+                }
+                if (buttons != mouseButtons) {
+                    mouseButtons = buttons;
+                    link.pointer(timeOf(e), buttons, 0, 0f, 0f);
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_POINTER_UP) {
+                capturedPadHasLast = false;
+                capturedPadScrollActive = false;
+                if (buttons != mouseButtons) {
+                    mouseButtons = buttons;
+                    link.pointer(timeOf(e), buttons, 0, 0f, 0f);
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP) {
+                capturedPadHasLast = false;
+                capturedPadScrollActive = false;
+                long dur = e.getEventTime() - padTapDownMs;
+                if (buttons != mouseButtons) {
+                    mouseButtons = buttons;
+                    link.pointer(timeOf(e), buttons, 0, 0f, 0f);
+                } else if (!padTapClicked && !padTapMoved && dur >= 0 && dur <= 220L
+                        && buttons == 0 && mouseButtons == 0) {
+                    int tapBtn = padTapMaxPointers >= 2 ? 2 : 1;
+                    long t = timeOf(e);
+                    link.pointer(t, tapBtn, 0, 0f, 0f);
+                    link.pointer(t + 1000L, 0, 0, 0f, 0f);
+                }
+                return true;
+            }
+            if (ptrs >= 2 && buttons == 0) {
+                // Two-finger scroll on captured touchpad.
+                float cx = 0.5f * (e.getX(0) + e.getX(1));
+                float cy = 0.5f * (e.getY(0) + e.getY(1));
+                capturedPadHasLast = false;
+                if (capturedPadScrollActive) {
+                    float sdx = cx - capturedPadScrollX;
+                    float sdy = cy - capturedPadScrollY;
+                    if (Math.abs(sdx) > 4f || Math.abs(sdy) > 4f) padTapMoved = true;
+                    float step = density * 14f;
+                    float sign = naturalScroll ? 1f : -1f;
+                    if (sdx != 0f || sdy != 0f) {
+                        link.wheel((sdy / step) * sign, (-sdx / step) * sign);
+                    }
+                }
+                capturedPadScrollX = cx;
+                capturedPadScrollY = cy;
+                capturedPadScrollActive = true;
+                return true;
+            }
+            capturedPadScrollActive = false;
+            float px = e.getX(0), py = e.getY(0);
+            float dx = 0f, dy = 0f;
+            if (capturedPadHasLast) {
+                dx = (px - capturedPadLastX) / density;
+                dy = (py - capturedPadLastY) / density;
+                if (!padTapMoved && Math.hypot(px - padTapStartX, py - padTapStartY) > 16f * density) {
+                    padTapMoved = true;
+                }
+            }
+            capturedPadLastX = px;
+            capturedPadLastY = py;
+            capturedPadHasLast = true;
+            if (dx != 0f || dy != 0f || buttons != mouseButtons) {
+                mouseButtons = buttons;
+                link.pointer(timeOf(e), buttons, 0, dx, dy);
+            }
+            return true;
+        }
+
+        // Physical mouse (SOURCE_MOUSE_RELATIVE): relative deltas in getX()/getY() + history.
         int buttons = mouseButtonMask(e);
         if (action == MotionEvent.ACTION_BUTTON_PRESS) {
             int ab = e.getActionButton();
@@ -1995,42 +2149,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             buttons = 1;
         }
 
-        float density = Math.max(1f, getResources().getDisplayMetrics().density);
         float dx = 0f, dy = 0f;
-        if (e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
-            int hist = e.getHistorySize();
-            for (int h = 0; h < hist; ++h) {
-                dx += e.getHistoricalX(h);
-                dy += e.getHistoricalY(h);
-            }
-            dx += e.getX();
-            dy += e.getY();
-            if (!mac) {
-                dx /= density;
-                dy /= density;
-            }
-        } else if (e.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
-            // Captured touchpads deliver absolute pad surface coordinates; turn them into deltas.
-            float px = e.getX(), py = e.getY();
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_HOVER_ENTER) {
-                capturedPadLastX = px;
-                capturedPadLastY = py;
-                capturedPadHasLast = true;
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_HOVER_EXIT) {
-                capturedPadHasLast = false;
-            } else if (capturedPadHasLast) {
-                dx = (px - capturedPadLastX) / density;
-                dy = (py - capturedPadLastY) / density;
-                capturedPadLastX = px;
-                capturedPadLastY = py;
-            } else {
-                capturedPadLastX = px;
-                capturedPadLastY = py;
-                capturedPadHasLast = true;
-            }
-        } else {
-            dx = e.getX() / (mac ? 1f : density);
-            dy = e.getY() / (mac ? 1f : density);
+        int hist = e.getHistorySize();
+        for (int h = 0; h < hist; ++h) {
+            dx += e.getHistoricalX(h);
+            dy += e.getHistoricalY(h);
+        }
+        dx += e.getX();
+        dy += e.getY();
+        if (!mac) {
+            dx /= density;
+            dy /= density;
         }
         if (dx != 0f || dy != 0f || buttons != mouseButtons) {
             mouseButtons = buttons;
