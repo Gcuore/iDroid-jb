@@ -94,6 +94,7 @@ int main(int argc, char** argv) {
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
+  const char* android_storage = nullptr;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -146,6 +147,7 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
+    else if (!strcmp(argv[i], "--android-storage") && i + 1 < argc) android_storage = argv[++i];
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -182,6 +184,7 @@ int main(int argc, char** argv) {
          files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (android_storage) path::set_android_storage(android_storage);
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。

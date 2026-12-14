@@ -21,6 +21,15 @@ inline bool has_nofollow_prefix(const char* guest) {
 void set_root(const char* host_root);
 const char* root();
 size_t root_len();
+// Optional Android shared storage host path (e.g. /storage/emulated/0) mounted into
+// /private/var/idroid/Android and into LocalStorageFileProvider's File Provider Storage/Android
+// so stock iOS Files.app ("On My iPad / iPhone -> Android") can browse and edit Android files.
+void set_android_storage(const char* host_dir);
+const char* android_storage();
+size_t android_storage_len();
+bool is_android_storage_host_path(const char* host_path);
+// Converts an absolute host path (inside root or android_storage) to its guest path.
+bool host_to_guest(const char* host_path, char* guest_out);
 // The host directory of this boot's shared memory files (POSIX shared memory and
 // semaphores, IOSurfaces, memory entries): .ikernel-shm beside the root, where the guest
 // cannot list or clean it. A boot empties it. set_shm_parent puts it in another directory

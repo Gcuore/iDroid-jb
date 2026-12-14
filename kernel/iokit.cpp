@@ -662,6 +662,79 @@ void add_virtual_services() {
     disk.name = disk.cls = "IOBlockStorageDriver";
     disk.chain = {"IOBlockStorageDriver", "IOService", "IORegistryEntry", "OSObject"};
     publish(std::move(disk));
+  } else if (strncmp(id.machine, "Watch", 5) != 0) {
+    // Ensure iOS / iPadOS always publishes native Apple Pencil stylus, USB hardware keyboard,
+    // and USB mouse pointer HID services — even on already-prepared registries.
+    auto has_hid = [&](uint64_t page, uint64_t usage) {
+      for (const auto& nd : g_nodes) {
+        const Value* p = nd.props.get("PrimaryUsagePage");
+        const Value* u = nd.props.get("PrimaryUsage");
+        if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
+            p->num == page && u->num == usage && conforms(nd, "IOHIDEventService"))
+          return true;
+      }
+      return false;
+    };
+    auto make_num = [](uint64_t n) {
+      Value v;
+      v.t = Value::kNumber;
+      v.num = n;
+      v.bits = 64;
+      return v;
+    };
+    auto make_bool = [](bool b) {
+      Value v;
+      v.t = Value::kBool;
+      v.b = b;
+      return v;
+    };
+    auto make_usage_pairs = [&](std::initializer_list<std::pair<uint64_t, uint64_t>> pairs) {
+      Value arr;
+      arr.t = Value::kArray;
+      for (auto [pg, us] : pairs) {
+        Value d;
+        d.t = Value::kDict;
+        d.dict = {{"DeviceUsagePage", make_num(pg)}, {"DeviceUsage", make_num(us)}};
+        arr.arr.push_back(std::move(d));
+      }
+      return arr;
+    };
+    auto publish_hid = [&](const char* name, const char* product, const char* transport,
+                           bool built_in, uint64_t page, uint64_t usage,
+                           std::initializer_list<std::pair<uint64_t, uint64_t>> pairs,
+                           std::initializer_list<std::pair<const char*, Value>> extra) {
+      if (has_hid(page, usage)) return;
+      Node h;
+      h.name = name;
+      h.cls = "IOHIDEventDriver";
+      h.chain = {"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"};
+      h.props.t = Value::kDict;
+      h.props.dict = {
+          {"IOClass", str("IOHIDEventDriver")},
+          {"IOProviderClass", str("IOHIDInterface")},
+          {"IOUserClientClass", str("IOHIDEventServiceUserClient")},
+          {"HIDServiceSupport", make_bool(true)},
+          {"Built-In", make_bool(built_in)},
+          {"Transport", str(transport)},
+          {"Product", str(product)},
+          {"Manufacturer", str("Apple Inc.")},
+          {"VendorID", make_num(0x05AC)},
+          {"ProductID", make_num(0)},
+          {"LocationID", make_num(0)},
+          {"PrimaryUsagePage", make_num(page)},
+          {"PrimaryUsage", make_num(usage)},
+          {"DeviceUsagePairs", make_usage_pairs(pairs)},
+          {"ReportInterval", make_num(8333)},
+      };
+      for (const auto& kv : extra) h.props.dict.emplace_back(kv.first, kv.second);
+      publish(std::move(h));
+    };
+    publish_hid("stylus", "Apple Pencil", "SPI", true, 0x0D, 0x20, {{0x0D, 0x20}, {0x0D, 0x02}},
+                {{"DisplayIntegrated", make_bool(true)}});
+    publish_hid("keyboard", "iDroid Keyboard", "USB", false, 0x01, 0x06, {{0x01, 0x06}},
+                {{"CountryCode", make_num(0)}, {"StandardType", make_num(0)}});
+    publish_hid("pointer", "iDroid Mouse", "USB", false, 0x01, 0x02, {{0x01, 0x02}},
+                {{"PointerResolution", make_num(400ull << 16)}});
   }
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
@@ -2093,6 +2166,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   if (finger >= 5 || phase > 3) return;
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
+  unsigned prev_active = 0;
+  for (uint32_t k = 0; k < 5; ++k) if (g_fingers[k].down) ++prev_active;
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
   f.down = phase < 2;
@@ -2110,7 +2185,6 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
   if (phase == 3) change |= kCancel;
   if (f.from_edge) change |= kFromEdgeTip;
-  const bool mac = identity::mac();
 
   struct Element {
     HidEventHeader h;
@@ -2126,12 +2200,11 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   HidDigitizerEventData hand{};
   hand.size = sizeof hand;
   hand.type = kDigitizer;
-  // IOHIDEventOptionIsCollection (IOHIDFamily's IOHIDEventTypes.h, also observed
-  // by setting DigitizerCollection in macOS 26B131). Without it, macOS uses the
-  // parent as a single contact and ignores the identities of its finger children.
+  // IOHIDEventOptionIsCollection marks the parent hand event as a multi-touch collection
+  // on both iOS/iPadOS and macOS so multi-finger gestures (e.g. GoodNotes pinch-to-zoom)
+  // track every finger child's identity independently.
   constexpr uint32_t kOptCollection = 1u << 1;
   hand.transducer_type = kHand;
-  hand.event_mask = change & ~kFromEdgeTip;
   unsigned active = 0;
   double sum_x = 0, sum_y = 0;
   uint32_t n = 1;
@@ -2141,10 +2214,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     if (!g.down && !changed) continue;
     if (g.down) {
       ++active;
-      if (mac) {
-        sum_x += g.x;
-        sum_y += g.y;
-      }
+      sum_x += g.x;
+      sum_y += g.y;
     }
     HidDigitizerEventData e{};
     e.size = sizeof e;
@@ -2165,10 +2236,16 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     q[n].h.options = e.options;
     q[n++].e = e;
   }
+  // Only report hand-level Range/Touch transitions when overall contact count crosses 0.
+  uint32_t hand_mask = 0;
+  if ((prev_active == 0) != (active == 0)) hand_mask |= kRange | kTouch;
+  if (phase == 1) hand_mask |= kPosition;
+  if (phase == 3 && active == 0) hand_mask |= kCancel;
+  hand.event_mask = hand_mask;
   head.options = kHidOptAbsolute | (active ? kOptRange | kOptTouch : 0);
-  hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
-  hand.x = mac && active ? sum_x / active : f.x;
-  hand.y = mac && active ? sum_y / active : f.y;
+  hand.options = head.options | kOptDisplayIntegrated | kOptCollection;
+  hand.x = active ? sum_x / active : f.x;
+  hand.y = active ? sum_y / active : f.y;
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
@@ -2200,14 +2277,15 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
     kAttribute = 1u << 6,
     kCancel = 1u << 7,
   };
-  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptInvert = 1u << 18,
-                     kOptDisplayIntegrated = 1u << 19;
-  constexpr uint32_t kDigitizer = 11, kStylus = 0;
+  constexpr uint32_t kOptCollection = 1u << 1, kOptRange = 1u << 16, kOptTouch = 1u << 17,
+                     kOptInvert = 1u << 18, kOptDisplayIntegrated = 1u << 19;
+  constexpr uint32_t kDigitizer = 11, kStylus = 0, kHand = 3;
 
   uint32_t change = 0;
   if (in_range != g_stylus.in_range) change |= kRange;
   if (touch != g_stylus.touching) change |= kTouch;
-  if (phase == 1 || phase == 4 || (in_range && (cx != g_stylus.x || cy != g_stylus.y)))
+  if (touch || phase == 1 || phase == 3 || phase == 4 ||
+      (in_range && (cx != g_stylus.x || cy != g_stylus.y)))
     change |= kPosition | kAttribute;
   if (phase == 6) change |= kCancel;
   if (!change) change = kPosition | kAttribute;
@@ -2229,26 +2307,28 @@ void stylus_from_host(HidService& d, uint32_t phase, uint32_t flags, float x, fl
   head.options = kHidOptAbsolute | (in_range ? kOptRange : 0) | (touch ? kOptTouch : 0);
   head.event_count = 2;
 
+  // Parent must be a Hand digitizer collection (kHand + kOptCollection) so backboardd and
+  // UIKitCore walk the child Stylus event and read its tip_pressure, polar tilt, and azimuth.
   HidDigitizerEventData parent{};
   parent.size = sizeof parent;
   parent.type = kDigitizer;
-  parent.options = head.options | kOptDisplayIntegrated;
+  parent.options = head.options | kOptDisplayIntegrated | kOptCollection;
   parent.x = cx;
   parent.y = cy;
-  parent.transducer_type = kStylus;
-  parent.event_mask = change;
+  parent.transducer_type = kHand;
+  parent.event_mask = change & ~kAttribute;
   parent.child_event_mask = change;
 
   HidDigitizerEventData tip{};
   tip.size = sizeof tip;
   tip.type = kDigitizer;
-  tip.options = head.options | (eraser ? kOptInvert : 0);
+  tip.options = head.options | kOptDisplayIntegrated | (eraser ? kOptInvert : 0);
   tip.depth = 1;
   tip.x = cx;
   tip.y = cy;
   tip.transducer_index = 1;
   tip.transducer_type = kStylus;
-  tip.identity = 1;
+  tip.identity = 2;
   tip.event_mask = change;
   tip.button_mask = (touch ? 1u : 0u) | (barrel ? 2u : 0u);
   constexpr double kMaxPencilPressure = 500.0;  // 500 / 120 = 4.1667 UITouch.force

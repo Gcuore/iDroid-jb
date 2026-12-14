@@ -28,6 +28,22 @@ public final class MainActivity extends Activity {
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
     private static final int REQUEST_NOTIFICATIONS = 202;
     private static volatile java.lang.ref.WeakReference<MainActivity> active;
+    private static volatile boolean panelFocused;
+
+    static boolean isFocused() {
+        java.lang.ref.WeakReference<MainActivity> ref = active;
+        MainActivity a = ref == null ? null : ref.get();
+        return panelFocused && a != null && !a.isFinishing() && !a.isDestroyed();
+    }
+
+    static boolean deliverInterceptedKey(KeyEvent e) {
+        java.lang.ref.WeakReference<MainActivity> ref = active;
+        MainActivity a = ref == null ? null : ref.get();
+        if (a == null || a.isFinishing() || a.isDestroyed()) return false;
+        if (a.mac && a.macControls != null) return a.macControls.handleKeyEvent(e);
+        if (!a.watch && !a.mac) return a.iosKeyboard.handleKeyEvent(e);
+        return false;
+    }
 
     static void finishCurrent() {
         java.lang.ref.WeakReference<MainActivity> ref = active;
@@ -35,6 +51,7 @@ public final class MainActivity extends Activity {
         if (a != null) a.runOnUiThread(a::finishAndRemoveTask);
     }
 
+    private final IosKeyboard iosKeyboard = new IosKeyboard();
     private PanelLink link;
     private AudioLink sound;
     private CameraLink camera;
@@ -190,6 +207,7 @@ public final class MainActivity extends Activity {
         }
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
+        iosKeyboard.setLink(link);
         panel.setLink(link);
         if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
         if (device.ios()) homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
@@ -347,6 +365,7 @@ public final class MainActivity extends Activity {
             return true;
         }
         if (macControls != null && macControls.handleKeyEvent(e)) return true;
+        if (!mac && !watch && iosKeyboard.handleKeyEvent(e)) return true;
         int usage;
         switch (e.getKeyCode()) {
             case KeyEvent.KEYCODE_VOLUME_UP:
@@ -568,6 +587,7 @@ public final class MainActivity extends Activity {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         syncMacDisplay();
+        if (panel != null && !mac && !watch) panel.syncRotation();
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
@@ -584,6 +604,7 @@ public final class MainActivity extends Activity {
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
+        if (!mac && !watch && panel != null) panel.reloadPadZoomPref();
         if (mac && macControls != null) {
             macControls.reloadPrefs();
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
@@ -641,6 +662,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        panelFocused = hasFocus;
         View decor = getWindow().peekDecorView();
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
@@ -652,15 +674,10 @@ public final class MainActivity extends Activity {
             }
             applyImmersiveMode();
         } else {
+            iosKeyboard.releaseAll();
             if (macControls != null) scheduleModifierRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
-    }
-
-    @Override
-    public void onConfigurationChanged(Configuration newConfig) {
-        super.onConfigurationChanged(newConfig);
-        if (panel != null && !mac && !watch) panel.syncRotation();
     }
 
     @Override
@@ -826,6 +843,8 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        panelFocused = false;
+        iosKeyboard.releaseAll();
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
@@ -843,6 +862,7 @@ public final class MainActivity extends Activity {
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
         link = new PanelLink(panel, this);
+        iosKeyboard.setLink(link);
         volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;  // the new link's server has none down
         panel.setLink(link);
         super.onStop();

@@ -125,6 +125,7 @@ constexpr const char* kModeAttr = "user.idroid.mode";
 }
 
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
+  if (host_path && path::is_android_storage_host_path(host_path)) return 0;
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
@@ -168,6 +169,7 @@ bool is_immutable_system_path(const char* host_path) {
 }
 
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
+  if (host_path && path::is_android_storage_host_path(host_path)) return 0;
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
@@ -252,6 +254,7 @@ uint32_t default_owner(const char* host_path, int fd) {
     buf[n] = 0;
     host_path = buf;
   }
+  if (path::is_android_storage_host_path(host_path)) return 501;
   const char* m = strstr(host_path, "/private/var/mobile");
   if (m && (m[19] == 0 || m[19] == '/')) return 501;
   const char* u = strstr(host_path, "/Users/");
@@ -260,6 +263,7 @@ uint32_t default_owner(const char* host_path, int fd) {
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
+  if (host_path && path::is_android_storage_host_path(host_path)) return 0;
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
   uint32_t def = default_owner(host_path, fd);
@@ -298,6 +302,13 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     if (n == sizeof links) st.st_nlink = links;
   }
   if (!need_owner && !need_mode) return;
+  if (host_path && path::is_android_storage_host_path(host_path)) {
+    if (need_owner) st.st_uid = st.st_gid = 501;
+    if (need_mode && !S_ISLNK(st.st_mode)) {
+      st.st_mode = (st.st_mode & S_IFMT) | (S_ISDIR(st.st_mode) ? 0755 : 0644);
+    }
+    return;
+  }
   if (host_path && is_immutable_system_path(host_path)) {
     if (need_owner) st.st_uid = st.st_gid = 0;
     return;

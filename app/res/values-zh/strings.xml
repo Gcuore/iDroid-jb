@@ -194,6 +194,17 @@
     <string name="settings_tweaks">插件注入（Tweak）</string>
     <string name="settings_tweaks_on">已启用（下次注销或重启后加载 ElleKit / Sileo 插件）</string>
     <string name="settings_tweaks_off">默认关闭以保障安全与稳定性</string>
+    <string name="settings_pad_zoom">iPad 屏幕缩放按钮</string>
+    <string name="settings_pad_zoom_on">在左下角显示缩放切换按钮（双指手势默认直接交给 iPadOS）</string>
+    <string name="settings_pad_zoom_off">隐藏按钮并完全关闭屏幕缩放功能</string>
+    <string name="settings_android_storage">安卓共享存储访问</string>
+    <string name="settings_android_storage_on">已授权（在 iOS“文件”应用中以“Android”显示 /storage/emulated/0）</string>
+    <string name="settings_android_storage_off">点击授予所有文件访问权限，使 iOS“文件”应用可访问 /storage/emulated/0</string>
+    <string name="settings_key_intercept">捕获硬件特殊按键</string>
+    <string name="settings_key_intercept_on">已启用（仅在 iDroid 位于前台时将 Cmd、Alt+Tab 与切换输入法键发往 iDroid）</string>
+    <string name="settings_key_intercept_off">点击开启无障碍服务，仅在 iDroid 位于前台时捕获 Cmd 与切换语言键</string>
+    <string name="key_intercept_service_label">iDroid 键盘按键捕获</string>
+    <string name="key_intercept_service_desc">仅在 iDroid 位于前台时，将外接键盘的特殊按键（Cmd/Meta、Alt+Tab、语言切换、全角/半角、Caps Lock、Escape）直接转发给 iDroid。</string>
     <string name="settings_watch_charger">手表放在充电器上</string>
     <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用电池</string>

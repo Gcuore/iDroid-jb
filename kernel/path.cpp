@@ -26,6 +26,9 @@ namespace {
 char g_root[kMax];
 char g_shm[kMax + 32];
 size_t g_root_len;
+char g_android_storage[kMax];
+size_t g_android_storage_len;
+char g_android_files_mount[kMax];  // cached .../File Provider Storage/Android guest prefix
 char g_cwd[kMax] = "/";
 // A thread's own working directory (__pthread_chdir, __pthread_fchdir), or empty: the
 // process's. Relative paths the thread names are taken from it while it has one.
@@ -47,7 +50,52 @@ void pop(char* p, size_t* len) {
   p[*len] = 0;
 }
 
+// Matches guest paths that bind-mount Android's external storage (/storage/emulated/0):
+//   - /private/var/idroid/Android[/...]
+//   - /private/var/mobile/Containers/Shared/AppGroup/<UUID>/File Provider Storage/Android[/...]
+//   - /Volumes/Android[/...] (macOS)
+// When matched, sets *rest_out to the suffix ("" or "/...") and returns true.
+bool match_android_mount(const char* guest, const char** rest_out) {
+  if (!g_android_storage_len || !guest || guest[0] != '/') return false;
+  auto match_exact = [&](const char* prefix, size_t plen) -> bool {
+    if (strncmp(guest, prefix, plen) == 0 && (guest[plen] == 0 || guest[plen] == '/')) {
+      *rest_out = guest + plen;
+      return true;
+    }
+    return false;
+  };
+  if (match_exact("/private/var/idroid/Android", 27)) return true;
+  if (match_exact("/Volumes/Android", 16)) return true;
+  static constexpr char kAgPrefix[] = "/private/var/mobile/Containers/Shared/AppGroup/";
+  static constexpr size_t kAgLen = sizeof kAgPrefix - 1;
+  if (strncmp(guest, kAgPrefix, kAgLen) == 0) {
+    const char* slash = strchr(guest + kAgLen, '/');
+    if (slash) {
+      static constexpr char kFpAndroid[] = "/File Provider Storage/Android";
+      static constexpr size_t kFpLen = sizeof kFpAndroid - 1;
+      if (strncmp(slash, kFpAndroid, kFpLen) == 0 && (slash[kFpLen] == 0 || slash[kFpLen] == '/')) {
+        size_t mlen = static_cast<size_t>((slash - guest) + kFpLen);
+        if (mlen < sizeof g_android_files_mount && !g_android_files_mount[0]) {
+          memcpy(g_android_files_mount, guest, mlen);
+          g_android_files_mount[mlen] = 0;
+        }
+        *rest_out = slash + kFpLen;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool to_host(const char* guest, char* host) {
+  const char* rest = nullptr;
+  if (match_android_mount(guest, &rest)) {
+    size_t rlen = strlen(rest);
+    if (g_android_storage_len + rlen + 1 > kMax) return false;
+    memcpy(host, g_android_storage, g_android_storage_len);
+    memcpy(host + g_android_storage_len, rest, rlen + 1);
+    return true;
+  }
   size_t n = strlen(guest);
   if (g_root_len + n + 1 > kMax) return false;
   memcpy(host, g_root, g_root_len);
@@ -151,6 +199,48 @@ void set_root(const char* r_in) {
 
 const char* root() { return g_root; }
 size_t root_len() { return g_root_len; }
+
+void set_android_storage(const char* dir_in) {
+  if (!dir_in || !dir_in[0]) {
+    g_android_storage[0] = 0;
+    g_android_storage_len = 0;
+    return;
+  }
+  char abs[kMax];
+  const char* r = realpath(dir_in, abs) ? abs : dir_in;
+  size_t len = strlen(r);
+  while (len > 1 && r[len - 1] == '/') --len;
+  if (len >= kMax) return;
+  memcpy(g_android_storage, r, len);
+  g_android_storage[len] = 0;
+  g_android_storage_len = len;
+}
+
+const char* android_storage() { return g_android_storage; }
+size_t android_storage_len() { return g_android_storage_len; }
+
+bool is_android_storage_host_path(const char* host_path) {
+  if (!g_android_storage_len || !host_path) return false;
+  return strncmp(host_path, g_android_storage, g_android_storage_len) == 0 &&
+         (host_path[g_android_storage_len] == 0 || host_path[g_android_storage_len] == '/');
+}
+
+bool host_to_guest(const char* host_path, char* guest_out) {
+  if (!host_path || !guest_out) return false;
+  if (g_root_len && strncmp(host_path, g_root, g_root_len) == 0 &&
+      (host_path[g_root_len] == 0 || host_path[g_root_len] == '/')) {
+    strcpy(guest_out, host_path[g_root_len] ? host_path + g_root_len : "/");
+    return true;
+  }
+  if (is_android_storage_host_path(host_path)) {
+    const char* mount = g_android_files_mount[0] ? g_android_files_mount : "/private/var/idroid/Android";
+    const char* rest = host_path + g_android_storage_len;
+    if (strlen(mount) + strlen(rest) + 1 > kMax) return false;
+    snprintf(guest_out, kMax, "%s%s", mount, rest);
+    return true;
+  }
+  return false;
+}
 
 void set_shm_parent(const char* dir) {
   char abs[kMax];

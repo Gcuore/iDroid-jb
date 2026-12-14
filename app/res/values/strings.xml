@@ -196,6 +196,17 @@
     <string name="settings_tweaks">Tweak injection</string>
     <string name="settings_tweaks_on">Enabled (ElleKit / Sileo tweaks load on next respring or boot)</string>
     <string name="settings_tweaks_off">Disabled by default for security and stability</string>
+    <string name="settings_pad_zoom">iPad screen zoom button</string>
+    <string name="settings_pad_zoom_on">Shown in the bottom-left corner; tap it to zoom the iPad panel</string>
+    <string name="settings_pad_zoom_off">Hidden; two-finger pinch gestures always go directly to iPadOS</string>
+    <string name="settings_android_storage">Android shared storage</string>
+    <string name="settings_android_storage_on">Granted (/storage/emulated/0 is mounted in the Files app as “Android”)</string>
+    <string name="settings_android_storage_off">Tap to grant All Files Access so iOS Files can browse /storage/emulated/0</string>
+    <string name="settings_key_intercept">Capture special hardware keys</string>
+    <string name="settings_key_intercept_on">Enabled (Cmd/Meta, Alt+Tab, and language switch go to iDroid while focused)</string>
+    <string name="settings_key_intercept_off">Tap to enable the Accessibility service so Cmd and language keys reach iDroid</string>
+    <string name="key_intercept_service_label">iDroid Keyboard Capture</string>
+    <string name="key_intercept_service_desc">Forwards hardware keyboard special keys (Cmd/Meta, Alt+Tab, Language Switch, Zenkaku/Hankaku, Caps Lock, Escape) to iDroid only while iDroid is in the foreground.</string>
     <string name="settings_watch_charger">Watch on its charger</string>
     <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">On the wrist, running on its battery</string>

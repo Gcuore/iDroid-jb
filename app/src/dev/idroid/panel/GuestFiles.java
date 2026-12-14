@@ -42,6 +42,7 @@ final class GuestFiles {
         if (device == Device.MAC) {
             copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copy(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
+            ensureAndroidStorageMountPoints(root, device);
             daemonJobs(c, root);
             timeZone(root, device);
             registry(c, root);
@@ -56,14 +57,54 @@ final class GuestFiles {
         }
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        new File(root, "usr/libexec/idroid-locationd").delete();  // superseded by #888 idroid-location
         installSileoBootstrap(c, root);
         ensureFallbackShell(root);
+        ensureAndroidStorageMountPoints(root, device);
         daemonJobs(c, root);
         shallowFramebuffer(root);
         new File(root, "private/var/mobile/Downloads").mkdirs();
         timeZone(root, device);
         registry(c, root);
         if (enableCamera) camera(c, root);
+    }
+
+    /**
+     * Creates empty real mountpoint directories inside the guest rootfs so ikernel's
+     * --android-storage bind mount (/storage/emulated/0) shows up as a native folder in:
+     *   - iOS stock Files.app ("On My iPad / On My iPhone" -> Android)
+     *   - /private/var/idroid/Android and /Android (shell / apps)
+     *   - /Volumes/Android on macOS
+     */
+    private static void ensureAndroidStorageMountPoints(File root, Device device) {
+        File idroidAndroid = new File(root, "private/var/idroid/Android");
+        idroidAndroid.mkdirs();
+        chmod(idroidAndroid, 0755);
+        File topLink = new File(root, "Android");
+        if (!topLink.exists()) {
+            try {
+                Os.symlink("private/var/idroid/Android", topLink.getPath());
+            } catch (ErrnoException ignored) {
+            }
+        }
+        if (device == Device.MAC) {
+            File vol = new File(root, "Volumes/Android");
+            vol.mkdirs();
+            chmod(vol, 0755);
+            return;
+        }
+        File appGroups = new File(root, "private/var/mobile/Containers/Shared/AppGroup");
+        File[] groups = appGroups.listFiles();
+        if (groups == null) return;
+        for (File group : groups) {
+            if (!group.isDirectory()) continue;
+            File fps = new File(group, "File Provider Storage");
+            if (!fps.isDirectory()) continue;
+            File mountDir = new File(fps, "Android");
+            if (mountDir.mkdirs() || mountDir.isDirectory()) {
+                chmod(mountDir, 0755);
+            }
+        }
     }
 
     /**

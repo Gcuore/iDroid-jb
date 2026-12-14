@@ -100,9 +100,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * to iPadOS, for its own pinches, and takes them again. A phone's panel fills this screen
      * and a watch has its case: neither has this.
      */
+    static final String PAD_ZOOM = "ipad-zoom";
     private final ZoomButton zoomButton;  // iPad only
+    private boolean padZoomEnabled;       // main thread: whether the iPad panel zoom feature is enabled
     private static final float ZOOM_MOST = 4f, ZOOM_BUTTON_DP = 44f, ZOOM_BUTTON_MARGIN_DP = 14f;
-    private boolean zoomTakes = true;  // main thread: two fingers are the view's, not iPadOS's
+    private boolean zoomTakes = false;  // main thread: false lets 2-finger pinches reach iPadOS (e.g. GoodNotes) by default
     private float zoom = 1f;           // guarded by lock
     private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
     private boolean zooming;          // main thread: the gesture under way is the view's
@@ -264,10 +266,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
         } else {
+            if (!watch) setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
+            naturalScroll = true;
             defaultAspect = device.aspect;
         }
         readyAtLatest = watch ? WATCH_READY_MS : mac ? MAC_READY_MS : READY_AT_LATEST_MS;
         saverOn = saverOnNow();
+        padZoomEnabled = device.ipad() && isPadZoomEnabled(context);
         zoomButton = device.ipad() ? new ZoomButton(context) : null;
         getHolder().addCallback(this);
         textPaint.setColor(Color.LTGRAY);
@@ -409,8 +414,45 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
+    /** Default off on tablets (screen already large enough for iPadOS), on on phones. */
+    static boolean isPadZoomEnabled(Context context) {
+        boolean defaultOn = context.getResources().getConfiguration().smallestScreenWidthDp < 600;
+        return context.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PAD_ZOOM, defaultOn);
+    }
+
+    /** Re-reads the iPad panel zoom preference; when disabled, resets zoom and hides the button. */
+    void reloadPadZoomPref() {
+        if (zoomButton == null) return;
+        boolean enabled = isPadZoomEnabled(getContext());
+        if (enabled == padZoomEnabled) {
+            updateControls();
+            return;
+        }
+        padZoomEnabled = enabled;
+        if (!enabled) {
+            zoomTakes = false;
+            zooming = false;
+            boolean wasZoomed;
+            synchronized (lock) {
+                wasZoomed = zoom != 1f;
+                zoom = 1f;
+                zoomX = 0.5f;
+                zoomY = 0.5f;
+            }
+            if (wasZoomed && getWidth() > 0 && getHeight() > 0) {
+                layoutScreen(getWidth(), getHeight());
+                draw();
+            }
+        }
+        zoomButton.invalidate();
+        updateControls();
+    }
+
     private void updateControls() {
-        if (zoomButton != null) zoomButton.setVisibility(!failed && showsIos() ? VISIBLE : INVISIBLE);
+        if (zoomButton != null) {
+            if (!padZoomEnabled) zoomButton.setVisibility(GONE);
+            else zoomButton.setVisibility(!failed && showsIos() ? VISIBLE : INVISIBLE);
+        }
         if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
     }
 
@@ -876,9 +918,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
         ZoomButton(Context context) {
             super(context);
-            setVisibility(INVISIBLE);
-            setContentDescription(context.getString(R.string.pad_zoom_guest));
+            setVisibility(padZoomEnabled ? INVISIBLE : GONE);
+            setContentDescription(context.getString(zoomTakes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel));
             setOnClickListener(v -> {
+                if (!padZoomEnabled) return;
                 zoomTakes = !zoomTakes;
                 setContentDescription(context.getString(zoomTakes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel));
                 invalidate();
@@ -918,7 +961,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private boolean zoomTouch(MotionEvent e) {
         int action = e.getActionMasked();
-        if (!zoomTakes) return false;
+        if (!padZoomEnabled || !zoomTakes) return false;
         if (!zooming) {
             if (action != MotionEvent.ACTION_POINTER_DOWN || e.getPointerCount() != 2) return false;
             cancelTouches();  // the first finger's touch was iOS's until now: it ends there
@@ -1596,6 +1639,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float[] pt = new float[2];
         int q = mapToPanel(px, py, pt);
         float x = pt[0], y = pt[1];
+        InputDevice dev = e.getDevice();
+        if (dev != null) {
+            InputDevice.MotionRange pr = dev.getMotionRange(MotionEvent.AXIS_PRESSURE, e.getSource());
+            if (pr != null && pr.getRange() > 0f) {
+                pressure = (pressure - pr.getMin()) / pr.getRange();
+            }
+        }
         float clampedPressure = clamp01(pressure);
         // iOS UIKitCore computes UITouch.altitudeAngle = (PI/2) - IOHIDEventGetFloatValue(0xb000f),
         // so HID polar altitude is tilt from vertical in radians [0, PI/2] — matching Android AXIS_TILT.
@@ -1713,9 +1763,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return mask;
     }
 
-    /** Routes physical mouse and PC trackpad MotionEvents in macOS mode to host pointer/scroll packets. */
+    /** Routes physical mouse and trackpad MotionEvents to host pointer/scroll packets (macOS & iOS/iPadOS). */
     boolean handleMouseEvent(MotionEvent e, int viewW, int viewH) {
-        if (!mac || link == null || !isMouseEvent(e)) return false;
+        if (watch || link == null || !isMouseEvent(e)) return false;
         int action = e.getActionMasked();
         synchronized (lock) {
             if (splashStart != 0) {
@@ -1767,6 +1817,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         float x = e.getX(), y = e.getY();
         int buttons = mouseButtonMask(e);
+        if (!mac) {
+            // iOS / iPadOS backboardd expects relative pointer deltas (in logical points).
+            float density = Math.max(1f, getResources().getDisplayMetrics().density);
+            float dx = 0f, dy = 0f;
+            if (mouseHasLast && action != MotionEvent.ACTION_HOVER_ENTER) {
+                dx = (x - mouseLastX) / density;
+                dy = (y - mouseLastY) / density;
+            }
+            if (!mouseHasLast || dx != 0f || dy != 0f || buttons != mouseButtons) {
+                mouseLastX = x;
+                mouseLastY = y;
+                mouseHasLast = true;
+                mouseButtons = buttons;
+                link.pointer(timeOf(e), buttons, 0, dx, dy);
+            }
+            return true;
+        }
         float nx, ny;
         synchronized (lock) {
             if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
@@ -1792,6 +1859,28 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override
+    public boolean onCapturedPointerEvent(MotionEvent e) {
+        if (watch || link == null) return super.onCapturedPointerEvent(e);
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_SCROLL) {
+            float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
+            if (vy != 0f || hx != 0f) {
+                float sign = naturalScroll ? -1f : 1f;
+                link.wheel(vy * 3.0f * sign, -hx * 3.0f * sign);
+            }
+            return true;
+        }
+        int buttons = mouseButtonMask(e);
+        float dx = e.getX(), dy = e.getY();
+        if (dx != 0f || dy != 0f || buttons != mouseButtons) {
+            mouseButtons = buttons;
+            link.pointer(timeOf(e), buttons, 0, dx, dy);
+        }
+        return true;
+    }
+
+    @Override
     public boolean onGenericMotionEvent(MotionEvent e) {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_SCROLL
@@ -1807,7 +1896,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
+        if (!watch && handleMouseEvent(e, getWidth(), getHeight())) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came

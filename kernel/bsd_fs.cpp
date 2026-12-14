@@ -133,9 +133,7 @@ int fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
   if (n <= 0) return d::EBADF_;
   host_path[n] = 0;
-  size_t rl = strlen(path::root());
-  if (strncmp(host_path, path::root(), rl) == 0) strcpy(out, host_path[rl] ? host_path + rl : "/");
-  else strcpy(out, host_path);
+  if (!path::host_to_guest(host_path, out)) strcpy(out, host_path);
   return 0;
 }
 
@@ -892,6 +890,7 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
 }
 
 int32_t volume_dev(const char* host_path) {
+  if (path::is_android_storage_host_path(host_path)) return mount_of("/private/var").fsid;
   size_t rl = strlen(path::root());
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
   if (strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl]))

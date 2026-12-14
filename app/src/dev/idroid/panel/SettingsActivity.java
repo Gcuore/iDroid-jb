@@ -96,9 +96,9 @@ public final class SettingsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        if (resumedOnce && Device.current(this) == Device.MAC) {
-            if (page == Page.MAIN && desktopDetail != null) desktopDetail.setText(desktopSummary());
-            else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
+        if (resumedOnce) {
+            if (page == Page.MAIN && !isFinishing() && !isDestroyed()) render();
+            else if (Device.current(this) == Device.MAC && page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
         }
         resumedOnce = true;
     }
@@ -273,6 +273,27 @@ public final class SettingsActivity extends Activity {
                         }
                         button.post(this::render);
                     });
+            if (current.ipad()) {
+                android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+                boolean padZoomOn = PanelView.isPadZoomEnabled(this);
+                ui.switchRow(g, getString(R.string.settings_pad_zoom),
+                        getString(padZoomOn ? R.string.settings_pad_zoom_on : R.string.settings_pad_zoom_off),
+                        padZoomOn,
+                        (button, checked) -> {
+                            prefs.edit().putBoolean(PanelView.PAD_ZOOM, checked).apply();
+                            button.post(this::render);
+                        });
+            }
+        }
+        if (current != Device.WATCH) {
+            boolean storageGranted = hasAndroidStorageAccess();
+            row(g, getString(R.string.settings_android_storage),
+                    getString(storageGranted ? R.string.settings_android_storage_on : R.string.settings_android_storage_off),
+                    v -> openAndroidStorageSettings());
+            boolean interceptOn = KeyInterceptService.isEnabled(this);
+            row(g, getString(R.string.settings_key_intercept),
+                    getString(interceptOn ? R.string.settings_key_intercept_on : R.string.settings_key_intercept_off),
+                    v -> openAccessibilitySettings());
         }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -384,6 +405,40 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private boolean hasAndroidStorageAccess() {
+        if (Build.VERSION.SDK_INT >= 30) return android.os.Environment.isExternalStorageManager();
+        return checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void openAndroidStorageSettings() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        android.net.Uri.parse("package:" + getPackageName())));
+                return;
+            } catch (ActivityNotFoundException ignored) {
+            }
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                return;
+            } catch (ActivityNotFoundException ignored) {
+            }
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:" + getPackageName())));
+        } catch (ActivityNotFoundException ignored) {
+        }
+    }
+
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (ActivityNotFoundException ignored) {
+        }
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {

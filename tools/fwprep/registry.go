@@ -481,9 +481,17 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// and volume buttons, keys of the consumer page.
 	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
-	// Apple Pencil stylus and motion sensors (iPhone and iPad; a watch has neither here).
+	// Apple Pencil stylus, hardware keyboard/mouse, and motion sensors (iPhone and iPad).
 	if !watch {
 		services = append(services, stylusService(id))
+		services = append(services, hidService(id, "keyboard", "iDroid Keyboard", 0x01, 0x06, vDict{
+			{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
+			{"CountryCode", vNum(0)}, {"StandardType", vNum(0)},
+		}))
+		services = append(services, hidService(id, "pointer", "iDroid Mouse", 0x01, 0x02, vDict{
+			{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
+			{"PointerResolution", vNum(400 << 16)},
+		}))
 		services = append(services, motionServices(id)...)
 		services = append(services, ringerService(id))
 	}

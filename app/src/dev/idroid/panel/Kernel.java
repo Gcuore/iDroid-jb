@@ -153,6 +153,13 @@ final class Kernel {
             cmd.add("--panel-port");
             cmd.add(String.valueOf(port));
         }
+        if (device.ios() || device == Device.MAC) {
+            File ext = android.os.Environment.getExternalStorageDirectory();
+            if (ext != null && ext.isDirectory()) {
+                cmd.add("--android-storage");
+                cmd.add(ext.getPath());
+            }
+        }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
