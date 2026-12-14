@@ -86,10 +86,10 @@ final class IosKeyboard {
             if (down && e.getRepeatCount() == 0) {
                 boolean ctrlAlreadyHeld = pressedUsages.contains(MacKeyMap.HID_LCTRL)
                         || pressedUsages.contains(MacKeyMap.HID_RCTRL);
-                if (!ctrlAlreadyHeld) link.keyboard(MacKeyMap.HID_LCTRL, true);
-                link.keyboard(MacKeyMap.HID_SPACE, true);
-                link.keyboard(MacKeyMap.HID_SPACE, false);
-                if (!ctrlAlreadyHeld) link.keyboard(MacKeyMap.HID_LCTRL, false);
+                if (!ctrlAlreadyHeld) link.hidKey(0x07, MacKeyMap.HID_LCTRL, true);
+                link.hidKey(0x07, MacKeyMap.HID_SPACE, true);
+                link.hidKey(0x07, MacKeyMap.HID_SPACE, false);
+                if (!ctrlAlreadyHeld) link.hidKey(0x07, MacKeyMap.HID_LCTRL, false);
             }
             return true;
         }
@@ -101,11 +101,11 @@ final class IosKeyboard {
             if (e.getRepeatCount() > 0 && MacKeyMap.isModifier(usage)) return true;
             if (e.getRepeatCount() == 0) {
                 pressedUsages.add(usage);
-                link.keyboard(usage, true);
+                link.hidKey(0x07, usage, true);
             }
         } else {
             pressedUsages.remove(usage);
-            link.keyboard(usage, false);
+            link.hidKey(0x07, usage, false);
         }
         return true;
     }
@@ -125,7 +125,7 @@ final class IosKeyboard {
             return;
         }
         for (int usage : pressedUsages) {
-            link.keyboard(usage, false);
+            link.hidKey(0x07, usage, false);
         }
         pressedUsages.clear();
     }
