@@ -1883,6 +1883,12 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   }
 }
 
+static bool is_core_ui_proc(const char* path) {
+  return path && (strstr(path, "/SpringBoard") || strstr(path, "/backboardd") ||
+                  strstr(path, "/Preferences.app/") || strstr(path, "/Files.app/") ||
+                  strstr(path, "/Sileo.app/"));
+}
+
 // kill(pid, signum, posix)
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
@@ -1896,6 +1902,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     // Deliver individually to live guest host_pids in the group so host processes are never hit.
     int32_t target_gpgid = (gpid == 0) ? self().pgid : -gpid;
     pid_t targets[kMaxProcs];
+    int32_t target_gpids[kMaxProcs];
+    char target_paths[kMaxProcs][256];
     int ntargets = 0;
     {
       shm::Hold h(g->lock);
@@ -1908,11 +1916,27 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
         if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
             !guest_signal_is_caught(static_cast<int>(a[1])))
           continue;
-        targets[ntargets++] = p.host_pid;
+        targets[ntargets] = p.host_pid;
+        target_gpids[ntargets] = p.pid;
+        if (sig == SIGKILL) {
+          snprintf(target_paths[ntargets], sizeof target_paths[ntargets], "%s", p.path);
+        }
+        ++ntargets;
       }
     }
     if (ntargets == 0) return trap::Sys::fail(d::ESRCH_);
     if (sig == 0) return trap::Sys::ok();
+    if (sig == SIGKILL) {
+      bool self_hit = false;
+      for (int i = 0; i < ntargets; ++i) {
+        if (is_core_ui_proc(target_paths[i])) {
+          logf("ikernel: kill(SIGKILL pgid=%d): pid %d (%s) -> pid %d (%s, host %d)",
+               target_gpgid, self().pid, self().path, target_gpids[i], target_paths[i], targets[i]);
+          if (target_gpids[i] == self().pid) self_hit = true;
+        }
+      }
+      if (self_hit) log_guest_frames(c.x()[29]);
+    }
     int sent = 0;
     int last_err = 0;
     for (int i = 0; i < ntargets; ++i) {
@@ -1931,12 +1955,14 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     hpid = p->host_pid;
     snprintf(target_path, sizeof target_path, "%s", p->path);
   }
-  if (sig == SIGKILL && gpid != self().pid &&
-      (strstr(target_path, "/SpringBoard") || strstr(target_path, "/backboardd") ||
-       strstr(target_path, "/Preferences.app/") || strstr(target_path, "/Files.app/") ||
-       strstr(target_path, "/Sileo.app/"))) {
-    logf("ikernel: kill(SIGKILL): pid %d (%s) -> pid %d (%s, host %d)",
-         self().pid, self().path, gpid, target_path, hpid);
+  if (sig == SIGKILL && is_core_ui_proc(target_path)) {
+    if (gpid == self().pid) {
+      logf("ikernel: kill(SIGKILL self): pid %d (%s, host %d)", self().pid, self().path, hpid);
+      log_guest_frames(c.x()[29]);
+    } else {
+      logf("ikernel: kill(SIGKILL): pid %d (%s) -> pid %d (%s, host %d)",
+           self().pid, self().path, gpid, target_path, hpid);
+    }
   }
   if (sig == 0) return trap::Sys::ok();
   if (sig == SIGCONT) {

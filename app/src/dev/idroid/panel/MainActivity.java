@@ -354,8 +354,18 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        if (mac && e.getKeyCode() == KeyEvent.KEYCODE_BACK
-                && (e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
+        if (!watch && e.getKeyCode() == KeyEvent.KEYCODE_BACK
+                && (e.isFromSource(InputDevice.SOURCE_MOUSE)
+                    || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+                    || e.isFromSource(InputDevice.SOURCE_TOUCHPAD))) {
+            return true;
+        }
+        // Long-pressing Escape while mouse pointer is captured releases capture back to Android.
+        if (!mac && !watch && panel != null && panel.hasPointerCapture()
+                && e.getKeyCode() == KeyEvent.KEYCODE_ESCAPE
+                && e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() >= 8) {
+            iosKeyboard.releaseAll();
+            panel.releaseMouseCapture(true);
             return true;
         }
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
@@ -604,7 +614,10 @@ public final class MainActivity extends Activity {
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
-        if (!mac && !watch && panel != null) panel.reloadPadZoomPref();
+        if (!mac && !watch && panel != null) {
+            panel.reloadPadZoomPref();
+            panel.reloadPointerCapturePref();
+        }
         if (mac && macControls != null) {
             macControls.reloadPrefs();
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
@@ -675,6 +688,7 @@ public final class MainActivity extends Activity {
             applyImmersiveMode();
         } else {
             iosKeyboard.releaseAll();
+            if (panel != null) panel.releaseMouseCapture(false);
             if (macControls != null) scheduleModifierRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }

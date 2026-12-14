@@ -2654,6 +2654,7 @@ struct ButtonReports {
 };
 ButtonReports* g_buttons;
 pid_t g_button_reader;
+pid_t g_orient_reader;
 
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -2872,13 +2873,15 @@ int32_t submit_button(ButtonReport report) {
   return 0;
 }
 
-void* resync_orientation_after_respring(void* arg) {
-  const uint32_t gen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
-  auto send_orient = [](uint32_t o) {
+void* deliver_orientation_resync(void*) {
+  uint32_t last_resync = g_buttons->orient_resync.load(std::memory_order_acquire);
+  auto send_orient = [](uint32_t o) -> bool {
     std::lock_guard<std::mutex> hold(g_hid_lock);
     if (auto* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation)) {
       orientation_from_host(*d, o, 0);
+      return true;
     }
+    return false;
   };
   auto target_orient = []() -> uint32_t {
     if (!g_buttons) return 0;
@@ -2890,41 +2893,50 @@ void* resync_orientation_after_respring(void* arg) {
     if (cur >= 2 && cur <= 4) return cur;
     return 0;
   };
-  auto pulse = [&]() -> bool {
-    if (!g_buttons || g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return false;
-    uint32_t target = target_orient();
-    if (!target) return true;
-    send_orient(1);
-    usleep(150000);
-    if (!g_buttons || g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return false;
-    target = target_orient();
-    if (target) send_orient(target);
-    return true;
-  };
-  // Pulse twice (at 2.0s and 4.5s after SpringBoard exec) with a full 1 -> 150ms -> landscape
-  // transition pair each time: iPadOS SpringBoard + tweak init takes >3s, and sending a bare
-  // landscape event on the second pass would be deduplicated by backboardd.
-  usleep(2000000);
-  if (!pulse()) return nullptr;
-  usleep(2500000);
-  (void)pulse();
-  return nullptr;
+  for (;;) {
+    const uint32_t cur_resync = g_buttons->orient_resync.load(std::memory_order_acquire);
+    if (cur_resync == last_resync) {
+      shm::wait(&g_buttons->orient_resync, last_resync, -1);
+      continue;
+    }
+    last_resync = cur_resync;
+    // Pulse twice (at 2.0s and 4.5s after SpringBoard exec) with a full 1 -> 200ms -> landscape
+    // transition pair each time: iPadOS SpringBoard + tweak init takes >3s, and sending a bare
+    // landscape event on the second pass would be deduplicated by locationd/backboardd.
+    // Waiting via shm::wait cancels an in-flight schedule immediately if another respring fires.
+    static constexpr int64_t kDelaysNs[] = {2000000000LL, 2500000000LL};
+    for (int pass = 0; pass < 2; ++pass) {
+      shm::wait(&g_buttons->orient_resync, cur_resync, kDelaysNs[pass]);
+      if (g_buttons->orient_resync.load(std::memory_order_acquire) != cur_resync) break;
+      uint32_t disp = g_buttons->display_orientation.load(std::memory_order_acquire);
+      uint32_t raw = g_buttons->orientation.load(std::memory_order_acquire);
+      uint32_t target = target_orient();
+      if (!target) {
+        logf("ikernel: resync_orientation (%s pid %d): gen=%u pass=%d skip (disp=%u cur=%u)",
+             proc::self().path, proc::self().pid, cur_resync, pass + 1, disp, raw);
+        continue;
+      }
+      bool sent1 = send_orient(1);
+      if (!sent1) {
+        logf("ikernel: resync_orientation (%s pid %d): gen=%u pass=%d target=%u hid=0",
+             proc::self().path, proc::self().pid, cur_resync, pass + 1, target);
+        continue;
+      }
+      shm::wait(&g_buttons->orient_resync, cur_resync, 200000000LL);
+      if (g_buttons->orient_resync.load(std::memory_order_acquire) != cur_resync) break;
+      target = target_orient();
+      bool sent2 = target ? send_orient(target) : false;
+      logf("ikernel: resync_orientation (%s pid %d): gen=%u pass=%d target=%u disp=%u cur=%u hid=%d",
+           proc::self().path, proc::self().pid, cur_resync, pass + 1, target, disp, raw,
+           sent2 ? 1 : 0);
+    }
+  }
 }
 
 void* deliver_buttons(void*) {
-  uint32_t last_resync = g_buttons->orient_resync.load(std::memory_order_acquire);
   for (;;) {
     ButtonReport report;
     const uint32_t seen = g_buttons->changed.load();
-    const uint32_t cur_resync = g_buttons->orient_resync.load(std::memory_order_acquire);
-    if (cur_resync != last_resync) {
-      last_resync = cur_resync;
-      pthread_t t;
-      if (pthread_create(&t, nullptr, resync_orientation_after_respring,
-                         reinterpret_cast<void*>(static_cast<uintptr_t>(cur_resync))) == 0) {
-        pthread_detach(t);
-      }
-    }
     bool have;
     {
       shm::Hold hold(g_buttons->lock);
@@ -3030,8 +3042,8 @@ void init_input() {
 void note_springboard_exec() {
   if (!g_buttons) return;
   if (g_buttons->sb_boots.fetch_add(1, std::memory_order_acq_rel) >= 1) {
-    g_buttons->orient_resync.fetch_add(1, std::memory_order_release);
-    shm::wake_all(&g_buttons->changed);
+    // shm::wake_all atomically increments orient_resync and wakes all waiting orientation owners.
+    shm::wake_all(&g_buttons->orient_resync);
   }
 }
 
@@ -3523,6 +3535,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             g_button_reader = getpid();
           }
         }
+        if (h->usage_page == kUsagePageSensor && h->usage == kUsageDeviceOrientation &&
+            g_orient_reader != getpid()) {
+          pthread_t orient_reader;
+          if (create_host_thread(&orient_reader, nullptr, deliver_orientation_resync, nullptr) == 0) {
+            pthread_detach(orient_reader);
+            g_orient_reader = getpid();
+          }
+        }
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
@@ -3869,6 +3889,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             oq.e.type = 10;  // kIOHIDEventTypeOrientation
             oq.e.orientation_type = 1;
             uint32_t cur_orient = g_buttons ? g_buttons->orientation.load(std::memory_order_acquire) : 1;
+            if ((cur_orient == 5 || cur_orient == 6) && g_buttons) {
+              uint32_t disp = g_buttons->display_orientation.load(std::memory_order_acquire);
+              if (disp >= 2 && disp <= 4) cur_orient = disp;
+            }
             if (cur_orient < 1 || cur_orient > 6) cur_orient = 1;
             oq.e.usage = 100 + cur_orient;
             if (ool_addr && ool_out) {

@@ -284,6 +284,17 @@ public final class SettingsActivity extends Activity {
                             button.post(this::render);
                         });
             }
+            {
+                android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+                boolean captureOn = PanelView.isPointerCaptureEnabled(this);
+                ui.switchRow(g, getString(R.string.settings_pointer_capture),
+                        getString(captureOn ? R.string.settings_pointer_capture_on : R.string.settings_pointer_capture_off),
+                        captureOn,
+                        (button, checked) -> {
+                            prefs.edit().putBoolean(PanelView.POINTER_CAPTURE, checked).apply();
+                            button.post(this::render);
+                        });
+            }
         }
         if (current != Device.WATCH) {
             boolean storageGranted = hasAndroidStorageAccess();

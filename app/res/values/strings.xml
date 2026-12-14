@@ -199,6 +199,9 @@
     <string name="settings_pad_zoom">iPad screen zoom button</string>
     <string name="settings_pad_zoom_on">Shown in the bottom-left corner; tap it to zoom the iPad panel</string>
     <string name="settings_pad_zoom_off">Hidden; two-finger pinch gestures always go directly to iPadOS</string>
+    <string name="settings_pointer_capture">Mouse pointer capture</string>
+    <string name="settings_pointer_capture_on">Captures physical mice inside iOS/iPadOS to prevent edge clamping (release with finger touch or long-press Esc)</string>
+    <string name="settings_pointer_capture_off">Disabled; uses Android’s standard pointer events</string>
     <string name="settings_android_storage">Android shared storage</string>
     <string name="settings_android_storage_on">Granted (/storage/emulated/0 is mounted in the Files app as “Android”)</string>
     <string name="settings_android_storage_off">Tap to grant All Files Access so iOS Files can browse /storage/emulated/0</string>

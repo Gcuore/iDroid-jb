@@ -199,6 +199,9 @@
     <string name="settings_pad_zoom">iPad 画面拡大ボタン</string>
     <string name="settings_pad_zoom_on">左下に拡大切替ボタンを表示します（ピンチ操作はデフォルトで iPadOS 側へ届きます）</string>
     <string name="settings_pad_zoom_off">ボタンを非表示にし、画面拡大機能を完全にオフにします</string>
+    <string name="settings_pointer_capture">マウスポインタをキャプチャ</string>
+    <string name="settings_pointer_capture_on">物理マウス操作時にポインタを捕捉し、画面端の張り付きやジェスチャ競合を防ぎます（指タッチまたは Esc 長押しで解除）</string>
+    <string name="settings_pointer_capture_off">無効（Android 標準のポインタイベントを使用）</string>
     <string name="settings_android_storage">Android 共有ストレージ連携</string>
     <string name="settings_android_storage_on">許可済み（純正ファイルアプリの「Android」から /storage/emulated/0 を参照できます）</string>
     <string name="settings_android_storage_off">タップして全ファイルアクセスを許可すると、iOS のファイルアプリから /storage/emulated/0 を参照できます</string>

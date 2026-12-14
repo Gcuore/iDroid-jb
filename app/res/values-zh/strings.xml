@@ -197,6 +197,9 @@
     <string name="settings_pad_zoom">iPad 屏幕缩放按钮</string>
     <string name="settings_pad_zoom_on">在左下角显示缩放切换按钮（双指手势默认直接交给 iPadOS）</string>
     <string name="settings_pad_zoom_off">隐藏按钮并完全关闭屏幕缩放功能</string>
+    <string name="settings_pointer_capture">捕获鼠标指针</string>
+    <string name="settings_pointer_capture_on">使用实体鼠标时捕获指针，避免卡在屏幕边缘或被系统手势拦截（手指触摸或长按 Esc 解除）</string>
+    <string name="settings_pointer_capture_off">已关闭（使用 Android 默认指针事件）</string>
     <string name="settings_android_storage">安卓共享存储访问</string>
     <string name="settings_android_storage_on">已授权（在 iOS“文件”应用中以“Android”显示 /storage/emulated/0）</string>
     <string name="settings_android_storage_off">点击授予所有文件访问权限，使 iOS“文件”应用可访问 /storage/emulated/0</string>
