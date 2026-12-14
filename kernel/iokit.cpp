@@ -513,6 +513,8 @@ int add_node(const Value& v, int parent) {
   return idx;
 }
 
+bool conforms(const Node& n, const std::string& cls);
+
 void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
@@ -751,7 +753,6 @@ void add_virtual_services() {
   publish(std::move(n));
 }
 
-bool conforms(const Node& n, const std::string& cls);
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
 // for it before it publishes State:/Plugin/InterfaceNamer; without it, only after its
 // stack timeout (300 s), and SCNetworkInterfaceCopyAll (Settings, ...) waits that long for
