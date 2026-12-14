@@ -298,10 +298,6 @@
     <string name="running_title">iOS を実行中</string>
     <string name="running_text">通知やタイマーが動作し続けるよう、バックグラウンドで実行を維持しています。</string>
 
-    <string name="settings_tweaks">Tweak 注入</string>
-    <string name="settings_tweaks_on">有効（次回のリスプリングまたは再起動から ElleKit / Sileo の Tweak を読み込みます）</string>
-    <string name="settings_tweaks_off">安全性と安定性のためデフォルトでは無効です</string>
-
     <string name="running_notification_channel">iDroid の起動状態</string>
     <string name="running_notification_text">起動中です</string>
     <string name="running_notification_stop">停止</string>
