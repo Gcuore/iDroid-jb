@@ -2875,6 +2875,9 @@ int32_t submit_button(ButtonReport report) {
 
 void* deliver_orientation_resync(void*) {
   uint32_t last_resync = g_buttons->orient_resync.load(std::memory_order_acquire);
+  const int32_t gpid = proc::self_pid();
+  char proc_path[256] = "?";
+  proc::path_of(gpid, proc_path, sizeof proc_path);
   auto send_orient = [](uint32_t o) -> bool {
     std::lock_guard<std::mutex> hold(g_hid_lock);
     if (auto* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation)) {
@@ -2913,13 +2916,13 @@ void* deliver_orientation_resync(void*) {
       uint32_t target = target_orient();
       if (!target) {
         logf("ikernel: resync_orientation (%s pid %d): gen=%u pass=%d skip (disp=%u cur=%u)",
-             proc::self().path, proc::self().pid, cur_resync, pass + 1, disp, raw);
+             proc_path, gpid, cur_resync, pass + 1, disp, raw);
         continue;
       }
       bool sent1 = send_orient(1);
       if (!sent1) {
         logf("ikernel: resync_orientation (%s pid %d): gen=%u pass=%d target=%u hid=0",
-             proc::self().path, proc::self().pid, cur_resync, pass + 1, target);
+             proc_path, gpid, cur_resync, pass + 1, target);
         continue;
       }
       shm::wait(&g_buttons->orient_resync, cur_resync, 200000000LL);
@@ -2927,8 +2930,7 @@ void* deliver_orientation_resync(void*) {
       target = target_orient();
       bool sent2 = target ? send_orient(target) : false;
       logf("ikernel: resync_orientation (%s pid %d): gen=%u pass=%d target=%u disp=%u cur=%u hid=%d",
-           proc::self().path, proc::self().pid, cur_resync, pass + 1, target, disp, raw,
-           sent2 ? 1 : 0);
+           proc_path, gpid, cur_resync, pass + 1, target, disp, raw, sent2 ? 1 : 0);
     }
   }
 }
