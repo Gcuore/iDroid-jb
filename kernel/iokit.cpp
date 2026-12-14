@@ -2634,6 +2634,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
   for (uint32_t i = 0; i < n; ++i) {
     q.children[i].h = q.h;
     q.children[i].h.options = kHidOptAbsolute;
+    q.children[i].h.event_count = 1;
   }
   hid_enqueue(d, &q, sizeof q.h + sizeof q.e + n * sizeof(Child));
 }
