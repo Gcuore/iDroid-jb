@@ -1116,35 +1116,23 @@ void clamp_backlight_edr() {
   };
   uint32_t user_max = 0;
   for (auto& n : g_nodes) {
-    if (n.name == "core-brightness") {
-      auto& d = n.props.dict;
-      d.erase(std::remove_if(d.begin(), d.end(), [](const auto& kv) {
-        return kv.first == "syncdbv-supported";
-      }), d.end());
-      continue;
-    }
     if (n.name != "backlight") continue;
     for (auto& [key, v] : n.props.dict) {
       uint32_t cur = 0;
       if (key == "user-accessible-max-nits" && read_u32(v, &cur) && cur > 0) user_max = cur;
     }
-    if (user_max == 0) user_max = 500u << 16;
     for (auto& [key, v] : n.props.dict) {
       uint32_t cur = 0;
       if ((key == "EDRPotentialHeadroom" || key == "EDRReferenceHeadroom") && read_u32(v, &cur) && cur > 0x10000u)
         write_u32(v, 0x10000u);
-      else if ((key == "LmaxProduct" || key == "max-nit-value" || key == "aab-constraint-lmax") &&
-               read_u32(v, &cur) && cur > user_max)
+      else if (key == "LmaxProduct" && user_max > 0 && read_u32(v, &cur) && cur > user_max)
         write_u32(v, user_max);
-      else if ((key == "LmidProduct" || key == "override-boot-brightness-nits") &&
-               read_u32(v, &cur) && cur < user_max)
+      else if (key == "LmidProduct" && user_max > 0 && read_u32(v, &cur) && cur < user_max)
         write_u32(v, user_max);
     }
     auto& d = n.props.dict;
     d.erase(std::remove_if(d.begin(), d.end(), [](const auto& kv) {
-      return kv.first == "has-2dbl" || kv.first == "supports-edm" ||
-             kv.first == "dcp-brightness-node" || kv.first == "use-trinity" ||
-             kv.first == "backlight-marketing-table";
+      return kv.first == "has-2dbl" || kv.first == "supports-edm" || kv.first == "dcp-brightness-node";
     }), d.end());
   }
   // Detach mini-LED 2D local-dimming backlight child nodes (twodbl) so CoreBrightness / libEDR
