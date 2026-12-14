@@ -100,7 +100,7 @@ index 0b5a85838ca541b9e77b9b4c279f003c10398933..509dc6daf25e98f43ebae93a15961472
  - (id<MTLLogContainer>)logs
  {
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
-index b0b160bf4812227b19412cf631f9ed5df3987f86..d7561610c57a4f95d314684f82744fb1c618383a 100644
+index 8ce13030eb29cf44b9f30b0afeb98a812baf6f0b..d9f79047052953de703fec9ec6bc053640e2a7af 100644
 --- a/guest/bundle/src/RgfxTexture.mm
 +++ b/guest/bundle/src/RgfxTexture.mm
 @@ -7,6 +7,7 @@
