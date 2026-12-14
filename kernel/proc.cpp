@@ -500,6 +500,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     const bool tweaks_opt_in = g_tweaks_enabled || host_exists("/private/var/idroid/tweaks-enabled");
     const bool is_springboard =
         strcmp(path_buf, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
+    if (is_springboard) iokit::note_springboard_exec();
     const bool safe_mode_active =
         tweaks_opt_in && g && g->sb_tweak_crashes.load(std::memory_order_acquire) >= 2;
     if (tweaks_opt_in && is_springboard && g) {

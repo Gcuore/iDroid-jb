@@ -87,22 +87,6 @@ bool match_android_mount(const char* guest, const char** rest_out) {
   return false;
 }
 
-bool to_host(const char* guest, char* host) {
-  const char* rest = nullptr;
-  if (match_android_mount(guest, &rest)) {
-    size_t rlen = strlen(rest);
-    if (g_android_storage_len + rlen + 1 > kMax) return false;
-    memcpy(host, g_android_storage, g_android_storage_len);
-    memcpy(host + g_android_storage_len, rest, rlen + 1);
-    return true;
-  }
-  size_t n = strlen(guest);
-  if (g_root_len + n + 1 > kMax) return false;
-  memcpy(host, g_root, g_root_len);
-  memcpy(host + g_root_len, guest, n + 1);
-  return true;
-}
-
 constexpr size_t kSysCacheSlots = 1024;
 struct alignas(64) SysCacheSlot {
   std::atomic_flag busy{};
@@ -223,6 +207,27 @@ bool is_android_storage_host_path(const char* host_path) {
   if (!g_android_storage_len || !host_path) return false;
   return strncmp(host_path, g_android_storage, g_android_storage_len) == 0 &&
          (host_path[g_android_storage_len] == 0 || host_path[g_android_storage_len] == '/');
+}
+
+bool is_android_mount(const char* guest) {
+  const char* rest = nullptr;
+  return match_android_mount(guest, &rest) && rest[0] == 0;
+}
+
+bool to_host(const char* guest, char* host) {
+  const char* rest = nullptr;
+  if (match_android_mount(guest, &rest)) {
+    size_t rlen = strlen(rest);
+    if (g_android_storage_len + rlen + 1 > kMax) return false;
+    memcpy(host, g_android_storage, g_android_storage_len);
+    memcpy(host + g_android_storage_len, rest, rlen + 1);
+    return true;
+  }
+  size_t n = strlen(guest);
+  if (g_root_len + n + 1 > kMax) return false;
+  memcpy(host, g_root, g_root_len);
+  memcpy(host + g_root_len, guest, n + 1);
+  return true;
 }
 
 bool host_to_guest(const char* host_path, char* guest_out) {

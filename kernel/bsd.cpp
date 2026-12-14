@@ -699,18 +699,30 @@ Sys do_getdirentries64(const uint64_t* a) {
   // without it there is nothing to put a listed entry under, and no table to fill.
   char dir[path::kMax];
   if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
-    const uint8_t* block = gp<const uint8_t>(a[1]);
+    uint8_t* block = gp<uint8_t>(a[1]);
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
     size_t at = 0;
     bsd_fd::Listed e;
-    while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
+    while (true) {
+      size_t rec_off = at;
+      if (!bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) break;
       // "." and ".." are the folder itself and its parent, not entries of it: a path built
       // from one names a folder other than the one the id is kept under.
       if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
       char g[path::kMax];
       int k = snprintf(g, sizeof g, "%s/%.*s", strcmp(dir, "/") ? dir : "", static_cast<int>(e.namlen),
                        e.name);
-      if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, e.ino, g);
+      if (k > 0 && k < static_cast<int>(sizeof g)) {
+        if (path::is_android_mount(g)) {
+          struct stat ast{};
+          if (lstat(path::android_storage(), &ast) == 0) {
+            uint64_t real_ino = static_cast<uint64_t>(ast.st_ino);
+            memcpy(block + rec_off, &real_ino, 8);
+            e.ino = real_ino;
+          }
+        }
+        note_inode_path(fsid, e.ino, g);
+      }
     }
   }
   return Sys::ok(static_cast<uint64_t>(n));

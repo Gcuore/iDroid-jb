@@ -13,13 +13,16 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 static NSString *const kConfPath = @"/private/var/idroid/anisette.conf";
 static NSString *const kStatePath = @"/private/var/idroid/anisette-state.json";
 static NSString *const kMetaPath = @"/private/var/idroid/anisette-meta.json";
+static NSString *const kLivePath = @"/private/var/idroid/anisette-live.json";
 static NSString *const kSmbiosPath = @"/private/var/idroid/smbios.conf";
 static NSString *const kLogPath = @"/private/var/idroid/anisette.log";
 static NSString *const kDefaultServerURL = @"https://ani.sidestore.io";
@@ -315,6 +318,61 @@ static NSDictionary<NSString *, NSString *> *loadPublicMeta(void) {
   gCachedMetaMtime = st.st_mtime;
   [gLock unlock];
   return frozen;
+}
+
+static void writeLiveHeaders(NSDictionary<NSString *, NSString *> *hdrs) {
+  if (!hdrs) return;
+  NSMutableDictionary *live = [NSMutableDictionary dictionary];
+  for (NSString *k in @[
+         @"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+         @"X-Mme-Device-Id", @"X-MMe-Client-Info", @"User-Agent"
+       ]) {
+    if ([hdrs[k] isKindOfClass:[NSString class]] && hdrs[k].length > 0) {
+      live[k] = hdrs[k];
+    }
+  }
+  live[@"ts"] = @((long long)[[NSDate date] timeIntervalSince1970]);
+  NSData *d = [NSJSONSerialization dataWithJSONObject:live options:0 error:nil];
+  if (d) {
+    [d writeToFile:kLivePath atomically:YES];
+    chmod(kLivePath.UTF8String, 0644);
+  }
+}
+
+static NSDictionary<NSString *, NSString *> *loadFreshLiveHeaders(BOOL allowRefresh) {
+  NSDictionary<NSString *, NSString *> *(^readIfFresh)(void) = ^NSDictionary<NSString *, NSString *> *(void) {
+    NSData *d = [NSData dataWithContentsOfFile:kLivePath];
+    if (!d) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *dict = (NSDictionary *)obj;
+    long long ts = [dict[@"ts"] respondsToSelector:@selector(longLongValue)]
+                       ? [dict[@"ts"] longLongValue]
+                       : 0;
+    long long now = (long long)[[NSDate date] timeIntervalSince1970];
+    if (ts == 0 || llabs(now - ts) > 25) return nil;
+    NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+    [dict enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+      if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
+        out[k] = v;
+      }
+    }];
+    return out[@"X-Apple-I-MD"].length && out[@"X-Apple-I-MD-M"].length ? out : nil;
+  };
+  NSDictionary<NSString *, NSString *> *fresh = readIfFresh();
+  if (fresh || !allowRefresh) return fresh;
+  // Trigger akd via AuthKit's public XPC client to mint a fresh live header tuple.
+  Class ctrlCls = NSClassFromString(@"AKAnisetteProvisioningController");
+  if (ctrlCls) {
+    id ctrl = [[ctrlCls alloc] init];
+    SEL sel = NSSelectorFromString(@"anisetteDataWithError:");
+    if (ctrl && [ctrl respondsToSelector:sel]) {
+      NSError *err = nil;
+      (void)((id (*)(id, SEL, NSError **))objc_msgSend)(ctrl, sel, &err);
+      fresh = readIfFresh();
+    }
+  }
+  return fresh;
 }
 
 static void savePersistedV3State(NSDictionary *state) {
@@ -613,6 +671,7 @@ static NSDictionary<NSString *, NSString *> *fetchAnisetteHeaders(BOOL forceFres
     gCachedHeaders = [hdrs copy];
     gCachedAt = [NSDate timeIntervalSinceReferenceDate];
     [gLock unlock];
+    writeLiveHeaders(hdrs);
     alog(@"fetched Anisette OK rinfo=%@ dev=%@", hdrs[@"X-Apple-I-MD-RINFO"], hdrs[@"X-Mme-Device-Id"]);
   } else {
     alog(@"failed to fetch Anisette from %@", gServerURL);
@@ -873,11 +932,32 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
     devID = meta[@"device_id"];
     ci = meta[@"client_info"];
     ua = meta[@"user_agent"];
+    // Client processes (Preferences/AppleAccount/AppStore/iTunes) calling setup.icloud.com
+    // or auth endpoints without Anisette headers (e.g. POST /setup/signin/v2/login) need the
+    // live OTP tuple minted by akd so Apple does not reject the request with HTTP 400/401.
+    NSString *host = mreq.URL.host.lowercaseString ?: @"";
+    NSString *path = mreq.URL.path ?: @"";
+    BOOL needLiveMD = !hasAnisette &&
+                      ([host containsString:@"setup.icloud.com"] ||
+                       [host containsString:@"auth.itunes.apple.com"] ||
+                       [host containsString:@"buy.itunes.apple.com"] ||
+                       [path containsString:@"/setup/signin/"] ||
+                       [path containsString:@"/setup/account/"]);
+    if (needLiveMD) {
+      NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES);
+      if (live) {
+        md = live[@"X-Apple-I-MD"];
+        mdm = live[@"X-Apple-I-MD-M"];
+        if (live[@"X-Apple-I-MD-RINFO"].length) rinfo = live[@"X-Apple-I-MD-RINFO"];
+        if (live[@"X-Apple-I-MD-LU"].length) lu = live[@"X-Apple-I-MD-LU"];
+        if (live[@"X-Mme-Device-Id"].length) devID = live[@"X-Mme-Device-Id"];
+      }
+    }
   }
 
   if (md) [mreq setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
   if (mdm) [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-I-MD-M"];
-  if (rinfo && (gIsProvider || hasAnisette || headerValueCI(reqHdrs, @"X-Apple-I-MD-RINFO"))) {
+  if (rinfo && (gIsProvider || hasAnisette || md != nil || headerValueCI(reqHdrs, @"X-Apple-I-MD-RINFO"))) {
     [mreq setValue:rinfo forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
   }
   if (!headerValueCI(reqHdrs, @"X-Apple-I-MD-LU") && lu) {
@@ -886,15 +966,17 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
   if (devID && (gIsProvider || hasAnisette || isAuth || origDev)) {
     [mreq setValue:devID forHTTPHeaderField:@"X-Mme-Device-Id"];
   }
-  if (gIsProvider || hasAnisette) {
+  if (gIsProvider || hasAnisette || md != nil) {
     [mreq setValue:freshTime forHTTPHeaderField:@"X-Apple-I-Client-Time"];
   }
   // Apple's GrandSlam (GsService2, fetchAuthMode, /auth/verify/trusteddevice) and
-  // idmsa/setup endpoints reject iPad/iPhone X-MMe-Client-Info paired with Mac-provisioned
-  // Anisette (ec=-22410 / verification failure). Align X-MMe-Client-Info and User-Agent.
-  if (isAuth || hasAnisette) {
+  // idmsa endpoints reject iPad/iPhone X-MMe-Client-Info paired with Mac-provisioned
+  // Anisette (ec=-22410 / verification failure). Preserve the native iOS/AppleAccount
+  // X-MMe-Client-Info on setup.icloud.com (/setup/signin/v2/login requires modern iOS
+  // client info rather than macOS 10.12.6).
+  NSString *host = mreq.URL.host.lowercaseString ?: @"";
+  if ((isAuth || hasAnisette) && ![host containsString:@"setup.icloud.com"]) {
     if (ci) [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
-    NSString *host = mreq.URL.host.lowercaseString ?: @"";
     if (ua && ([host containsString:@"gsa.apple.com"] || [host containsString:@"idmsa.apple.com"])) {
       [mreq setValue:ua forHTTPHeaderField:@"User-Agent"];
     }
@@ -941,10 +1023,17 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
 
   if (isGSATrackedURL(mreq.URL)) {
     NSDictionary<NSString *, NSString *> *ah = mreq.allHTTPHeaderFields;
-    alog(@"GSA REQ %@ %@ rinfo=%@ dev=%@ origDev=%@ hasMD=%d ci=%@ cpd=[%@]",
+    NSString *extra = @"";
+    if ([host containsString:@"setup.icloud.com"]) {
+      NSArray *hkeys = [[ah allKeys] sortedArrayUsingSelector:@selector(compare:)];
+      extra = [NSString stringWithFormat:@" hdrKeys=[%@] bodyLen=%lu",
+                                         [hkeys componentsJoinedByString:@","],
+                                         (unsigned long)mreq.HTTPBody.length];
+    }
+    alog(@"GSA REQ %@ %@ rinfo=%@ dev=%@ origDev=%@ hasMD=%d ci=%@ cpd=[%@]%@",
          mreq.HTTPMethod ?: @"GET", safeURLString(mreq.URL),
          headerValueCI(ah, @"X-Apple-I-MD-RINFO"), headerValueCI(ah, @"X-Mme-Device-Id"), origDev,
-         requestHasAnisetteHeader(ah), headerValueCI(ah, @"X-MMe-Client-Info"), cpdSummary);
+         requestHasAnisetteHeader(ah), headerValueCI(ah, @"X-MMe-Client-Info"), cpdSummary, extra);
   }
 }
 
@@ -1260,6 +1349,34 @@ static void replaceMethodIfPresent(Class cls, const char *selName, IMP newImp) {
   }
 }
 
+static IMP gOrigGeneralSpecifiers = NULL;
+static BOOL gLoggedGeneralSpecifiers = NO;
+
+static id hooked_generalSpecifiers(id self, SEL _cmd) {
+  id res = ((id (*)(id, SEL))gOrigGeneralSpecifiers)(self, _cmd);
+  if (!gLoggedGeneralSpecifiers) {
+    gLoggedGeneralSpecifiers = YES;
+    NSUInteger cnt = [res isKindOfClass:[NSArray class]] ? [(NSArray *)res count] : 0;
+    SEL nameSel = NSSelectorFromString(@"name");
+    NSMutableArray *names = [NSMutableArray array];
+    if ([res isKindOfClass:[NSArray class]]) {
+      for (id sp in (NSArray *)res) {
+        if ([sp respondsToSelector:nameSel]) {
+          id nm = ((id (*)(id, SEL))objc_msgSend)(sp, nameSel);
+          if ([nm isKindOfClass:[NSString class]] && [(NSString *)nm length] > 0) {
+            [names addObject:nm];
+          }
+        }
+      }
+    }
+    alog(@"prefs diag: -[PSGGeneralController specifiers] count=%lu tail=%@",
+         (unsigned long)cnt,
+         names.count > 6 ? [[names subarrayWithRange:NSMakeRange(names.count - 6, 6)] componentsJoinedByString:@","]
+                         : [names componentsJoinedByString:@","]);
+  }
+  return res;
+}
+
 __attribute__((constructor))
 static void idroid_anisette_init(void) {
   @autoreleasepool {
@@ -1319,6 +1436,22 @@ static void idroid_anisette_init(void) {
       NSURLSession *shared = [NSURLSession sharedSession];
       if (shared) sessCls = [shared class];
       alog(@"idroid-anisette loaded in %@ (client)", gProcName);
+      if ([gProcName isEqualToString:@"Preferences"]) {
+        Class c1 = NSClassFromString(@"PSUIPrefsListController");
+        Class c2 = NSClassFromString(@"PrefsListController");
+        Class c3 = NSClassFromString(@"PSGGeneralController");
+        Class psSpec = NSClassFromString(@"PSSpecifier");
+        BOOL hasLibPrefs = psSpec && [psSpec respondsToSelector:NSSelectorFromString(@"environmentPassesPreferenceLoaderFilter:")];
+        SEL specSel = NSSelectorFromString(@"specifiers");
+        Method mg = c3 ? class_getInstanceMethod(c3, specSel) : NULL;
+        Dl_info dli = {};
+        if (mg) dladdr((void *)method_getImplementation(mg), &dli);
+        alog(@"prefs diag: PSUI=%d PrefsList=%d PSGGeneral=%d libprefs=%d specImp=%s",
+             c1 != nil, c2 != nil, c3 != nil, hasLibPrefs, dli.dli_fname ?: "(null)");
+        if (mg) {
+          gOrigGeneralSpecifiers = method_setImplementation(mg, (IMP)hooked_generalSpecifiers);
+        }
+      }
     }
 
     // NSURLSession is a class cluster (__NSURLSessionLocal); swizzle the concrete class.

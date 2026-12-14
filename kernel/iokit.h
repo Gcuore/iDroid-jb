@@ -39,4 +39,9 @@ void reset_after_fork();
 // Allocate the built-in display state once, before the first guest fork.
 void init_panel_power();
 
+// Called when SpringBoard execs; on a respring (second or later exec), triggers
+// backboardd to re-pulse the current non-portrait device orientation so landscape
+// tablets snap back to landscape without requiring a physical rotation.
+void note_springboard_exec();
+
 }  // namespace idroid::iokit

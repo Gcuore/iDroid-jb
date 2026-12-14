@@ -28,6 +28,9 @@ void set_android_storage(const char* host_dir);
 const char* android_storage();
 size_t android_storage_len();
 bool is_android_storage_host_path(const char* host_path);
+bool is_android_mount(const char* guest);
+// Maps a resolved guest path to its host path (either inside root or android_storage).
+bool to_host(const char* guest, char* host);
 // Converts an absolute host path (inside root or android_storage) to its guest path.
 bool host_to_guest(const char* host_path, char* guest_out);
 // The host directory of this boot's shared memory files (POSIX shared memory and

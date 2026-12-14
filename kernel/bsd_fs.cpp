@@ -819,8 +819,10 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
     if (--*budget <= 0) break;
     if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
     char h[path::kMax], g[path::kMax];
-    if (snprintf(h, sizeof h, "%s/%s", host_dir, de->d_name) >= static_cast<int>(sizeof h) ||
-        snprintf(g, sizeof g, "%s/%s", strcmp(guest_dir, "/") ? guest_dir : "", de->d_name) >= static_cast<int>(sizeof g))
+    if (snprintf(g, sizeof g, "%s/%s", strcmp(guest_dir, "/") ? guest_dir : "", de->d_name) >= static_cast<int>(sizeof g))
+      continue;
+    if (!path::to_host(g, h) &&
+        snprintf(h, sizeof h, "%s/%s", host_dir, de->d_name) >= static_cast<int>(sizeof h))
       continue;
     struct stat st;
     if (lstat(h, &st) != 0) continue;
@@ -1476,8 +1478,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
           char ch[path::kMax], cg[path::kMax];
-          snprintf(ch, sizeof ch, "%s/%s", dir_host, de->d_name);
           snprintf(cg, sizeof cg, "%s/%s", strcmp(dir_guest, "/") ? dir_guest : "", de->d_name);
+          if (!path::to_host(cg, ch)) snprintf(ch, sizeof ch, "%s/%s", dir_host, de->d_name);
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;

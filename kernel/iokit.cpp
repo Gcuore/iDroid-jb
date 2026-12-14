@@ -2645,6 +2645,8 @@ struct ButtonReports {
   shm::Lock lock;
   std::atomic<uint32_t> changed;
   std::atomic<uint32_t> orientation;  // latest UIDeviceOrientation (1..6, 0=unset -> 1)
+  std::atomic<uint32_t> sb_boots;
+  std::atomic<uint32_t> orient_resync;
   uint32_t head, count;
   ButtonReport pending[32];
 };
@@ -2865,10 +2867,45 @@ int32_t submit_button(ButtonReport report) {
   return 0;
 }
 
+void* resync_orientation_after_respring(void* arg) {
+  const uint32_t gen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+  auto send_orient = [](uint32_t o) {
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    if (auto* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation)) {
+      orientation_from_host(*d, o, 0);
+    }
+  };
+  usleep(1200000);
+  if (!g_buttons || g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return nullptr;
+  uint32_t cur = g_buttons->orientation.load(std::memory_order_acquire);
+  if (cur >= 2 && cur <= 4) {
+    send_orient(1);
+    usleep(150000);
+    if (g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return nullptr;
+    cur = g_buttons->orientation.load(std::memory_order_acquire);
+    if (cur >= 2 && cur <= 4) send_orient(cur);
+  }
+  usleep(2000000);
+  if (!g_buttons || g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return nullptr;
+  cur = g_buttons->orientation.load(std::memory_order_acquire);
+  if (cur >= 2 && cur <= 4) send_orient(cur);
+  return nullptr;
+}
+
 void* deliver_buttons(void*) {
+  uint32_t last_resync = g_buttons->orient_resync.load(std::memory_order_acquire);
   for (;;) {
     ButtonReport report;
     const uint32_t seen = g_buttons->changed.load();
+    const uint32_t cur_resync = g_buttons->orient_resync.load(std::memory_order_acquire);
+    if (cur_resync != last_resync) {
+      last_resync = cur_resync;
+      pthread_t t;
+      if (pthread_create(&t, nullptr, resync_orientation_after_respring,
+                         reinterpret_cast<void*>(static_cast<uintptr_t>(cur_resync))) == 0) {
+        pthread_detach(t);
+      }
+    }
     bool have;
     {
       shm::Hold hold(g_buttons->lock);
@@ -2969,6 +3006,14 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 
 void init_input() {
   g_buttons = shm::make<ButtonReports>();
+}
+
+void note_springboard_exec() {
+  if (!g_buttons) return;
+  if (g_buttons->sb_boots.fetch_add(1, std::memory_order_acq_rel) >= 1) {
+    g_buttons->orient_resync.fetch_add(1, std::memory_order_release);
+    shm::wake_all(&g_buttons->changed);
+  }
 }
 
 bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
