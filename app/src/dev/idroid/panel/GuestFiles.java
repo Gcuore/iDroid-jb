@@ -526,6 +526,7 @@ final class GuestFiles {
                 writeWrapper(new File(jb, "usr/bin/ldrestart"), clientBytes);
                 writeWrapper(new File(jb, "sbin/reboot"), clientBytes);
                 writeWrapper(new File(jb, "usr/bin/launchctl"), clientBytes);
+                writeWrapper(new File(jb, "usr/bin/uicache"), clientBytes);
                 stagedNativeReboot = true;
 
                 File jbSileo = new File(jb, "Applications/Sileo.app");

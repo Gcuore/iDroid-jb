@@ -73,6 +73,7 @@ static int is_direct_reboot_helper(const char *self_real) {
   return strcmp(self_real, "/private/var/jb/usr/bin/sbreload") == 0 ||
          strcmp(self_real, "/private/var/jb/usr/bin/ldrestart") == 0 ||
          strcmp(self_real, "/private/var/jb/usr/bin/launchctl") == 0 ||
+         strcmp(self_real, "/private/var/jb/usr/bin/uicache") == 0 ||
          strcmp(self_real, "/private/var/jb/sbin/reboot") == 0;
 }
 
@@ -107,6 +108,11 @@ static void kill_userspace_as_root(void) {
 static int run_direct_reboot_as_root(const char *self_real, int argc, char **argv) {
   const char *base = strrchr(self_real, '/');
   base = base ? base + 1 : self_real;
+  if (strcmp(base, "uicache") == 0) {
+    // When invoked by a root dpkg postinst script, idroid-installd registers /var/jb/Applications
+    // on SpringBoard startup / next uicache; return 0 cleanly instead of running Procursus uicache.
+    return 0;
+  }
   if (strcmp(base, "launchctl") == 0) {
     if (argc >= 2 && strcmp(argv[1], "reboot") == 0) {
       kill_userspace_as_root();

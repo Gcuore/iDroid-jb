@@ -1013,6 +1013,52 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
                                updates)) {
         return kIOReturnBadArgument;
       }
+      // Host Android SurfaceFlinger displays iDroid as SDR (ADATASPACE_SRGB). If an app
+      // (Instagram Reels/HDR photos, Photos, Safari) tags an IOSurface with HDR/EDR transfer
+      // functions or EDR headroom metadata, QuartzCore dims all SDR content by 1/headroom.
+      // Drop EDR metadata attachments and clamp HLG/PQ transfer/colorspace tags to SDR.
+      auto make_oss_string = [](const char* s) -> std::vector<uint8_t> {
+        const size_t n = strlen(s);
+        const size_t padded = (n + 3) & ~size_t{3};
+        std::vector<uint8_t> out(8 + padded, 0);
+        const uint32_t magic = 0x000000d3u;
+        const uint32_t hdr = 0x80000000u | (9u << 24) | static_cast<uint32_t>(n);
+        memcpy(out.data(), &magic, 4);
+        memcpy(out.data() + 4, &hdr, 4);
+        memcpy(out.data() + 8, s, n);
+        return out;
+      };
+      auto blob_contains = [](const std::vector<uint8_t>& v, const char* needle) -> bool {
+        const size_t n = strlen(needle);
+        if (v.size() < n) return false;
+        for (size_t i = 0; i + n <= v.size(); ++i)
+          if (memcmp(v.data() + i, needle, n) == 0) return true;
+        return false;
+      };
+      std::vector<KvEntry> filtered;
+      filtered.reserve(updates.size());
+      for (auto& u : updates) {
+        if (u.key == "IOSurfaceEDRFactor" || u.key == "IOSurfaceContentHeadroom" ||
+            u.key == "IOSurfaceContentEDRHeadroom" ||
+            u.key == "IOSurfaceHDRImageStatisticsInfoFiltered" ||
+            u.key == "IOSurfaceMasteringDisplayColorVolume" ||
+            u.key == "IOSurfaceContentLightLevelInfo" ||
+            u.key == "IOSurfaceAmbientViewingEnvironment" ||
+            u.key == "CVImageBufferMasteringDisplayColorVolume" ||
+            u.key == "CVImageBufferContentLightLevelInfo") {
+          continue;
+        }
+        if ((u.key == "IOSurfaceTransferFunction" || u.key == "CVImageBufferTransferFunction") &&
+            (blob_contains(u.val, "ITU_R_2100_HLG") || blob_contains(u.val, "SMPTE_ST_2084_PQ"))) {
+          u.val = make_oss_string("ITU_R_709_2");
+        } else if (u.key == "IOSurfaceColorSpace" &&
+                   (blob_contains(u.val, "ITUR_2100_HLG") || blob_contains(u.val, "ITUR_2100_PQ") ||
+                    blob_contains(u.val, "DisplayP3_HLG") || blob_contains(u.val, "DisplayP3_PQ"))) {
+          u.val = make_oss_string("kCGColorSpaceDisplayP3");
+        }
+        filtered.push_back(std::move(u));
+      }
+      updates = std::move(filtered);
       Local l;
       const bool have_local = local(id, &l);
       uint32_t seed = 3;

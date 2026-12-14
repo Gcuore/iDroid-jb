@@ -546,15 +546,24 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
         injector = "/var/jb/usr/lib/ellekit/libinjector.dylib";
       if (injector && (dir_has_dylib("/var/jb/usr/lib/TweakInject") ||
                        dir_has_dylib("/var/jb/Library/MobileSubstrate/DynamicLibraries"))) {
+        // PreferenceLoader 2.2.8 looks up PSGGeneralController in its constructor without
+        // dlopen'ing GeneralSettingsUI.framework, which Preferences.app otherwise loads lazily.
+        // Preload GeneralSettingsUI before TweakInject in Preferences so PSGGeneralController
+        // is already registered when PreferenceLoader initializes.
+        std::string inject_list;
+        if (strcmp(path_buf, "/Applications/Preferences.app/Preferences") == 0) {
+          inject_list = "/System/Library/PrivateFrameworks/Settings/GeneralSettingsUI.framework/GeneralSettingsUI:";
+        }
+        inject_list += injector;
         bool injected = false;
         if (insert_idx >= 0) {
           if (strstr(envp[insert_idx] + 22, injector) != nullptr) {
             injected = true;
           } else {
-            size_t need = strlen(envp[insert_idx]) + 1 + strlen(injector) + 1;
+            size_t need = strlen(envp[insert_idx]) + 1 + inject_list.size() + 1;
             char* updated = static_cast<char*>(malloc(need));
             if (updated) {
-              snprintf(updated, need, "%s:%s", envp[insert_idx], injector);
+              snprintf(updated, need, "%s:%s", envp[insert_idx], inject_list.c_str());
               free(envp[insert_idx]);
               envp[insert_idx] = updated;
               injected = true;
@@ -564,10 +573,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
           char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
           if (new_envp) {
             envp = new_envp;
-            size_t need = 22 + strlen(injector) + 1;
+            size_t need = 22 + inject_list.size() + 1;
             char* entry = static_cast<char*>(malloc(need));
             if (entry) {
-              snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", injector);
+              snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", inject_list.c_str());
               insert_idx = nenv;
               envp[nenv++] = entry;
               envp[nenv] = nullptr;

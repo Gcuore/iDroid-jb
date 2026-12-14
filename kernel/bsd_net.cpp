@@ -1453,14 +1453,6 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) return Sys::ok();
         policy = true;
         break;
-      case kSoDelegatedUuid:
-      case kSoNecpClientUuid:
-      case kSoNecpListenUuid:
-        uuid_policy = true;
-        break;
-      case kSoNecpAttributes:
-        bytes_policy = true;
-        break;
       default: return Sys::fail(d::ENOPROTOOPT_);
     }
   } else if (!out_if) {

@@ -451,6 +451,7 @@ static void ensureRebootHelpers(void) {
       @"/private/var/jb/usr/bin/sbreload",
       @"/private/var/jb/usr/bin/ldrestart",
       @"/private/var/jb/usr/bin/launchctl",
+      @"/private/var/jb/usr/bin/uicache",
       @"/private/var/jb/sbin/reboot",
   };
   for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); ++i) {
@@ -836,6 +837,7 @@ static BOOL pkgIsDirectRebootHelperPath(const char* peerReal) {
   return strcmp(peerReal, "/private/var/jb/usr/bin/sbreload") == 0 ||
          strcmp(peerReal, "/private/var/jb/usr/bin/ldrestart") == 0 ||
          strcmp(peerReal, "/private/var/jb/usr/bin/launchctl") == 0 ||
+         strcmp(peerReal, "/private/var/jb/usr/bin/uicache") == 0 ||
          strcmp(peerReal, "/private/var/jb/sbin/reboot") == 0;
 }
 
@@ -1149,32 +1151,48 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
   static const uint8_t kTags[4] = {'O', 'E', '5', '6'};
   int openCount = 2 + (st5Pipe[0] >= 0 ? 1 : 0) + (fin6Pipe[0] >= 0 ? 1 : 0);
   uint8_t buf[4096];
+  int status = 0;
+  BOOL childExited = NO;
+  int postExitTicks = 0;
   while (openCount > 0) {
-    int pr = poll(pfds, 4, -1);
+    int pr = poll(pfds, 4, childExited ? 50 : 200);
     if (pr < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    for (int i = 0; i < 4; ++i) {
-      if (pfds[i].fd < 0 || !pfds[i].revents) continue;
-      if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
-        ssize_t n = read(pfds[i].fd, buf, sizeof buf);
-        if (n > 0) {
-          pkgSendFrame(cfd, kTags[i], buf, (uint32_t)n);
-        } else if (n == 0 || (n < 0 && errno != EINTR)) {
-          close(pfds[i].fd);
-          pfds[i].fd = -1;
-          --openCount;
+    if (pr > 0) {
+      for (int i = 0; i < 4; ++i) {
+        if (pfds[i].fd < 0 || !pfds[i].revents) continue;
+        if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+          ssize_t n = read(pfds[i].fd, buf, sizeof buf);
+          if (n > 0) {
+            pkgSendFrame(cfd, kTags[i], buf, (uint32_t)n);
+          } else if (n == 0 || (n < 0 && errno != EINTR)) {
+            close(pfds[i].fd);
+            pfds[i].fd = -1;
+            --openCount;
+          }
         }
       }
+    }
+    if (!childExited) {
+      pid_t w = waitpid(child, &status, WNOHANG);
+      if (w == child) {
+        childExited = YES;
+        postExitTicks = 0;
+      }
+    } else if (pr == 0) {
+      // Child has already exited; do not hang forever if a postinst grandchild kept a pipe fd open.
+      if (++postExitTicks >= 6) break;
     }
   }
   for (int i = 0; i < 4; ++i) {
     if (pfds[i].fd >= 0) close(pfds[i].fd);
   }
 
-  int status = 0;
-  while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+  if (!childExited) {
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+  }
   int32_t code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
   pkgSendExit(cfd, code);
   return code;
@@ -1268,12 +1286,15 @@ static void handlePkgClient(int cfd) {
   }
 
   if (strcmp(cmd, "sbreload") == 0) {
-    if (argc != 1) {
-      pkgSendError(cfd, "idroid-pkgd: invalid sbreload arguments\n");
-    } else {
-      pkgRestartSpringBoard();
-      pkgSendExit(cfd, 0);
-    }
+    pkgSendExit(cfd, 0);
+    usleep(50000);
+    pkgRestartSpringBoard();
+    goto done;
+  }
+
+  if (strcmp(cmd, "uicache") == 0) {
+    @autoreleasepool { registerJBApps(); }
+    pkgSendExit(cfd, 0);
     goto done;
   }
 
@@ -1283,8 +1304,9 @@ static void handlePkgClient(int cfd) {
     if (!argsOk) {
       pkgSendError(cfd, "idroid-pkgd: invalid reboot arguments\n");
     } else {
-      pkgRestartUserspace();
       pkgSendExit(cfd, 0);
+      usleep(50000);
+      pkgRestartUserspace();
     }
     goto done;
   }
@@ -1303,9 +1325,10 @@ static void handlePkgClient(int cfd) {
     if (!allowReload) {
       pkgSendError(cfd, "idroid-pkgd: launchctl action not permitted\n");
     } else {
+      pkgSendExit(cfd, 0);
+      usleep(50000);
       if (userspace) pkgRestartUserspace();
       else pkgRestartSpringBoard();
-      pkgSendExit(cfd, 0);
     }
     goto done;
   }
@@ -1335,9 +1358,27 @@ static void handlePkgClient(int cfd) {
     goto done;
   }
 
-  if (strcmp(cmd, "uicache") == 0) {
-    @autoreleasepool { registerJBApps(); }
-    pkgSendExit(cfd, 0);
+  if (strcmp(cmd, "killall") == 0) {
+    BOOL allowKill = NO;
+    for (uint32_t i = 1; i < argc; ++i) {
+      if (argv[i][0] == '-') continue;
+      if (strcasecmp(argv[i], "SpringBoard") == 0 ||
+          strcasecmp(argv[i], "backboardd") == 0 ||
+          strcasecmp(argv[i], "Preferences") == 0 ||
+          strcasecmp(argv[i], "Sileo") == 0) {
+        allowKill = YES;
+      } else {
+        allowKill = NO;
+        break;
+      }
+    }
+    if (!allowKill) {
+      pkgSendError(cfd, "idroid-pkgd: killall target not permitted\n");
+    } else {
+      pkgSendExit(cfd, 0);
+      usleep(50000);
+      pkgRestartSpringBoard();
+    }
     goto done;
   }
 
