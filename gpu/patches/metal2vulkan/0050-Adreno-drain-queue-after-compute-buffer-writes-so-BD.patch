@@ -1,23 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tqmane <nomu78@iwink.jp>
 Date: Sun, 13 Dec 2026 22:07:17 +0900
-Subject: [PATCH] Adreno: drain queue after compute writes so BDA vertex reads
- see them
+Subject: [PATCH] Adreno: drain queue after compute buffer writes so BDA vertex
+ reads see them
 
 On Qualcomm proprietary Adreno drivers (measured on Adreno 830 with PencilKit paint_kernel -> paint_vertex), compute shader writes via PhysicalStorageBuffer (BDA) can race with subsequent vertex shader BDA reads across vkCmdPipelineBarrier2, vkCmdPipelineBarrier, separate vkQueueSubmit2 calls, and timeline semaphores, dropping strokes or drawing partial triangles.
 
-Track compute-writing segments on Qualcomm proprietary drivers, split the segment before a render pass in the same command buffer, stop merging SubmitInfo2 past a compute-write segment, and drain the queue (vkQueueWaitIdle) after submitting that chunk. Account submission counts and submit_call timing around each individual vkQueueSubmit2 invocation rather than across queue_wait_idle. Non-compute workloads and non-Qualcomm drivers keep the original single-submit fast path.
+Track compute-writing segments that write buffers (bound writable buffer slots, declared buffer resources, or unbound BDA stores) on Qualcomm proprietary drivers, leaving texture-only compute passes (such as CoreAnimation blur/backdrop/compositing) on the normal pipelined path. Split the segment before a render pass in the same command buffer, stop merging SubmitInfo2 past a compute-write segment, and drain the queue (vkQueueWaitIdle) after submitting that chunk. Account submission counts and submit_call timing around each individual vkQueueSubmit2 invocation rather than across queue_wait_idle. Non-compute workloads and non-Qualcomm drivers keep the original single-submit fast path.
 
 Upstream-Status: Pending
 Signed-off-by: tqmane <nomu78@iwink.jp>
 ---
  crates/metal2vulkan-runtime/src/command.rs    | 23 +++++
- crates/metal2vulkan-runtime/src/encoder.rs    |  1 +
+ crates/metal2vulkan-runtime/src/encoder.rs    | 16 ++++
  .../src/render_encoder.rs                     |  1 +
  crates/metal2vulkan-runtime/src/submit.rs     | 89 +++++++++++++------
  .../src/tests/plane_parts.rs                  |  1 +
  .../src/tests/submit_infos.rs                 |  1 +
- 6 files changed, 91 insertions(+), 25 deletions(-)
+ 6 files changed, 106 insertions(+), 25 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
 index cdbbf49c107a31b9768c350e9247b27529a2eb20..0ef7e1ea2535d2180157b6dccb0a51c54a7a1a56 100644
@@ -61,14 +61,29 @@ index cdbbf49c107a31b9768c350e9247b27529a2eb20..0ef7e1ea2535d2180157b6dccb0a51c5
      /// range its commands may write, named there, is settled before the host sees its progress,
      /// widened to the atom it holds (`crate::coherence`). `None` where the type is host-coherent,
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 01eed5864dcbc8fe440f0200fc5409153217a87d..4a8f39978491cedeaee52a6ea7695b2b915b20db 100644
+index 01eed5864dcbc8fe440f0200fc5409153217a87d..9364a43e4316ef2b00709362353541d613c9f567 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
-@@ -2544,6 +2544,7 @@ impl Building {
+@@ -2544,6 +2544,22 @@ impl Building {
          }
          if wrote {
              self.wrote();
-+            self.note_compute_write();
++            // Only buffer writes (bound buffer slots, declared buffer resources, or unbound BDA
++            // stores) can race with subsequent BDA vertex reads on Qualcomm proprietary drivers.
++            // Texture-only compute passes (e.g. CoreAnimation blur/backdrop/compositing) do not
++            // need a full vkQueueWaitIdle drain.
++            let wrote_buffer = interface.writes_unbound
++                || interface.buffers.iter().any(|&(slot, access)| {
++                    access.writes()
++                        && matches!(accesses.slots.get(slot as usize), Some(Slot::Buffer { .. }))
++                })
++                || accesses
++                    .declared
++                    .iter()
++                    .any(|(_, access, texture, ..)| access.writes() && texture.is_none());
++            if wrote_buffer {
++                self.note_compute_write();
++            }
          }
          wrote
      }

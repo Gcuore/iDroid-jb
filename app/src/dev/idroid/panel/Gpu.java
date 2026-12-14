@@ -65,6 +65,29 @@ final class Gpu {
         Driver(String id, String label) { this.id = id; this.label = label; }
     }
 
+    enum DriverMode {
+        AUTO(R.string.settings_gpu_driver_auto),
+        SYSTEM(R.string.settings_gpu_driver_system),
+        TURNIP(R.string.settings_gpu_driver_turnip);
+
+        private static final String PREF = "gpu_driver_mode";
+        final int label;
+
+        DriverMode(int label) {
+            this.label = label;
+        }
+
+        static DriverMode current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
@@ -295,6 +318,17 @@ final class Gpu {
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
         if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
+        DriverMode mode = DriverMode.current(c);
+        if (mode == DriverMode.TURNIP && available.contains(Driver.TURNIP)) {
+            available.remove(Driver.TURNIP);
+            available.add(0, Driver.TURNIP);
+            return available;
+        }
+        if (mode == DriverMode.SYSTEM) {
+            available.remove(Driver.SYSTEM);
+            available.add(0, Driver.SYSTEM);
+            return available;
+        }
         if (home != null) {
             String currentStamp = stamp(c);
             if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {

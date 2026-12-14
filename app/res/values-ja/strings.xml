@@ -234,6 +234,10 @@
     <string name="settings_refresh_60_detail">60 Hz：安定した動作と省電力</string>
     <string name="settings_refresh_30">30 Hz（低スペック端末向け）</string>
     <string name="settings_refresh_30_detail">30 Hz：性能の低いプロセッサの負荷を最小限に抑えます</string>
+    <string name="settings_gpu_driver">GPU ドライバー</string>
+    <string name="settings_gpu_driver_auto">自動</string>
+    <string name="settings_gpu_driver_system">システムドライバー</string>
+    <string name="settings_gpu_driver_turnip">Turnip（Adreno）</string>
     <string name="settings_turnip_mode">Turnip GPU モード</string>
     <string name="settings_turnip_detail">%1$s</string>
     <string name="settings_turnip_safe">セーフ（UBWC オフ）</string>

@@ -691,12 +691,16 @@ static id makeAKAnisetteData(NSDictionary<NSString *, NSString *> *hdrs) {
 
   NSString *mid = hdrs[@"X-Apple-I-MD-M"];
   NSString *otp = hdrs[@"X-Apple-I-MD"];
+  NSString *lu = hdrs[@"X-Apple-I-MD-LU"];
+  NSString *devID = hdrs[@"X-Mme-Device-Id"];
   NSString *rinfoStr = hdrs[@"X-Apple-I-MD-RINFO"] ?: @"17106176";
   unsigned long long rinfo = strtoull(rinfoStr.UTF8String, NULL, 10);
 
   SEL setMID = NSSelectorFromString(@"setMachineID:");
   SEL setOTP = NSSelectorFromString(@"setOneTimePassword:");
   SEL setRInfo = NSSelectorFromString(@"setRoutingInfo:");
+  SEL setLU = NSSelectorFromString(@"setLocalUserUUID:");
+  SEL setDevID = NSSelectorFromString(@"setDeviceID:");
   if ([obj respondsToSelector:setMID]) {
     ((void (*)(id, SEL, id))objc_msgSend)(obj, setMID, mid);
   }
@@ -705,6 +709,12 @@ static id makeAKAnisetteData(NSDictionary<NSString *, NSString *> *hdrs) {
   }
   if ([obj respondsToSelector:setRInfo]) {
     ((void (*)(id, SEL, unsigned long long))objc_msgSend)(obj, setRInfo, rinfo);
+  }
+  if (lu.length && [obj respondsToSelector:setLU]) {
+    ((void (*)(id, SEL, id))objc_msgSend)(obj, setLU, lu);
+  }
+  if (devID.length && [obj respondsToSelector:setDevID]) {
+    ((void (*)(id, SEL, id))objc_msgSend)(obj, setDevID, devID);
   }
   return obj;
 }
@@ -898,9 +908,83 @@ static void logRedactedGSAResponse(NSString *urlStr, NSInteger statusCode, NSDat
     alog(@"GSA RESP status=%ld url=%@ len=%lu ec=%@ hs=%@ au=%@ em=%@ ed=%@",
          (long)statusCode, urlStr, (unsigned long)body.length, ec, hs, au, em, ed);
   } else {
-    alog(@"GSA RESP status=%ld url=%@ len=%lu (non-plist)",
-         (long)statusCode, urlStr, (unsigned long)body.length);
+    id json = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+    if ([json isKindOfClass:[NSDictionary class]]) {
+      NSDictionary *jd = (NSDictionary *)json;
+      NSArray *jk = [[jd allKeys] sortedArrayUsingSelector:@selector(compare:)];
+      alog(@"GSA RESP status=%ld url=%@ len=%lu jsonKeys=[%@] code=%@ status=%@ title=%@",
+           (long)statusCode, urlStr, (unsigned long)body.length,
+           [jk componentsJoinedByString:@","],
+           jd[@"errorCode"] ?: jd[@"code"] ?: jd[@"ec"],
+           jd[@"status"], jd[@"title"] ?: jd[@"error"]);
+    } else {
+      alog(@"GSA RESP status=%ld url=%@ len=%lu (non-plist)",
+           (long)statusCode, urlStr, (unsigned long)body.length);
+    }
   }
+}
+
+static NSString *alignClientInfoPreservingApp(NSString *origCI, NSString *anisetteCI) {
+  if (!anisetteCI.length) return origCI;
+  // X-MMe-Client-Info has three angle-bracket segments: <Model> <OS> <App>.
+  // Keep the first two from the provisioned Anisette profile and preserve the
+  // caller's third <App> segment when present (e.g. AppleAccount/Preferences).
+  NSRange firstClose = [anisetteCI rangeOfString:@">"];
+  if (firstClose.location == NSNotFound) return anisetteCI;
+  NSRange secondClose = [anisetteCI rangeOfString:@">"
+                                          options:0
+                                            range:NSMakeRange(NSMaxRange(firstClose),
+                                                              anisetteCI.length - NSMaxRange(firstClose))];
+  if (secondClose.location == NSNotFound) return anisetteCI;
+  NSString *machinePrefix = [anisetteCI substringToIndex:NSMaxRange(secondClose)];
+
+  if (!origCI.length) return anisetteCI;
+  NSRange oFirst = [origCI rangeOfString:@">"];
+  if (oFirst.location == NSNotFound) return anisetteCI;
+  NSRange oSecond = [origCI rangeOfString:@">"
+                                  options:0
+                                    range:NSMakeRange(NSMaxRange(oFirst),
+                                                      origCI.length - NSMaxRange(oFirst))];
+  if (oSecond.location == NSNotFound) return anisetteCI;
+  NSString *appSuffix = [[origCI substringFromIndex:NSMaxRange(oSecond)]
+      stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+  if (!appSuffix.length) return anisetteCI;
+  return [NSString stringWithFormat:@"%@ %@", machinePrefix, appSuffix];
+}
+
+static NSUInteger replaceDeviceIDInPlist(id obj, NSString *origDev, NSString *devID) {
+  if (!obj || !origDev.length || !devID.length) return 0;
+  if ([origDev caseInsensitiveCompare:devID] == NSOrderedSame) return 0;
+  NSUInteger count = 0;
+  if ([obj isKindOfClass:[NSMutableDictionary class]]) {
+    NSMutableDictionary *d = (NSMutableDictionary *)obj;
+    NSArray *keys = [d allKeys];
+    for (id k in keys) {
+      id v = d[k];
+      if ([v isKindOfClass:[NSString class]]) {
+        if ([(NSString *)v caseInsensitiveCompare:origDev] == NSOrderedSame) {
+          d[k] = devID;
+          count++;
+        }
+      } else {
+        count += replaceDeviceIDInPlist(v, origDev, devID);
+      }
+    }
+  } else if ([obj isKindOfClass:[NSMutableArray class]]) {
+    NSMutableArray *a = (NSMutableArray *)obj;
+    for (NSUInteger i = 0; i < a.count; i++) {
+      id v = a[i];
+      if ([v isKindOfClass:[NSString class]]) {
+        if ([(NSString *)v caseInsensitiveCompare:origDev] == NSOrderedSame) {
+          a[i] = devID;
+          count++;
+        }
+      } else {
+        count += replaceDeviceIDInPlist(v, origDev, devID);
+      }
+    }
+  }
+  return count;
 }
 
 static BOOL requestHasAnisetteHeader(NSDictionary<NSString *, NSString *> *hdrs) {
@@ -962,18 +1046,18 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
     ci = meta[@"client_info"];
     ua = meta[@"user_agent"];
     // Client processes (Preferences/AppleAccount/AppStore/iTunes) calling setup.icloud.com
-    // or auth endpoints without Anisette headers (e.g. POST /setup/signin/v2/login) need the
-    // live OTP tuple minted by akd so Apple does not reject the request with HTTP 400/401.
+    // or auth endpoints need the complete live OTP tuple minted by akd (including a matching
+    // X-Apple-I-MD-LU and X-Mme-Device-Id), even when the caller already attached partial
+    // Anisette headers computed against a stale local device identifier.
     NSString *host = mreq.URL.host.lowercaseString ?: @"";
     NSString *path = mreq.URL.path ?: @"";
-    BOOL needLiveMD = !hasAnisette &&
-                      ([host containsString:@"setup.icloud.com"] ||
-                       [host containsString:@"auth.itunes.apple.com"] ||
-                       [host containsString:@"buy.itunes.apple.com"] ||
-                       [path containsString:@"/setup/signin/"] ||
-                       [path containsString:@"/setup/account/"]);
-    if (needLiveMD) {
-      NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES);
+    BOOL isICloudOrStore = [host containsString:@"setup.icloud.com"] ||
+                           [host containsString:@"auth.itunes.apple.com"] ||
+                           [host containsString:@"buy.itunes.apple.com"] ||
+                           [path containsString:@"/setup/signin/"] ||
+                           [path containsString:@"/setup/account/"];
+    if (isICloudOrStore || !hasAnisette) {
+      NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(isICloudOrStore);
       if (live) {
         md = live[@"X-Apple-I-MD"];
         mdm = live[@"X-Apple-I-MD-M"];
@@ -982,6 +1066,9 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
         if (live[@"X-Mme-Device-Id"].length) devID = live[@"X-Mme-Device-Id"];
       }
     }
+    if (!lu.length && devID.length) {
+      lu = localUserUUIDHeader(devID);
+    }
   }
 
   if (md) [mreq setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
@@ -989,7 +1076,7 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
   if (rinfo && (gIsProvider || hasAnisette || md != nil || headerValueCI(reqHdrs, @"X-Apple-I-MD-RINFO"))) {
     [mreq setValue:rinfo forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
   }
-  if (!headerValueCI(reqHdrs, @"X-Apple-I-MD-LU") && lu) {
+  if (lu && (gIsProvider || hasAnisette || md != nil || headerValueCI(reqHdrs, @"X-Apple-I-MD-LU"))) {
     [mreq setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
   }
   if (devID && (gIsProvider || hasAnisette || isAuth || origDev)) {
@@ -1001,22 +1088,29 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
   if (gIsProvider || hasAnisette || md != nil) {
     [mreq setValue:freshTime forHTTPHeaderField:@"X-Apple-I-Client-Time"];
   }
-  // Apple's GrandSlam (GsService2, fetchAuthMode, /auth/verify/trusteddevice) and
-  // idmsa endpoints reject iPad/iPhone X-MMe-Client-Info paired with Mac-provisioned
-  // Anisette (ec=-22410 / verification failure). Preserve the native iOS/AppleAccount
-  // X-MMe-Client-Info on setup.icloud.com (/setup/signin/v2/login requires modern iOS
-  // client info rather than macOS 10.12.6).
+  // Align X-MMe-Client-Info with the provisioned Anisette machine profile so Apple's
+  // GrandSlam and setup.icloud.com servers see a consistent hardware/OS pair. On
+  // setup.icloud.com, preserve the caller's third <App> segment (e.g. AppleAccount).
   NSString *host = mreq.URL.host.lowercaseString ?: @"";
-  if ((isAuth || hasAnisette) && ![host containsString:@"setup.icloud.com"]) {
-    if (ci) [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
-    if (ua && ([host containsString:@"gsa.apple.com"] || [host containsString:@"idmsa.apple.com"])) {
-      [mreq setValue:ua forHTTPHeaderField:@"User-Agent"];
+  if (isAuth || hasAnisette) {
+    if ([host containsString:@"setup.icloud.com"]) {
+      NSString *origCI = headerValueCI(reqHdrs, @"X-MMe-Client-Info");
+      if (ci && origCI.length) {
+        [mreq setValue:alignClientInfoPreservingApp(origCI, ci) forHTTPHeaderField:@"X-MMe-Client-Info"];
+      }
+    } else {
+      if (ci) [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+      if (ua && ([host containsString:@"gsa.apple.com"] || [host containsString:@"idmsa.apple.com"])) {
+        [mreq setValue:ua forHTTPHeaderField:@"User-Agent"];
+      }
     }
   }
 
-  // Also align Request.cpd inside GrandSlam XML/binary plist POST bodies so cpd's
-  // Anisette & Device-ID fields match the HTTP headers (never log credentials/A2k/M1).
+  // Also align Request.cpd (GrandSlam) and top-level plist bodies (e.g. setup.icloud.com
+  // /setup/signin/v2/login) so embedded Anisette & Device-ID fields match the HTTP headers
+  // (never log credentials/A2k/M1/passwords/emails/tokens).
   NSString *cpdSummary = @"none";
+  NSUInteger bodyDevReplaced = 0;
   if (mreq.HTTPBody.length > 0 && isGSATrackedURL(mreq.URL)) {
     NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
     id plist = [NSPropertyListSerialization propertyListWithData:mreq.HTTPBody
@@ -1025,6 +1119,7 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
                                                            error:nil];
     if ([plist isKindOfClass:[NSMutableDictionary class]]) {
       NSMutableDictionary *root = (NSMutableDictionary *)plist;
+      BOOL modified = NO;
       NSMutableDictionary *reqDict =
           [root[@"Request"] isKindOfClass:[NSMutableDictionary class]] ? root[@"Request"] : nil;
       NSMutableDictionary *cpd =
@@ -1035,20 +1130,28 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
         if (md) cpd[@"X-Apple-I-MD"] = md;
         if (mdm) cpd[@"X-Apple-I-MD-M"] = mdm;
         if (rinfo) cpd[@"X-Apple-I-MD-RINFO"] = rinfo;
+        if (lu && cpd[@"X-Apple-I-MD-LU"]) cpd[@"X-Apple-I-MD-LU"] = lu;
         if (devID) cpd[@"X-Mme-Device-Id"] = devID;
         if (cpd[@"X-Apple-I-Client-Time"]) cpd[@"X-Apple-I-Client-Time"] = freshTime;
         // Strip failed SEP BAA attestation fields that do not apply to the provisioned Mac client.
         [cpd removeObjectForKey:@"x-apple-baa-error"];
         [cpd removeObjectForKey:@"x-apple-baa-time"];
         [cpd removeObjectForKey:@"x-apple-baa-version"];
+        modified = YES;
+        NSArray *keys = [[cpd allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        cpdSummary = [NSString stringWithFormat:@"origDev=%@ origRinfo=%@ keys=%@",
+                                                cpdOrigDev, cpdOrigRinfo, [keys componentsJoinedByString:@","]];
+      }
+      if (origDev.length && devID.length) {
+        bodyDevReplaced = replaceDeviceIDInPlist(root, origDev, devID);
+        if (bodyDevReplaced > 0) modified = YES;
+      }
+      if (modified) {
         NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:root
                                                                      format:fmt
                                                                     options:0
                                                                       error:nil];
         if (newBody) mreq.HTTPBody = newBody;
-        NSArray *keys = [[cpd allKeys] sortedArrayUsingSelector:@selector(compare:)];
-        cpdSummary = [NSString stringWithFormat:@"origDev=%@ origRinfo=%@ keys=%@",
-                                                cpdOrigDev, cpdOrigRinfo, [keys componentsJoinedByString:@","]];
       }
     }
   }
@@ -1058,20 +1161,45 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
     NSString *extra = @"";
     if ([host containsString:@"setup.icloud.com"]) {
       NSArray *hkeys = [[ah allKeys] sortedArrayUsingSelector:@selector(compare:)];
-      NSString *bodyKeys = @"";
+      NSString *authHdr = headerValueCI(ah, @"Authorization");
+      NSString *authScheme = @"none";
+      if (authHdr.length > 0) {
+        NSRange sp = [authHdr rangeOfString:@" "];
+        authScheme = sp.location != NSNotFound ? [authHdr substringToIndex:sp.location] : @"present";
+      }
+      NSString *bodyInfo = @"";
       if (mreq.HTTPBody.length > 0) {
         id bp = [NSPropertyListSerialization propertyListWithData:mreq.HTTPBody
                                                           options:NSPropertyListImmutable
                                                            format:NULL
                                                             error:nil];
         if ([bp isKindOfClass:[NSDictionary class]]) {
-          NSArray *bk = [[(NSDictionary *)bp allKeys] sortedArrayUsingSelector:@selector(compare:)];
-          bodyKeys = [NSString stringWithFormat:@" bodyKeys=[%@]", [bk componentsJoinedByString:@","]];
+          NSDictionary *bd = (NSDictionary *)bp;
+          NSArray *bk = [[bd allKeys] sortedArrayUsingSelector:@selector(compare:)];
+          NSMutableString *sub = [NSMutableString stringWithFormat:@" bodyKeys=[%@]",
+                                                                   [bk componentsJoinedByString:@","]];
+          if ([bd[@"protocolVersion"] isKindOfClass:[NSString class]]) {
+            [sub appendFormat:@" proto=%@", bd[@"protocolVersion"]];
+          }
+          if ([bd[@"delegates"] isKindOfClass:[NSDictionary class]]) {
+            NSArray *dk = [[(NSDictionary *)bd[@"delegates"] allKeys] sortedArrayUsingSelector:@selector(compare:)];
+            [sub appendFormat:@" delegates=[%@]", [dk componentsJoinedByString:@","]];
+          }
+          if ([bd[@"userInfo"] isKindOfClass:[NSDictionary class]]) {
+            NSArray *uk = [[(NSDictionary *)bd[@"userInfo"] allKeys] sortedArrayUsingSelector:@selector(compare:)];
+            [sub appendFormat:@" userInfoKeys=[%@]", [uk componentsJoinedByString:@","]];
+          }
+          bodyInfo = sub;
         }
       }
-      extra = [NSString stringWithFormat:@" hdrKeys=[%@] bodyLen=%lu%@",
+      extra = [NSString stringWithFormat:@" auth=%@ mdLen=%lu/%lu luLen=%lu bodyDevRep=%lu hdrKeys=[%@] bodyLen=%lu%@",
+                                         authScheme,
+                                         (unsigned long)headerValueCI(ah, @"X-Apple-I-MD").length,
+                                         (unsigned long)headerValueCI(ah, @"X-Apple-I-MD-M").length,
+                                         (unsigned long)headerValueCI(ah, @"X-Apple-I-MD-LU").length,
+                                         (unsigned long)bodyDevReplaced,
                                          [hkeys componentsJoinedByString:@","],
-                                         (unsigned long)mreq.HTTPBody.length, bodyKeys];
+                                         (unsigned long)mreq.HTTPBody.length, bodyInfo];
     }
     alog(@"GSA REQ %@ %@ rinfo=%@ dev=%@ origDev=%@ hasMD=%d ci=%@ cpd=[%@]%@",
          mreq.HTTPMethod ?: @"GET", safeURLString(mreq.URL),
