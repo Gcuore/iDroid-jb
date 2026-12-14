@@ -807,9 +807,38 @@ static IMP gOrigWKLoadRequest = NULL;
 static IMP gOrigSignCommonHeaders = NULL;
 
 static NSLock *gRespLock = nil;
-static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBodies = nil;
-static NSMutableDictionary<NSNumber *, NSNumber *> *gTaskStatus = nil;
-static NSMutableDictionary<NSNumber *, NSString *> *gTaskURLs = nil;
+static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBodies = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *gTaskStatus = nil;
+static NSMutableDictionary<NSString *, NSString *> *gTaskURLs = nil;
+
+static NSString *taskKeyFor(NSURLSession *session, NSURLSessionTask *task) {
+  return [NSString stringWithFormat:@"%p:%lu", (__bridge void *)session,
+                                    (unsigned long)task.taskIdentifier];
+}
+
+static void logRedactedErrorHeaders(NSString *urlStr, NSHTTPURLResponse *resp) {
+  if (!resp || resp.statusCode < 400) return;
+  NSMutableArray<NSString *> *parts = [NSMutableArray array];
+  [resp.allHeaderFields enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+    (void)stop;
+    if (![k isKindOfClass:[NSString class]]) return;
+    NSString *lk = [(NSString *)k lowercaseString];
+    if ([lk containsString:@"cookie"] || [lk containsString:@"token"] ||
+        [lk containsString:@"auth-token"] || [lk isEqualToString:@"authorization"]) {
+      [parts addObject:[NSString stringWithFormat:@"%@=<redacted>", k]];
+      return;
+    }
+    if ([lk hasPrefix:@"x-apple-"] || [lk hasPrefix:@"x-mme-"] ||
+        [lk isEqualToString:@"www-authenticate"] || [lk isEqualToString:@"content-type"]) {
+      [parts addObject:[NSString stringWithFormat:@"%@=%@", k, v]];
+    }
+  }];
+  if (parts.count > 0) {
+    [parts sortUsingSelector:@selector(compare:)];
+    alog(@"GSA ERR HDRS status=%ld url=%@ [%@]", (long)resp.statusCode, urlStr,
+         [parts componentsJoinedByString:@"; "]);
+  }
+}
 static NSMutableSet<NSString *> *gHookedDelegates = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDelRespMap = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDelDataMap = nil;
@@ -965,6 +994,9 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
   }
   if (devID && (gIsProvider || hasAnisette || isAuth || origDev)) {
     [mreq setValue:devID forHTTPHeaderField:@"X-Mme-Device-Id"];
+    if (headerValueCI(reqHdrs, @"Device-UDID")) {
+      [mreq setValue:devID forHTTPHeaderField:@"Device-UDID"];
+    }
   }
   if (gIsProvider || hasAnisette || md != nil) {
     [mreq setValue:freshTime forHTTPHeaderField:@"X-Apple-I-Client-Time"];
@@ -1026,9 +1058,20 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
     NSString *extra = @"";
     if ([host containsString:@"setup.icloud.com"]) {
       NSArray *hkeys = [[ah allKeys] sortedArrayUsingSelector:@selector(compare:)];
-      extra = [NSString stringWithFormat:@" hdrKeys=[%@] bodyLen=%lu",
+      NSString *bodyKeys = @"";
+      if (mreq.HTTPBody.length > 0) {
+        id bp = [NSPropertyListSerialization propertyListWithData:mreq.HTTPBody
+                                                          options:NSPropertyListImmutable
+                                                           format:NULL
+                                                            error:nil];
+        if ([bp isKindOfClass:[NSDictionary class]]) {
+          NSArray *bk = [[(NSDictionary *)bp allKeys] sortedArrayUsingSelector:@selector(compare:)];
+          bodyKeys = [NSString stringWithFormat:@" bodyKeys=[%@]", [bk componentsJoinedByString:@","]];
+        }
+      }
+      extra = [NSString stringWithFormat:@" hdrKeys=[%@] bodyLen=%lu%@",
                                          [hkeys componentsJoinedByString:@","],
-                                         (unsigned long)mreq.HTTPBody.length];
+                                         (unsigned long)mreq.HTTPBody.length, bodyKeys];
     }
     alog(@"GSA REQ %@ %@ rinfo=%@ dev=%@ origDev=%@ hasMD=%d ci=%@ cpd=[%@]%@",
          mreq.HTTPMethod ?: @"GET", safeURLString(mreq.URL),
@@ -1064,6 +1107,9 @@ static NSURLSessionDataTask *hooked_dataTaskWithReqComp(
     wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
       NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
       if (isGSATrackedURL(aligned.URL)) {
+        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+          logRedactedErrorHeaders(u, (NSHTTPURLResponse *)resp);
+        }
         logRedactedGSAResponse(u, sc, data, err);
       } else {
         alog(@"HTTP RESP %ld %@ len=%lu err=%@", (long)sc, u, (unsigned long)data.length, err.localizedDescription);
@@ -1079,10 +1125,10 @@ static void hooked_dynDelegateResp(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *task,
     NSURLResponse *resp, void (^completionHandler)(NSURLSessionResponseDisposition)) {
   if (task && [resp isKindOfClass:[NSHTTPURLResponse class]]) {
-    NSNumber *tid = @(task.taskIdentifier);
+    NSString *tkey = taskKeyFor(session, task);
     [gRespLock lock];
-    if (gTaskURLs[tid]) {
-      gTaskStatus[tid] = @(((NSHTTPURLResponse *)resp).statusCode);
+    if (gTaskURLs[tkey]) {
+      gTaskStatus[tkey] = @(((NSHTTPURLResponse *)resp).statusCode);
     }
     [gRespLock unlock];
   }
@@ -1094,9 +1140,9 @@ static void hooked_dynDelegateResp(
 static void hooked_dynDelegateData(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *task, NSData *data) {
   if (task && data.length > 0) {
-    NSNumber *tid = @(task.taskIdentifier);
+    NSString *tkey = taskKeyFor(session, task);
     [gRespLock lock];
-    NSMutableData *buf = gTaskBodies[tid];
+    NSMutableData *buf = gTaskBodies[tkey];
     if (buf && buf.length < 65536) {
       [buf appendData:data];
     }
@@ -1110,23 +1156,26 @@ static void hooked_dynDelegateData(
 static void hooked_dynDelegateComplete(
     id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
   if (task) {
-    NSNumber *tid = @(task.taskIdentifier);
+    NSString *tkey = taskKeyFor(session, task);
     NSString *u = nil;
     NSData *body = nil;
     NSInteger sc = 0;
     [gRespLock lock];
-    u = gTaskURLs[tid];
+    u = gTaskURLs[tkey];
     if (u) {
-      body = [gTaskBodies[tid] copy];
-      sc = gTaskStatus[tid].integerValue;
-      [gTaskURLs removeObjectForKey:tid];
-      [gTaskBodies removeObjectForKey:tid];
-      [gTaskStatus removeObjectForKey:tid];
+      body = [gTaskBodies[tkey] copy];
+      sc = gTaskStatus[tkey].integerValue;
+      [gTaskURLs removeObjectForKey:tkey];
+      [gTaskBodies removeObjectForKey:tkey];
+      [gTaskStatus removeObjectForKey:tkey];
     }
     [gRespLock unlock];
     if (u) {
       if (sc == 0 && [task.response isKindOfClass:[NSHTTPURLResponse class]]) {
         sc = ((NSHTTPURLResponse *)task.response).statusCode;
+      }
+      if ([task.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        logRedactedErrorHeaders(u, (NSHTTPURLResponse *)task.response);
       }
       logRedactedGSAResponse(u, sc, body, error);
     }
@@ -1263,11 +1312,11 @@ static NSURLSessionDataTask *hooked_dataTaskWithReq(NSURLSession *self, SEL _cmd
          NSStringFromClass([self.delegate class]), (unsigned long)task.taskIdentifier,
          aligned.HTTPMethod ?: @"GET", u);
     if (isGSATrackedURL(aligned.URL)) {
-      NSNumber *tid = @(task.taskIdentifier);
+      NSString *tkey = taskKeyFor(self, task);
       [gRespLock lock];
-      gTaskURLs[tid] = u;
-      gTaskBodies[tid] = [NSMutableData data];
-      gTaskStatus[tid] = @(0);
+      gTaskURLs[tkey] = u;
+      gTaskBodies[tkey] = [NSMutableData data];
+      gTaskStatus[tkey] = @(0);
       [gRespLock unlock];
     }
   }
@@ -1292,11 +1341,11 @@ static NSURLSessionUploadTask *hooked_uploadTaskWithReqData(
          NSStringFromClass([self.delegate class]), (unsigned long)task.taskIdentifier,
          aligned.HTTPMethod ?: @"POST", u);
     if (isGSATrackedURL(aligned.URL)) {
-      NSNumber *tid = @(task.taskIdentifier);
+      NSString *tkey = taskKeyFor(self, task);
       [gRespLock lock];
-      gTaskURLs[tid] = u;
-      gTaskBodies[tid] = [NSMutableData data];
-      gTaskStatus[tid] = @(0);
+      gTaskURLs[tkey] = u;
+      gTaskBodies[tkey] = [NSMutableData data];
+      gTaskStatus[tkey] = @(0);
       [gRespLock unlock];
     }
   }
@@ -1319,6 +1368,9 @@ static NSURLSessionUploadTask *hooked_uploadTaskWithReqDataComp(
     wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
       NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
       if (isGSATrackedURL(aligned.URL)) {
+        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+          logRedactedErrorHeaders(u, (NSHTTPURLResponse *)resp);
+        }
         logRedactedGSAResponse(u, sc, data, err);
       } else {
         alog(@"HTTP UPLOAD RESP %ld %@ len=%lu err=%@", (long)sc, u, (unsigned long)data.length, err.localizedDescription);

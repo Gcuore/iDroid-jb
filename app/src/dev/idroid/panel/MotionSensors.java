@@ -259,9 +259,15 @@ final class MotionSensors implements SensorEventListener {
         return flatOrientation != 0 ? flatOrientation : displayOrientation;
     }
 
-    /** Seeds the kernel's cached host orientation (for copyEvent) without emitting a HID event. */
+    /** Seeds the kernel's cached host orientation (for copyEvent & respring resync) without emitting a HID event. */
     synchronized void seedHostOrientation() {
-        link.sensor(0, ORIENTATION, effectiveOrientation(), 0, 1);
+        // Always seed displayOrientation (1..4) first so the kernel keeps the upright
+        // landscape orientation even when the tablet boots lying flat (FaceUp=5).
+        link.sensor(0, ORIENTATION, displayOrientation, 0, 1);
+        int eff = effectiveOrientation();
+        if (eff != displayOrientation) {
+            link.sensor(0, ORIENTATION, eff, 0, 1);
+        }
     }
 
     /** Syncs iOS's UIDeviceOrientation directly with Android's display quarter-turns (0..3). */
@@ -275,6 +281,8 @@ final class MotionSensors implements SensorEventListener {
         }
         boolean changed = orient != displayOrientation;
         displayOrientation = orient;
+        // Always keep the kernel's non-flat display_orientation up to date even while lying flat.
+        link.sensor(0, ORIENTATION, orient, 0, 1);
         int cur = changed ? orient : effectiveOrientation();
         if (micros[ORIENTATION] != 0 && held != cur) {
             held = cur;

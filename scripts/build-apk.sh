@@ -149,7 +149,7 @@ if xcrun -sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
   scripts/build-location.sh
 fi
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient build/guest-dns/idroid-dns build/guest-location/idroid-location build/guest-sh/idroid-sh build/guest-anisette/libidroid-anisette.dylib; do
+for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient build/guest-dns/idroid-dns build/guest-location/idroid-location build/guest-sh/idroid-sh build/guest-anisette/libidroid-anisette.dylib build/guest-prefloader/libidroid-prefloader.dylib; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else

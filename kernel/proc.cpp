@@ -556,6 +556,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
           inject_list = "/System/Library/PrivateFrameworks/Settings/GeneralSettingsUI.framework/GeneralSettingsUI:";
         }
         inject_list += injector;
+        if (strcmp(path_buf, "/Applications/Preferences.app/Preferences") == 0 &&
+            host_exists("/usr/libexec/libidroid-prefloader.dylib")) {
+          inject_list += ":/usr/libexec/libidroid-prefloader.dylib";
+        }
         bool injected = false;
         if (insert_idx >= 0) {
           if (strstr(envp[insert_idx] + 22, injector) != nullptr) {
@@ -1919,11 +1923,20 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     return trap::Sys::ok();
   }
   pid_t hpid;
+  char target_path[256] = {};
   {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
     hpid = p->host_pid;
+    snprintf(target_path, sizeof target_path, "%s", p->path);
+  }
+  if (sig == SIGKILL && gpid != self().pid &&
+      (strstr(target_path, "/SpringBoard") || strstr(target_path, "/backboardd") ||
+       strstr(target_path, "/Preferences.app/") || strstr(target_path, "/Files.app/") ||
+       strstr(target_path, "/Sileo.app/"))) {
+    logf("ikernel: kill(SIGKILL): pid %d (%s) -> pid %d (%s, host %d)",
+         self().pid, self().path, gpid, target_path, hpid);
   }
   if (sig == 0) return trap::Sys::ok();
   if (sig == SIGCONT) {

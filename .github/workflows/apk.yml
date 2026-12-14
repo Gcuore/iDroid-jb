@@ -67,7 +67,7 @@ jobs:
         run: |
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
             scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-location.sh scripts/build-anisette.sh scripts/build-sh.sh \
+            scripts/build-location.sh scripts/build-anisette.sh scripts/build-prefloader.sh scripts/build-sh.sh \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
             .github/workflows/apk.yml)
           [ -n "$INPUTS" ]
@@ -110,6 +110,7 @@ jobs:
           scripts/build-dns.sh
           scripts/build-location.sh
           scripts/build-anisette.sh
+          scripts/build-prefloader.sh
           scripts/build-sh.sh
       - name: Metal bundles
         if: steps.bundle.outputs.cache-hit != 'true'
@@ -122,7 +123,7 @@ jobs:
         run: |
           mkdir -p build/ios
           tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-installer guest-dns \
-            guest-location guest-anisette guest-sh \
+            guest-location guest-anisette guest-prefloader guest-sh \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios

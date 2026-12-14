@@ -2644,7 +2644,8 @@ struct ButtonReport { uint64_t timestamp; bool down; };
 struct ButtonReports {
   shm::Lock lock;
   std::atomic<uint32_t> changed;
-  std::atomic<uint32_t> orientation;  // latest UIDeviceOrientation (1..6, 0=unset -> 1)
+  std::atomic<uint32_t> orientation;          // latest UIDeviceOrientation (1..6, 0=unset -> 1)
+  std::atomic<uint32_t> display_orientation;  // latest non-flat UIDeviceOrientation (1..4)
   std::atomic<uint32_t> sb_boots;
   std::atomic<uint32_t> orient_resync;
   uint32_t head, count;
@@ -2838,8 +2839,11 @@ void input_from_host(const hostlink::Input& in) {
         uint32_t orient = static_cast<uint32_t>(in.x);
         const bool synthetic = in.y != 0.f;
         const bool seed_only = in.z != 0.f;
-        if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
+        if (!synthetic && orient >= 1 && orient <= 6 && g_buttons) {
           g_buttons->orientation.store(orient, std::memory_order_release);
+          if (orient <= 4)
+            g_buttons->display_orientation.store(orient, std::memory_order_release);
+        }
         if (!seed_only) {
           if (HidService* d = hid_service_for(m.page, m.usage))
             orientation_from_host(*d, orient, in.time_ns);
@@ -2875,20 +2879,34 @@ void* resync_orientation_after_respring(void* arg) {
       orientation_from_host(*d, o, 0);
     }
   };
-  usleep(1200000);
-  if (!g_buttons || g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return nullptr;
-  uint32_t cur = g_buttons->orientation.load(std::memory_order_acquire);
-  if (cur >= 2 && cur <= 4) {
+  auto target_orient = []() -> uint32_t {
+    if (!g_buttons) return 0;
+    // Prefer the last non-flat display orientation (1..4) so a landscape tablet lying flat
+    // (FaceUp=5 / FaceDown=6) still receives a real landscape transition after respring.
+    uint32_t disp = g_buttons->display_orientation.load(std::memory_order_acquire);
+    if (disp >= 2 && disp <= 4) return disp;
+    uint32_t cur = g_buttons->orientation.load(std::memory_order_acquire);
+    if (cur >= 2 && cur <= 4) return cur;
+    return 0;
+  };
+  auto pulse = [&]() -> bool {
+    if (!g_buttons || g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return false;
+    uint32_t target = target_orient();
+    if (!target) return true;
     send_orient(1);
     usleep(150000);
-    if (g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return nullptr;
-    cur = g_buttons->orientation.load(std::memory_order_acquire);
-    if (cur >= 2 && cur <= 4) send_orient(cur);
-  }
+    if (!g_buttons || g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return false;
+    target = target_orient();
+    if (target) send_orient(target);
+    return true;
+  };
+  // Pulse twice (at 2.0s and 4.5s after SpringBoard exec) with a full 1 -> 150ms -> landscape
+  // transition pair each time: iPadOS SpringBoard + tweak init takes >3s, and sending a bare
+  // landscape event on the second pass would be deduplicated by backboardd.
   usleep(2000000);
-  if (!g_buttons || g_buttons->orient_resync.load(std::memory_order_acquire) != gen) return nullptr;
-  cur = g_buttons->orientation.load(std::memory_order_acquire);
-  if (cur >= 2 && cur <= 4) send_orient(cur);
+  if (!pulse()) return nullptr;
+  usleep(2500000);
+  (void)pulse();
   return nullptr;
 }
 
