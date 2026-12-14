@@ -2855,7 +2855,12 @@ void input_from_host(const hostlink::Input& in) {
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (d) enqueue_key(*d, page, usage, in.b != 0);
   } else if (in.kind == hostlink::Input::kPointer) {
-    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
+    HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+    if (!said_before(0x50494e54ULL)) {
+      logf("ikernel: first kPointer event: hid=%d dx=%.2f dy=%.2f btn=%u abs=%u",
+           p != nullptr ? 1 : 0, in.x, in.y, in.a, in.b);
+    }
+    if (p) {
       set_pointer_buttons(in.source, in.a & kPointerButtonMask);
       pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
     }
