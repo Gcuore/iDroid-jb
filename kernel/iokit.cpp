@@ -736,10 +736,33 @@ void add_virtual_services() {
                 {{"DisplayIntegrated", make_bool(true)}});
     // Only expose the external USB keyboard HID service when a physical keyboard is actually
     // attached (--hw-keyboard); otherwise iOS treats a hardware keyboard as connected and hides
-    // the on-screen software keyboard on iPhone and standalone iPad.
+    // the on-screen software keyboard on iPhone and standalone iPad. Also strip any baked-in
+    // "keyboard" (0x01/0x06) node from previously prepared registries when --hw-keyboard is off.
     if (g_hw_keyboard) {
       publish_hid("keyboard", "iDroid Keyboard", "USB", false, 0x01, 0x06, {{0x01, 0x06}},
                   {{"CountryCode", make_num(0)}, {"StandardType", make_num(0)}});
+    } else {
+      for (size_t i = 0; i < g_nodes.size(); ++i) {
+        Node& nd = g_nodes[i];
+        const Value* p = nd.props.get("PrimaryUsagePage");
+        const Value* u = nd.props.get("PrimaryUsage");
+        if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
+            p->num == 0x01 && u->num == 0x06 && conforms(nd, "IOHIDEventService")) {
+          if (nd.parent >= 0 && static_cast<size_t>(nd.parent) < g_nodes.size()) {
+            auto& siblings = g_nodes[nd.parent].children;
+            for (auto it = siblings.begin(); it != siblings.end(); ++it) {
+              if (*it == static_cast<int>(i)) {
+                siblings.erase(it);
+                break;
+              }
+            }
+          }
+          nd.parent = -1;
+          nd.planes = 0;
+          nd.chain.clear();
+          nd.props.dict.clear();
+        }
+      }
     }
     publish_hid("pointer", "iDroid Mouse", "USB", false, 0x01, 0x02, {{0x01, 0x02}},
                 {{"PointerResolution", make_num(400ull << 16)}});
