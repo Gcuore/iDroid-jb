@@ -37,12 +37,14 @@ final class HomeReady {
     private final File dir;
     private final PanelView panel;
     private final Activity activity;
+    private final GuestShare share;
     private FileObserver observer;
 
-    HomeReady(Activity c, PanelView panel) {
+    HomeReady(Activity c, PanelView panel, GuestShare share) {
         this.dir = dir(c);
         this.panel = panel;
         this.activity = c;
+        this.share = share;
     }
 
     /** Tells the panel now, and when the file comes. */
@@ -63,14 +65,17 @@ final class HomeReady {
     }
 
     synchronized void stop() {
+        share.stop();
         if (observer != null) observer.stopWatching();
         observer = null;
     }
 
-    private void check() {
+    private synchronized void check() {
+        if (observer == null) return;
         File f = new File(dir, NAME);
         boolean exists = f.exists();
         panel.onReady(exists, exists ? f.lastModified() : 0L);
+        if (exists && share != null) share.start();
         SafeModeNotice.checkAndShow(activity);
     }
 }

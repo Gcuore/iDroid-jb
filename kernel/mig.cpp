@@ -414,6 +414,18 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
+uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
+  uint64_t total = memsize();
+  uint64_t limit = total / 2;
+  if (limit < (1536ull << 20)) limit = 1536ull << 20;
+  uint64_t remaining = limit > rss ? limit - rss : 0;
+  if (proc::memorystatus_level() < 25) {
+    uint64_t host_avail = 0;
+    if (proc::host_mem_available_bytes(&host_avail) && host_avail < remaining) remaining = host_avail;
+  }
+  return remaining;
+}
+
 uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
@@ -517,10 +529,7 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
       read_task_mem(hpid, &vsize, &rss, &rss_peak);
-      uint64_t total = memsize();
-      uint64_t limit = total / 2;
-      if (limit < (1536ull << 20)) limit = 1536ull << 20;
-      uint64_t remaining = limit > rss ? limit - rss : 0;
+      uint64_t remaining = limit_bytes_remaining_for_rss(rss);
       uint8_t raw[372] = {};
       auto put64 = [&](size_t off, uint64_t val) { memcpy(raw + off, &val, 8); };
       auto put32 = [&](size_t off, uint32_t val) { memcpy(raw + off, &val, 4); };
@@ -597,6 +606,12 @@ uint32_t thread_info(int32_t flavor, int32_t* out, uint32_t cap) {
 
 
 }  // namespace
+
+uint64_t self_limit_bytes_remaining() {
+  uint64_t vsize = 0, rss = 0, rss_peak = 0;
+  read_task_mem(0, &vsize, &rss, &rss_peak);
+  return limit_bytes_remaining_for_rss(rss);
+}
 
 bool parse(Request& rq) {
   if (rq.size < 24) return false;

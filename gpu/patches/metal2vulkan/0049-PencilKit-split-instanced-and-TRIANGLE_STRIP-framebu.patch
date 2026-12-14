@@ -8,15 +8,9 @@ Extend framebuffer-fetch draw splitting to cover instanced draws (excluding pipe
 
 Upstream-Status: Pending
 Signed-off-by: tqmane <nomu78@iwink.jp>
----
- crates/metal2vulkan-runtime/src/render.rs     |  46 ++++
- .../src/render_encoder.rs                     | 243 +++++++++++++++++-
- .../metal2vulkan-runtime/src/render_pass.rs   |   6 +-
- .../src/tests/indirect.rs                     |   2 +
- 4 files changed, 284 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index b082a777beefc01af2771dda6e4cab9af9b69ce5..24226431b022a85aa662da92f6e3bdcea42fa3b7 100644
+index b082a77..2422643 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -394,6 +394,10 @@ pub(crate) struct Draws {
@@ -108,10 +102,10 @@ index b082a777beefc01af2771dda6e4cab9af9b69ce5..24226431b022a85aa662da92f6e3bdce
  /// among them: Metal reads it only for a post-tessellation vertex function, and ignores it for any
  /// other, as the translator does; the translation states such a function (`unbuilt`).
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..27564735f2f3b179602d9136025c03fe4bed0c90 100644
+index a814d2e..6e38af7 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -979,6 +979,9 @@ pub struct RenderCommandEncoder {
+@@ -986,6 +986,9 @@ pub struct RenderCommandEncoder {
      /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
      /// after an ordinary draw or mid-pass restart.
      in_place_first_pending: bool,
@@ -121,7 +115,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..27564735f2f3b179602d9136025c03fe
      /// The pass's set 3, the input attachments, written at its first draw that reads in place.
      inputs: Option<vk::DescriptorSet>,
      /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
-@@ -1083,6 +1086,7 @@ impl CommandBuffer {
+@@ -1098,6 +1101,7 @@ impl CommandBuffer {
                      in_place: InPlace::default(),
                      in_place_owed: false,
                      in_place_first_pending: true,
@@ -129,7 +123,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..27564735f2f3b179602d9136025c03fe
                      inputs: None,
                      inputs_bound: false,
                      facts: Facts::default(),
-@@ -2814,7 +2818,12 @@ impl RenderCommandEncoder {
+@@ -2890,7 +2894,12 @@ impl RenderCommandEncoder {
          // writes in rasterization order without a per-draw subpass barrier, while
          // `in_place_first_pending` still guarantees one load-to-first-read barrier in each
          // rendering instance (even after ordinary draws or an `interrupt()` restart).
@@ -143,20 +137,17 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..27564735f2f3b179602d9136025c03fe
              self.in_place_first_pending
          } else {
              self.in_place_owed || self.in_place_first_pending
-@@ -2843,9 +2852,10 @@ impl RenderCommandEncoder {
+@@ -2919,6 +2928,9 @@ impl RenderCommandEncoder {
      /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
      /// mark pending writes stale in case a fetched attachment uses a shadow.
      fn order_fetch_split(&mut self) -> Result<(), Error> {
--        if self.drew {
--            self.shadowed.iter_mut().for_each(Shadowed::barrier);
-+        if self.splitting_fetch || !self.drew {
++        if self.splitting_fetch {
 +            return Ok(());
-         }
-+        self.shadowed.iter_mut().for_each(Shadowed::barrier);
-         self.ordered()
-     }
- 
-@@ -3834,23 +3844,165 @@ impl RenderCommandEncoder {
++        }
+         // Keep the Adreno 750 store-and-reload restart before split fetch triangles even on draw 1.
+         self.ensure_pass_open();
+         if self.drew {
+@@ -3925,23 +3937,165 @@ impl RenderCommandEncoder {
          // Restart before the list to store and reload the attachments. On Adreno 750 this
          // avoids black edges on in-place reads, without copying attachments per triangle.
          // Skip draws whose shaders can observe the split or whose results prevent it.
@@ -328,7 +319,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..27564735f2f3b179602d9136025c03fe
                          && vertex_count > 3
                          && vertex_count.is_multiple_of(3)
                          && vertex_start.checked_add(vertex_count).is_some() =>
-@@ -3868,11 +4020,39 @@ impl RenderCommandEncoder {
+@@ -3959,11 +4113,39 @@ impl RenderCommandEncoder {
                      }
                      return Ok(());
                  }
@@ -369,7 +360,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..27564735f2f3b179602d9136025c03fe
                  {
                      let size = match indices.index_type {
                          IndexType::UInt16 => 2,
-@@ -3896,6 +4076,45 @@ impl RenderCommandEncoder {
+@@ -3987,6 +4169,45 @@ impl RenderCommandEncoder {
                      }
                      return Ok(());
                  }
@@ -415,7 +406,7 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..27564735f2f3b179602d9136025c03fe
                  _ => {}
              }
          }
-@@ -3970,7 +4189,9 @@ impl RenderCommandEncoder {
+@@ -4061,7 +4282,9 @@ impl RenderCommandEncoder {
          // the pass, with no barrier from the program: after a draw of the pass, a draw that reads
          // one pays the barrier a memory barrier owes, through the feedback loop, and without it
          // copies again what it reads of what the earlier draws left out of date in the shadow.
@@ -427,10 +418,10 @@ index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..27564735f2f3b179602d9136025c03fe
          {
              (self.owed, self.in_place_owed) = (true, true);
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 4374d3489ce6dc9dc276305bba75f9b416bdce29..04e645fda71c54420fd71132fd13599923a41710 100644
+index 573e012..2f9ec66 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -315,7 +315,8 @@ impl Shape {
+@@ -327,7 +327,8 @@ impl Shape {
              let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
              let mut dst_stage = vk::PipelineStageFlags::FRAGMENT_SHADER
                  | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
@@ -440,7 +431,7 @@ index 4374d3489ce6dc9dc276305bba75f9b416bdce29..04e645fda71c54420fd71132fd135999
              let mut dst_access = vk::AccessFlags::INPUT_ATTACHMENT_READ
                  | vk::AccessFlags::COLOR_ATTACHMENT_READ
                  | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
-@@ -324,7 +325,8 @@ impl Shape {
+@@ -336,7 +337,8 @@ impl Shape {
                      | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
                  src_stage |= ds_stage;
                  dst_stage |= ds_stage;
@@ -451,7 +442,7 @@ index 4374d3489ce6dc9dc276305bba75f9b416bdce29..04e645fda71c54420fd71132fd135999
                      | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
              }
 diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
-index dd1aaa972713ea836a7f1fc0088c72039f4d1e3d..68e9b602a1e4f392df139c4bc0246412c886d6d4 100644
+index dd1aaa9..68e9b60 100644
 --- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
 @@ -122,10 +122,12 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
@@ -467,3 +458,6 @@ index dd1aaa972713ea836a7f1fc0088c72039f4d1e3d..68e9b602a1e4f392df139c4bc0246412
          reads_draw_bases: false,
          stencil_bit: None,
      }
+-- 
+2.53.0.windows.1
+

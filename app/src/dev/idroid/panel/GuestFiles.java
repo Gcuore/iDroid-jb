@@ -37,7 +37,7 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root) {
+    static void install(Context c, File root, boolean enableCamera) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copy(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
@@ -63,7 +63,7 @@ final class GuestFiles {
         new File(root, "private/var/mobile/Downloads").mkdirs();
         timeZone(root, device);
         registry(c, root);
-        camera(c, root);
+        if (enableCamera) camera(c, root);
     }
 
     /**
@@ -828,40 +828,29 @@ final class GuestFiles {
      * Returns how many files the package has there (0 also when it cannot be read).
      */
     static int copy(Context c, String prefix, File to) {
-        int files = 0;
-        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
-            for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
-                ZipEntry e = all.nextElement();
-                if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
-                files++;
-                File f = new File(to, e.getName().substring(prefix.length()));
-                if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
-                f.getParentFile().mkdirs();
-                for (File d = f.getParentFile(); d != null; d = d.getParentFile()) {
-                    chmodStrict(d, 0755);
-                    if (d.equals(to)) break;
-                }
-                byte[] bytes;
-                try (InputStream in = apk.getInputStream(e)) {
-                    bytes = readAll(in);
-                }
-                if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) {
-                    chmodStrict(f, 0755);
-                    continue;
-                }
-                // A new file, not the old one written over: a process that has it mapped keeps its own.
-                File fresh = new File(f.getPath() + ".new");
-                try (OutputStream out = new FileOutputStream(fresh)) {
-                    out.write(bytes);
-                }
-                chmodStrict(fresh, 0755);
-                if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
-            }
+        try {
+            return BundleAssets.install(
+                    new File(c.getApplicationInfo().sourceDir), prefix, to, true, GuestFiles::chmodStrict);
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);
             return 0;
         }
-        return files;
+    }
+
+    // An APK built without the iOS SDK has no bundled files to update.
+    static boolean differs(Context c, String prefix, File installed) throws IOException {
+        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
+            for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
+                ZipEntry e = all.nextElement();
+                if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
+                File file = new File(installed, e.getName().substring(prefix.length()));
+                if (!file.isFile() || file.length() != e.getSize()) return true;
+                try (InputStream in = apk.getInputStream(e)) {
+                    if (!Arrays.equals(readAll(in), readAll(file))) return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static byte[] readAll(InputStream in) throws IOException {

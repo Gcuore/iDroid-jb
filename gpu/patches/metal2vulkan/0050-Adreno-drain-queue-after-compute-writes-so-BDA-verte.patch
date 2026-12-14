@@ -10,20 +10,12 @@ Track compute-writing segments on Qualcomm proprietary drivers, split the segmen
 
 Upstream-Status: Pending
 Signed-off-by: tqmane <nomu78@iwink.jp>
----
- crates/metal2vulkan-runtime/src/command.rs    | 23 +++++
- crates/metal2vulkan-runtime/src/encoder.rs    |  1 +
- .../src/render_encoder.rs                     |  1 +
- crates/metal2vulkan-runtime/src/submit.rs     | 89 +++++++++++++------
- .../src/tests/plane_parts.rs                  |  1 +
- .../src/tests/submit_infos.rs                 |  1 +
- 6 files changed, 91 insertions(+), 25 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 2264105428cc67bdf82334234e35f8d3346d1af3..5a6d941eda5da9981df8c845d0aa5641a4ee0502 100644
+index cdbbf49..0ef7e1e 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -434,6 +434,9 @@ pub(crate) struct Segment {
+@@ -445,6 +445,9 @@ pub(crate) struct Segment {
      /// What its commands did to textures over a buffer in an image of their own; once it ends,
      /// what the submit thread needs of that (`crate::over`).
      pub(crate) overs: Overs,
@@ -33,7 +25,7 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..5a6d941eda5da9981df8c845d0aa5641
      /// The Managed buffers with textures over their device copies that its commands wrote: each
      /// such texture owes its copy in from the next submission (`crate::over::ManagedOvers`).
      pub(crate) managed_written: Vec<Arc<BufferInner>>,
-@@ -1477,6 +1480,26 @@ impl Building {
+@@ -1538,6 +1541,26 @@ impl Building {
          self.host_written = true;
      }
  
@@ -61,7 +53,7 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..5a6d941eda5da9981df8c845d0aa5641
      /// range its commands may write, named there, is settled before the host sees its progress,
      /// widened to the atom it holds (`crate::coherence`). `None` where the type is host-coherent,
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 9a83373d5df129eec68b51e1f36ae036bba5ab90..49ff76135eafd4cb78eb31e39b4f3639ed06cd96 100644
+index 01eed58..4a8f399 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
 @@ -2544,6 +2544,7 @@ impl Building {
@@ -73,10 +65,10 @@ index 9a83373d5df129eec68b51e1f36ae036bba5ab90..49ff76135eafd4cb78eb31e39b4f3639
          wrote
      }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 27564735f2f3b179602d9136025c03fe4bed0c90..e0e1535b4a68a0d96bef416dfbc9405c3739d5fa 100644
+index 6e38af7..42a54ea 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1258,6 +1258,7 @@ fn begin(
+@@ -1285,6 +1285,7 @@ fn begin(
              .map(|texture| (TextureObject::object(texture).placement(), Access::Write));
          building.places(places)?;
      }
@@ -85,7 +77,7 @@ index 27564735f2f3b179602d9136025c03fe4bed0c90..e0e1535b4a68a0d96bef416dfbc9405c
      let opens = building.opens_command_buffer();
      let command = building.ordered_command()?;
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index eecc7c4284b56db0134f77d86f588ad6bb51fcb3..d7bac13db6e6ddc59cb374fe30f5804c277aac25 100644
+index eecc7c4..d7bac13 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -757,6 +757,8 @@ pub(crate) struct Staged {
@@ -223,7 +215,7 @@ index eecc7c4284b56db0134f77d86f588ad6bb51fcb3..d7bac13db6e6ddc59cb374fe30f5804c
                  break;
              }
 diff --git a/crates/metal2vulkan-runtime/src/tests/plane_parts.rs b/crates/metal2vulkan-runtime/src/tests/plane_parts.rs
-index c03f35644e1d9364ed95cc903e505299a771942e..229e9650cca2efe69838d82dca4b25c2e7af6e6b 100644
+index c03f356..229e965 100644
 --- a/crates/metal2vulkan-runtime/src/tests/plane_parts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/plane_parts.rs
 @@ -28,6 +28,7 @@ fn staged(raw: u64, signals: &[u64]) -> Staged {
@@ -235,7 +227,7 @@ index c03f35644e1d9364ed95cc903e505299a771942e..229e9650cca2efe69838d82dca4b25c2
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/tests/submit_infos.rs b/crates/metal2vulkan-runtime/src/tests/submit_infos.rs
-index 1d2326789ae4abb20473d76ba2d05f9e38a99ed7..299ee676762409fff22a2fb7b9d4f69187982aca 100644
+index 1d23267..299ee67 100644
 --- a/crates/metal2vulkan-runtime/src/tests/submit_infos.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/submit_infos.rs
 @@ -38,6 +38,7 @@ fn segments_share_a_submit_info_until_an_event_wait_or_signal() {
@@ -246,3 +238,6 @@ index 1d2326789ae4abb20473d76ba2d05f9e38a99ed7..299ee676762409fff22a2fb7b9d4f691
      };
      // The upload, three command buffers, the third signalling event 7; then one waiting on event
      // 8, one more, and the last with the progress semaphore (9).
+-- 
+2.53.0.windows.1
+

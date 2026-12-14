@@ -67,7 +67,9 @@ final class LogShare {
         File appFiles = c.getFilesDir();
         Set<String> seen = new HashSet<>();
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
-            text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c) + "\n" + listing(home));
+            text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
+                    + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
+                    + "\n\n" + listing(home));
             for (String name : LOGS) {
                 File f = new File(home, name);
                 if (!f.isFile() && !home.equals(appFiles)) f = new File(appFiles, name);
