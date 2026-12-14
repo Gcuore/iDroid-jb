@@ -18,10 +18,11 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- iOS's haptics (HapticLink). -->
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- iOS's CoreLocation GPS bridge (LocationLink + idroid-locationd). -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Where the phone is, for iOS's Location Services (LocationLink), while iDroid is in
+         front: asked at the first start, never in the background. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:label="iDroid"

@@ -39,7 +39,6 @@ public final class MainActivity extends Activity {
     private AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
-    private LocationLink location;      // Android's GPS/network location, for iOS's locationd
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
     private android.media.AudioManager audio;
     private int maxVolume;
@@ -192,10 +191,8 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        if (device.ios()) {
-            homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
-            location = new LocationLink(this);
-        }
+        if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
+        if (device.ios()) homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) {
             setContentView(withMacControls(panel));
@@ -211,20 +208,10 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         active = new java.lang.ref.WeakReference<>(this);
-        {
-            java.util.List<String> needPerms = new java.util.ArrayList<>();
-            if (Build.VERSION.SDK_INT >= 33
-                    && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                needPerms.add(android.Manifest.permission.POST_NOTIFICATIONS);
-            }
-            if (location != null && !LocationLink.hasPermission(this)) {
-                needPerms.add(android.Manifest.permission.ACCESS_FINE_LOCATION);
-                needPerms.add(android.Manifest.permission.ACCESS_COARSE_LOCATION);
-            }
-            if (!needPerms.isEmpty()) {
-                requestPermissions(needPerms.toArray(new String[0]), REQUEST_NOTIFICATIONS);
-            }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
         }
         if (!watch) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
@@ -563,14 +550,14 @@ public final class MainActivity extends Activity {
         if (small) {
             panel.cancelTouches();
             if (camera != null) { camera.close(); camera = null; }
-            if (location != null) location.stop();
+            LocationLink.stop(this);
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
             // On while iOS's screen is (PanelView.onPower); off, Android's timeout applies.
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (resumed) {
                 openCameraLink();
-                if (location != null) location.start();
+                if (Device.current(this).ios()) LocationLink.start(this);
                 applyImmersiveMode();
                 updatePip();
             }
@@ -603,7 +590,7 @@ public final class MainActivity extends Activity {
         }
         if (panel != null && !isInPictureInPictureMode()) {
             openCameraLink();
-            if (location != null) location.start();
+            if (Device.current(this).ios()) LocationLink.start(this);
         }
         updatePip();
         WindowBrightness.apply(this);
@@ -715,10 +702,7 @@ public final class MainActivity extends Activity {
             else BackgroundService.stop();
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
-        if (!isInPictureInPictureMode()) {
-            openCameraLink();
-            if (location != null) location.start();
-        }
+        if (!isInPictureInPictureMode()) openCameraLink();
         haptics = HapticLink.open(this, startSound::outputLatencyMs);
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : null);
@@ -729,6 +713,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         if (macExternal != null) macExternal.start();
+        if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
     }
 
     /**
@@ -799,27 +784,13 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
-        if (request == REQUEST_NOTIFICATIONS || request == LocationLink.REQUEST) {
-            boolean askedLocation = false;
-            boolean grantedLocation = false;
-            for (int i = 0; i < permissions.length && i < results.length; i++) {
-                boolean ok = results[i] == android.content.pm.PackageManager.PERMISSION_GRANTED;
-                if (android.Manifest.permission.POST_NOTIFICATIONS.equals(permissions[i])) {
-                    if (ok && Kernel.started()) BackgroundService.start(getApplicationContext());
-                } else if (android.Manifest.permission.ACCESS_FINE_LOCATION.equals(permissions[i])
-                        || android.Manifest.permission.ACCESS_COARSE_LOCATION.equals(permissions[i])) {
-                    askedLocation = true;
-                    if (ok) grantedLocation = true;
-                }
+        else if (request == REQUEST_NOTIFICATIONS) {
+            if (results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    && Kernel.started()) {
+                BackgroundService.start(getApplicationContext());
             }
-            if (askedLocation && location != null) {
-                if (grantedLocation) {
-                    if (resumed && !isInPictureInPictureMode()) location.start();
-                } else {
-                    location.invalidate();
-                }
-            }
-        }
+        } else if (request == LocationLink.REQUEST && Device.current(this).ios())
+            LocationLink.start(this);
     }
 
     /** Seeds macOS with Android's current media volume whenever the volume link connects. */
@@ -859,8 +830,8 @@ public final class MainActivity extends Activity {
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseModifiersIfUnfocused);
         if (macControls != null) macControls.releaseAllModifiers();
+        LocationLink.stop(this);
         if (camera != null) { camera.close(); camera = null; }
-        if (location != null) location.stop();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
         panel.sampleFrames();

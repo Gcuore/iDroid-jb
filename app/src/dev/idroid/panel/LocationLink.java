@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import android.Manifest;
-import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.pm.PackageManager;
@@ -12,277 +11,119 @@ import android.location.LocationListener;
 import android.location.LocationManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.HandlerThread;
+import android.os.Looper;
 import android.util.Log;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Bridges Android's GPS / fused / network location fixes into iOS's /private/var/idroid/location.bin,
- * where guest/location/idroid-locationd.m reads them and feeds locationd via CLSimulationManager.
+ * Where the phone is, for iOS's Location Services: Android's LocationManager (the fused
+ * provider where there is one, else GPS and the network's) gives fixes, and each goes to
+ * ikernel as an 'IDLC' record over the battery link (kernel/hostlink.h, kernel/sensors.h).
+ * In iOS, idroid-location (guest/location) hands the latest to locationd as its simulated
+ * location, which CLLocationManager in every app then reports.
+ *
+ * Only while iDroid is in front (onStart to onStop): no background location. The fixes go
+ * nowhere but to this device's ikernel, and ikernel logs none of them.
  */
 final class LocationLink {
     private static final String TAG = "iDroid";
-    static final int REQUEST = 203;
-    private static final int MAGIC = 0x49444C4F;  // "IDLO"
-    private static final int VERSION = 1;
-    private static final int RECORD_SIZE = 80;
-    private static final long MIN_TIME_MS = 3000;
-    private static final float MIN_DISTANCE_M = 2.0f;
-    private static final long MAX_CACHED_FIX_AGE_MS = 15L * 60L * 1000L;
+    static final int MAGIC = 0x434c4449;          // 'IDLC'
+    static final int REQUEST = 41;                // Activity.requestPermissions' code
+    private static final long INTERVAL_MS = 1000;
+    private static final String ASKED = "location-asked";  // the "panel" preferences' key
 
-    private static final Object FILE_LOCK = new Object();
-    private static final AtomicLong SEQUENCE = new AtomicLong(System.currentTimeMillis() << 16);
-    private static volatile boolean sessionPublished;
+    private static LocationListener listener;
 
-    private final Context app;
-    private final LocationManager manager;
-    private final File target;
-    private HandlerThread worker;
-    private Handler workerHandler;
-    private boolean listening;
+    private LocationLink() {}
 
-    private final LocationListener listener = new LocationListener() {
-        @Override
-        public void onLocationChanged(Location location) {
-            writeLocation(location);
-        }
-
-        @Override public void onStatusChanged(String provider, int status, Bundle extras) { }
-
-        @Override
-        @SuppressLint("MissingPermission")
-        public void onProviderEnabled(String provider) {
-            if (manager == null || !hasPermission(app)) return;
-            try {
-                Location last = manager.getLastKnownLocation(provider);
-                if (isFresh(last)) writeLocation(last);
-            } catch (IllegalArgumentException | SecurityException ignored) {
-            }
-        }
-
-        @Override
-        public void onProviderDisabled(String provider) {
-            if (!anyProviderEnabled()) writeInactive(target);
-        }
-    };
-
-    LocationLink(Context c) {
-        this.app = c.getApplicationContext();
-        this.manager = app.getSystemService(LocationManager.class);
-        this.target = locationFile(app);
+    /**
+     * Asks for the permission once, at the first start where it is not granted: a no is
+     * remembered here, and the user can still grant it later in Android's settings (start
+     * checks the grant each time).
+     */
+    static void ask(Activity a) {
+        if (granted(a)) return;
+        android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (prefs.getBoolean(ASKED, false)) return;
+        prefs.edit().putBoolean(ASKED, true).apply();
+        a.requestPermissions(new String[] {Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION}, REQUEST);
     }
 
-    static File locationFile(Context c) {
-        return new File(Kernel.home(c), "root/private/var/idroid/location.bin");
-    }
-
-    /** Clears any stale location record left by an earlier boot before a new guest starts. */
-    static void forget(Context c) {
-        synchronized (FILE_LOCK) {
-            if (sessionPublished) return;
-            File f = locationFile(c);
-            f.delete();
-            File dir = f.getParentFile();
-            if (dir != null) new File(dir, ".location.bin.tmp").delete();
-        }
-    }
-
-    static boolean hasPermission(Context c) {
+    static boolean granted(Context c) {
         return c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
                 || c.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
-    static void requestPermissionIfNeeded(Activity a) {
-        if (hasPermission(a)) return;
-        a.requestPermissions(new String[] {
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-        }, REQUEST);
-    }
-
-    private static String[] candidateProviders() {
-        return Build.VERSION.SDK_INT >= 31
-                ? new String[] { LocationManager.FUSED_PROVIDER, LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER }
-                : new String[] { LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER };
-    }
-
-    private static boolean isFresh(Location loc) {
-        if (loc == null) return false;
-        long time = loc.getTime();
-        if (time <= 0) return true;
-        long age = System.currentTimeMillis() - time;
-        return age >= -60_000L && age <= MAX_CACHED_FIX_AGE_MS;
-    }
-
-    private boolean anyProviderEnabled() {
-        if (manager == null) return false;
-        for (String provider : candidateProviders()) {
-            try {
-                if (manager.isProviderEnabled(provider)) return true;
-            } catch (IllegalArgumentException ignored) {
+    /** Fixes from now on, where the permission is granted. */
+    static synchronized void start(Context c) {
+        if (listener != null || !granted(c)) return;
+        Context app = c.getApplicationContext();
+        LocationManager lm = app.getSystemService(LocationManager.class);
+        if (lm == null) return;
+        LocationListener l = new LocationListener() {
+            @Override
+            public void onLocationChanged(Location loc) {
+                send(app, loc);
             }
-        }
-        return false;
-    }
 
-    /** Marks the location bridge inactive off the UI thread so the guest clears any prior fix. */
-    void invalidate() {
-        final File f = target;
-        Handler h;
-        synchronized (this) {
-            h = workerHandler;
-        }
-        if (h != null) {
-            h.post(() -> writeInactive(f));
-        } else {
-            new Thread(() -> writeInactive(f), "location-clear").start();
-        }
-    }
+            // (Abstract before Android 11: these three have no default there.)
+            @Override
+            public void onStatusChanged(String provider, int status, Bundle extras) {}
 
-    @SuppressLint("MissingPermission")
-    synchronized void start() {
-        if (manager == null) return;
-        if (!hasPermission(app)) {
-            stop();
-            invalidate();
-            return;
-        }
-        if (listening) return;
+            @Override
+            public void onProviderEnabled(String provider) {}
 
-        HandlerThread thread = new HandlerThread("location-link");
-        thread.start();
-        Handler handler = new Handler(thread.getLooper());
-        List<String> available = manager.getAllProviders();
-        boolean registered = false;
-        for (String provider : candidateProviders()) {
-            if (available != null && !available.contains(provider)) continue;
-            try {
-                // Register even when currently disabled so enabling Location from Quick Settings
-                // starts delivering fixes immediately without requiring an activity restart.
-                manager.requestLocationUpdates(provider, MIN_TIME_MS, MIN_DISTANCE_M, listener, thread.getLooper());
-                registered = true;
-            } catch (IllegalArgumentException | SecurityException ignored) {
+            @Override
+            public void onProviderDisabled(String provider) {}
+        };
+        boolean any = false;
+        try {
+            // The fused provider (Android 12) is GPS and the networks together; else each.
+            String[] providers = Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER)
+                    ? new String[] {LocationManager.FUSED_PROVIDER}
+                    : new String[] {LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER};
+            Location best = null;
+            for (String p : providers) {
+                if (!lm.getAllProviders().contains(p)) continue;
+                lm.requestLocationUpdates(p, INTERVAL_MS, 0f, l, Looper.getMainLooper());
+                any = true;
+                Location known = lm.getLastKnownLocation(p);
+                // The newest by when each was made (the clock the record carries, not the
+                // wall clock, which may have been set since).
+                if (known != null && (best == null || known.getElapsedRealtimeNanos() > best.getElapsedRealtimeNanos()))
+                    best = known;
             }
+            if (best != null) send(app, best);  // something at once, until the first fresh fix
+        } catch (SecurityException | IllegalArgumentException e) {
+            Log.w(TAG, "no location updates", e);
         }
-        if (!registered) {
-            thread.quitSafely();
-            return;
-        }
-        worker = thread;
-        workerHandler = handler;
-        listening = true;
-        handler.post(this::publishInitial);
+        if (any) listener = l;
     }
 
-    @SuppressLint("MissingPermission")
-    private void publishInitial() {
-        if (manager == null || !hasPermission(app)) {
-            writeInactive(target);
-            return;
-        }
-        Location best = null;
-        for (String provider : candidateProviders()) {
-            try {
-                if (!manager.isProviderEnabled(provider)) continue;
-                Location last = manager.getLastKnownLocation(provider);
-                if (isFresh(last) && (best == null || last.getTime() > best.getTime())) {
-                    best = last;
-                }
-            } catch (IllegalArgumentException | SecurityException ignored) {
-            }
-        }
-        if (best != null) {
-            writeLocation(best);
-        } else if (!anyProviderEnabled()) {
-            writeInactive(target);
-        }
+    static synchronized void stop(Context c) {
+        if (listener == null) return;
+        LocationManager lm = c.getApplicationContext().getSystemService(LocationManager.class);
+        if (lm != null) lm.removeUpdates(listener);
+        listener = null;
     }
 
-    synchronized void stop() {
-        if (!listening) return;
-        listening = false;
-        if (manager != null) {
-            try {
-                manager.removeUpdates(listener);
-            } catch (SecurityException ignored) {
-            }
-        }
-        if (worker != null) {
-            worker.quitSafely();
-            worker = null;
-            workerHandler = null;
-        }
-    }
-
-    private void writeLocation(Location loc) {
+    private static void send(Context app, Location loc) {
         if (loc == null) return;
-        double lat = loc.getLatitude();
-        double lon = loc.getLongitude();
-        if (Double.isNaN(lat) || Double.isNaN(lon)) return;
-        double alt = loc.hasAltitude() ? loc.getAltitude() : 0.0;
-        double hAcc = loc.hasAccuracy() ? Math.max(1.0, loc.getAccuracy()) : 65.0;
-        double vAcc = -1.0;
-        if (Build.VERSION.SDK_INT >= 26 && loc.hasVerticalAccuracy()) {
-            vAcc = loc.getVerticalAccuracyMeters();
-        }
-        double speed = loc.hasSpeed() ? loc.getSpeed() : -1.0;
-        double course = loc.hasBearing() ? loc.getBearing() : -1.0;
-        double ts = loc.getTime() > 0 ? loc.getTime() / 1000.0 : System.currentTimeMillis() / 1000.0;
-        writeRecord(target, lat, lon, alt, hAcc, vAcc, speed, course, ts);
-        sessionPublished = true;
-    }
-
-    private static void writeInactive(File target) {
-        writeRecord(target, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0, -1.0, 0.0);
-        sessionPublished = true;
-    }
-
-    private static long nextSeq() {
-        long s = SEQUENCE.incrementAndGet();
-        return s != 0 ? s : SEQUENCE.incrementAndGet();
-    }
-
-    private static void writeRecord(File target, double lat, double lon, double alt,
-                                    double hAcc, double vAcc, double speed, double course, double ts) {
-        ByteBuffer buf = ByteBuffer.allocate(RECORD_SIZE).order(ByteOrder.LITTLE_ENDIAN);
-        buf.putInt(MAGIC);
-        buf.putInt(VERSION);
-        buf.putLong(nextSeq());
-        buf.putDouble(lat);
-        buf.putDouble(lon);
-        buf.putDouble(alt);
-        buf.putDouble(hAcc);
-        buf.putDouble(vAcc);
-        buf.putDouble(speed);
-        buf.putDouble(course);
-        buf.putDouble(ts);
-
-        synchronized (FILE_LOCK) {
-            File dir = target.getParentFile();
-            if (dir != null) {
-                if (!dir.isDirectory()) dir.mkdirs();
-                dir.setReadable(true, false);
-                dir.setExecutable(true, false);
-            }
-            File tmp = new File(dir, ".location.bin.tmp");
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(buf.array());
-            } catch (IOException e) {
-                Log.w(TAG, "location write failed", e);
-                return;
-            }
-            tmp.setReadable(true, false);
-            if (!tmp.renameTo(target)) {
-                tmp.delete();
-            }
-        }
+        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
+        b.putInt(MAGIC);
+        b.putDouble(loc.getLatitude());
+        b.putDouble(loc.getLongitude());
+        b.putFloat(loc.hasAltitude() ? (float) loc.getAltitude() : Float.NaN);
+        b.putFloat(loc.hasAccuracy() && loc.getAccuracy() > 0 ? loc.getAccuracy() : 65f);
+        b.putFloat(Build.VERSION.SDK_INT >= 26 && loc.hasVerticalAccuracy() ? loc.getVerticalAccuracyMeters() : -1f);
+        b.putFloat(loc.hasSpeed() ? loc.getSpeed() : -1f);
+        b.putFloat(loc.hasBearing() ? loc.getBearing() : -1f);
+        // When the fix was made (CLOCK_BOOTTIME, ikernel's clock too): a last known fix, or
+        // one replayed to a system booted later, keeps its true age.
+        b.putLong(loc.getElapsedRealtimeNanos());
+        BatteryLink.post(app, b.array());
     }
 }

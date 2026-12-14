@@ -16,6 +16,7 @@
 #include "battery.h"
 #include "darwin.h"
 #include "fileport.h"
+#include "sensors.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -224,6 +225,7 @@ int main(int argc, char** argv) {
          id.panel_width, id.panel_height, id.panel_ppi, hostlink::g_refresh_hz,
          gpu_host ? "host" : (gpu_record ? "record" : "cpu"), sb.serial, sb.uuid_str, program);
   }
+  sensors::init();  // the same for location fixes
   wifi::init();
   if (wifi_socket) wifi::enable();
   iokit::init();
