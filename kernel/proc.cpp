@@ -468,7 +468,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
     auto is_tweak_target = [](const char* p) -> bool {
       if (strcmp(p, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) return true;
-      if (!strstr(p, ".app/")) return false;
+      if (!strstr(p, ".app/") || strstr(p, ".appex/")) return false;
       return strncmp(p, "/Applications/", 14) == 0 ||
              strncmp(p, "/System/Applications/", 21) == 0 ||
              strncmp(p, "/var/containers/Bundle/Application/", 35) == 0 ||

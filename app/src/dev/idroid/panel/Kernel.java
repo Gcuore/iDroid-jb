@@ -100,7 +100,7 @@ final class Kernel {
             PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
             try {
                 display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality,
-                        power != null && power.isPowerSaveMode()).effective(extra);
+                        Gpu.isMidRangeSoC() || (power != null && power.isPowerSaveMode())).effective(extra);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }

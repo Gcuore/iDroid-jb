@@ -2156,8 +2156,6 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   if (finger >= 5 || phase > 3) return;
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
-  unsigned prev_active = 0;
-  for (uint32_t k = 0; k < 5; ++k) if (g_fingers[k].down) ++prev_active;
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
   f.down = phase < 2;
@@ -2175,6 +2173,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   if (phase == 0) f.from_edge = f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY;
   if (phase == 3) change |= kCancel;
   if (f.from_edge) change |= kFromEdgeTip;
+  const bool mac = identity::mac();
 
   struct Element {
     HidEventHeader h;
@@ -2190,11 +2189,14 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   HidDigitizerEventData hand{};
   hand.size = sizeof hand;
   hand.type = kDigitizer;
-  // IOHIDEventOptionIsCollection marks the parent hand event as a multi-touch collection
-  // on both iOS/iPadOS and macOS so multi-finger gestures (e.g. GoodNotes pinch-to-zoom)
-  // track every finger child's identity independently.
+  // IOHIDEventOptionIsCollection (IOHIDFamily's IOHIDEventTypes.h, also observed
+  // by setting DigitizerCollection in macOS 26B131). Without it, macOS uses the
+  // parent as a single contact and ignores the identities of its finger children.
+  // Keep it macOS-only: iOS/iPadOS backboardd & SpringBoard expect the classic hand
+  // event format without kOptCollection on the hand record.
   constexpr uint32_t kOptCollection = 1u << 1;
   hand.transducer_type = kHand;
+  hand.event_mask = change & ~kFromEdgeTip;
   unsigned active = 0;
   double sum_x = 0, sum_y = 0;
   uint32_t n = 1;
@@ -2204,8 +2206,10 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     if (!g.down && !changed) continue;
     if (g.down) {
       ++active;
-      sum_x += g.x;
-      sum_y += g.y;
+      if (mac) {
+        sum_x += g.x;
+        sum_y += g.y;
+      }
     }
     HidDigitizerEventData e{};
     e.size = sizeof e;
@@ -2226,16 +2230,10 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     q[n].h.options = e.options;
     q[n++].e = e;
   }
-  // Only report hand-level Range/Touch transitions when overall contact count crosses 0.
-  uint32_t hand_mask = 0;
-  if ((prev_active == 0) != (active == 0)) hand_mask |= kRange | kTouch;
-  if (phase == 1) hand_mask |= kPosition;
-  if (phase == 3 && active == 0) hand_mask |= kCancel;
-  hand.event_mask = hand_mask;
   head.options = kHidOptAbsolute | (active ? kOptRange | kOptTouch : 0);
-  hand.options = head.options | kOptDisplayIntegrated | kOptCollection;
-  hand.x = active ? sum_x / active : f.x;
-  hand.y = active ? sum_y / active : f.y;
+  hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
+  hand.x = mac && active ? sum_x / active : f.x;
+  hand.y = mac && active ? sum_y / active : f.y;
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;

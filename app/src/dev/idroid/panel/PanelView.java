@@ -1817,11 +1817,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         float x = e.getX(), y = e.getY();
         int buttons = mouseButtonMask(e);
+        if (buttons == 0 && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)) {
+            buttons = 1;
+        }
         if (!mac) {
             // iOS / iPadOS backboardd expects relative pointer deltas (in logical points).
             float density = Math.max(1f, getResources().getDisplayMetrics().density);
             float dx = 0f, dy = 0f;
-            if (mouseHasLast && action != MotionEvent.ACTION_HOVER_ENTER) {
+            if (action == MotionEvent.ACTION_HOVER_ENTER) {
+                // Tiny nudge wakes iPadOS pointer cursor immediately on hover entry.
+                dx = 0.5f;
+            } else if (mouseHasLast) {
                 dx = (x - mouseLastX) / density;
                 dy = (y - mouseLastY) / density;
             }
@@ -1897,6 +1903,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (!watch && handleMouseEvent(e, getWidth(), getHeight())) return true;
+        mouseHasLast = false;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
