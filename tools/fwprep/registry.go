@@ -855,7 +855,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "8\n"
+const registryVersion = "9\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -863,10 +863,10 @@ const registryVersion = "8\n"
 const watchRegistryVersion = "3.2\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-4\n"
+const macRegistryVersion = "mac-5\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "3\n"
+const padRegistryVersion = "4\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {

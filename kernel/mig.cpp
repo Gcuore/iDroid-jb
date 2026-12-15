@@ -555,55 +555,6 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
-uint32_t thread_info(int32_t flavor, int32_t* out, uint32_t cap) {
-  memset(out, 0, cap * 4);
-  switch (flavor) {
-    case 3: {  // THREAD_BASIC_INFO (10 integer_t = 40 bytes)
-      timespec ts{};
-      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-      int32_t v[10] = {};
-      v[0] = static_cast<int32_t>(ts.tv_sec);
-      v[1] = static_cast<int32_t>(ts.tv_nsec / 1000);
-      v[5] = 1;  // policy = POLICY_TIMESHARE
-      v[6] = 1;  // run_state = TH_STATE_RUNNING
-      uint32_t n = cap < 10 ? cap : 10;
-      memcpy(out, v, n * 4);
-      return n;
-    }
-    case 5: {  // THREAD_EXTENDED_INFO (26 integer_t = 104 bytes)
-      timespec ts{};
-      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-      uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      uint8_t raw[104] = {};
-      memcpy(raw + 0, &ns, 8);   // pth_user_time (ns)
-      int32_t run_state = 1;     // TH_STATE_RUNNING
-      int32_t pri = 31;
-      memcpy(raw + 24, &run_state, 4);  // pth_run_state
-      memcpy(raw + 32, &pri, 4);        // pth_curpri
-      memcpy(raw + 36, &pri, 4);        // pth_priority
-      uint32_t n = cap < 26 ? cap : 26;
-      memcpy(out, raw, n * 4);
-      return n;
-    }
-    case 10:  // THREAD_SCHED_TIMESHARE_INFO (5 integer_t)
-    case 11: {  // THREAD_SCHED_RR_INFO (5 integer_t)
-      int32_t v[5] = {63 /*max_priority*/, 31 /*base_priority*/, 31 /*cur_priority*/, 0, 0};
-      uint32_t n = cap < 5 ? cap : 5;
-      memcpy(out, v, n * 4);
-      return n;
-    }
-    case 12: {  // THREAD_SCHED_FIFO_INFO (4 integer_t)
-      int32_t v[4] = {63 /*max_priority*/, 31 /*base_priority*/, 0, 0};
-      uint32_t n = cap < 4 ? cap : 4;
-      memcpy(out, v, n * 4);
-      return n;
-    }
-    default:
-      ILOG(kMissing, "thread_info flavor %d: zeroes", flavor);
-      return cap > 32 ? 32 : cap;
-  }
-}
-
 
 }  // namespace
 
@@ -659,7 +610,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     return -1;
   };
   if ((kind == Kobj::kTaskInfo && rq.id != gen::MIG_task_info_from_user &&
-       rq.id != gen::MIG_mach_port_space_basic_info && rq.id != gen::MIG_mach_vm_region_recurse) ||
+       rq.id != gen::MIG_mach_port_space_basic_info && rq.id != gen::MIG_mach_vm_region_recurse &&
+       rq.id != gen::MIG_mach_vm_deferred_reclamation_buffer_query) ||
       (kind == Kobj::kProcessorSet && rq.id != gen::MIG_processor_set_statistics)) {
     n = r.simple(MIG_BAD_ID);
     return 0;
@@ -1039,6 +991,71 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       // fixed mappings into them succeed as long as they are free.
       n = r.simple(KERN_SUCCESS);
       return 0;
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_allocate: {
+      // (target_task, out address, out sampling_period, len, max_len)
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t out[2] = {};
+      int kr = vm::reclaim_allocate(arg<uint32_t>(rq, 0), arg<uint32_t>(rq, 4), &out[0], &out[1]);
+      if (!kr) {
+        uint64_t raddr = 0, rsize = 0;
+        vm::reclaim_query(&raddr, &rsize);
+        ipc::set_reclaim_buffer(raddr, rsize);
+      }
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, out, sizeof out);
+      return 0;
+    }
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_flush: {
+      // (target_task, num_entries_to_reclaim, out bytes_reclaimed)
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (rq.data_size < 4) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t bytes = 0;
+      int kr = vm::reclaim_flush(arg<uint32_t>(rq, 0), &bytes);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
+      return 0;
+    }
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_resize: {
+      // (target_task, new_len, out bytes_reclaimed)
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (rq.data_size < 4) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t bytes = 0;
+      int kr = vm::reclaim_resize(arg<uint32_t>(rq, 0), &bytes);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &bytes, sizeof bytes);
+      return 0;
+    }
+    case gen::MIG_mach_vm_deferred_reclamation_buffer_query: {
+      // (target: task_read_t, out addr, out size)
+      int target_task = resolve_task();
+      if (target_task < 0) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      uint64_t out[2] = {};
+      if (!ipc::get_reclaim_buffer(target_task, &out[0], &out[1])) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      n = r.simple(KERN_SUCCESS, out, sizeof out);
+      return 0;
+    }
     case gen::MIG_mach_vm_inherit:
     case gen::MIG_mach_vm_behavior_set:
       n = r.simple(KERN_SUCCESS);
@@ -1326,22 +1343,32 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
-      uint32_t reply[1 + 70] = {};
-      if (count > 70) count = 70;
+      uint32_t reply[1 + 132] = {};  // flavor 17 (ARM_NEON_STATE64) answers 132 words
+      if (count > 132) count = 132;
       int kr = thread_get_state_port(rq.remote, flavor, reply + 1, &count);
       reply[0] = count;
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
     case gen::MIG_thread_info: {
+      // (flavor, thread_info_outCnt) -> thread_info_outCnt, thread_info_out[...]
+      if (kind != Kobj::kThread || rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       int32_t flavor = arg<int32_t>(rq, 0);
-      uint32_t cnt = arg<uint32_t>(rq, 4);
-      if (cnt > 32) cnt = 32;  // THREAD_INFO_MAX
-      uint32_t got = thread_info(flavor, buf, cnt);
-      uint8_t payload[4 + 32 * 4];
-      memcpy(payload, &got, 4);
-      memcpy(payload + 4, buf, got * 4);
-      n = r.simple(KERN_SUCCESS, payload, 4 + got * 4);
+      // Scheduling information is only available through a live send right in this task.
+      if (flavor == 10 && ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8 ||
+                           !ipc::kobject_key(rq.remote, kind))) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t count = arg<uint32_t>(rq, 4);
+      if (count > 32) count = 32;  // THREAD_INFO_MAX
+      uint32_t reply[1 + 32] = {};
+      int kr = thread_info_port(rq.remote, flavor, reply + 1, &count);
+      reply[0] = count;
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
     case gen::MIG_thread_policy_get: {

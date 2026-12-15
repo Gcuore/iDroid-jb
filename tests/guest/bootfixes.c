@@ -819,12 +819,60 @@ int main(int argc, char** argv) {
     int ok = (kr == KERN_SUCCESS && cnt == TASK_VM_INFO_COUNT && avail > 0 && diff <= (64ull << 20));
     printf("os_proc_available_memory: %zu MiB vs limit_bytes_remaining %llu MiB -> %s\n",
            avail >> 20, (unsigned long long)(rem >> 20), ok ? "ok" : "FAIL");
-    if (!ok) fail = 1;
+    bad += !ok;
   }
 
-  // 17. AF_UNIX LOCAL_PEERPID returns the peer's guest PID, CS_STATUS keeps hardened flags
-  //     (and does not set CS_DEBUGGED) when tweaks are not opted in even with
-  //     DYLD_INSERT_LIBRARIES or under /var/jb, and chown under /var/jb enforces euid checks.
+  // 17. __mac_syscall("Quarantine", 182): process responsibility query returns the
+  //     responsible audit_token_t and executable path (used by macOS tccd attribution).
+  {
+    int ok = 1;
+    int32_t tok[8] = {};
+    uint64_t zero_len = 0;
+    uint64_t req1[10] = {(uint64_t)getpid(), 1, (uint64_t)(uintptr_t)tok,
+                         (uint64_t)(uintptr_t)&zero_len};
+    if (__mac_syscall("Quarantine", 182, req1) != 0 || tok[1] != (int32_t)geteuid() ||
+        tok[2] != (int32_t)getegid() || tok[3] != (int32_t)getuid() ||
+        tok[4] != (int32_t)getgid() || tok[5] != (int32_t)getpid() || tok[7] != 1) {
+      ok = 0;
+    }
+
+    char path[1024] = {};
+    uint64_t path_len = sizeof path;
+    uint64_t flags = 0, len1 = 64, len2 = 128;
+    char buf1[64] = {}, buf2[128] = {};
+    uint64_t req2[10] = {
+        (uint64_t)getpid(),       1,
+        0,                        (uint64_t)(uintptr_t)&path_len,
+        (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)&flags,
+        (uint64_t)(uintptr_t)&len1, (uint64_t)(uintptr_t)buf1,
+        (uint64_t)(uintptr_t)&len2, (uint64_t)(uintptr_t)buf2,
+    };
+    if (__mac_syscall("Quarantine", 182, req2) != 0 || path_len == 0 ||
+        strlen(path) + 1 != path_len || strstr(path, "bootfixes") == NULL ||
+        len1 != 0 || len2 != 0) {
+      ok = 0;
+    }
+
+    uint64_t bad_pid[10] = {999999, 1, (uint64_t)(uintptr_t)tok};
+    errno = 0;
+    if (__mac_syscall("Quarantine", 182, bad_pid) != -1 || errno != ESRCH) ok = 0;
+
+    uint64_t tiny_len = 2;
+    char tiny[2] = {};
+    uint64_t small_req[10] = {(uint64_t)getpid(), 1, 0, (uint64_t)(uintptr_t)&tiny_len,
+                              (uint64_t)(uintptr_t)tiny};
+    errno = 0;
+    if (__mac_syscall("Quarantine", 182, small_req) != -1 || errno != ERANGE) ok = 0;
+
+    errno = 0;
+    if (__mac_syscall("Quarantine", 182, NULL) != -1 || errno != EFAULT) ok = 0;
+
+    printf("quarantine 182: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  // 18. AF_UNIX LOCAL_PEERPID, stock CS_STATUS preservation without --tweaks,
+  //     /var/jb non-root chown EPERM, and /var/jb link + 0440 mode persistence.
   {
     int ok = 1;
     int sp[2] = {-1, -1};
@@ -859,6 +907,7 @@ int main(int argc, char** argv) {
       if (ok) {
         int created_jb = (mkdir("/var/jb", 0755) == 0);
         const char* jb_probe = "/var/jb/.bootfixes_csops_test";
+        const char* jb_link = "/var/jb/.bootfixes_link_test";
         int sfd = open(argv[0], O_RDONLY);
         int dfd = open(jb_probe, O_WRONLY | O_CREAT | O_TRUNC, 0755);
         int copied = (sfd >= 0 && dfd >= 0);
@@ -888,7 +937,16 @@ int main(int argc, char** argv) {
               waitpid(jpid, &jst, 0) != jpid || !WIFEXITED(jst) || WEXITSTATUS(jst) != 0) {
             ok = 0;
           }
-          // Non-root euid must not be allowed to chown root-owned files under /var/jb.
+          struct stat jbst = {};
+          if (ok && (chmod(jb_probe, 0440) != 0 || stat(jb_probe, &jbst) != 0 ||
+                     (jbst.st_mode & 07777) != 0440)) {
+            ok = 0;
+          }
+          unlink(jb_link);
+          if (ok && (link(jb_probe, jb_link) != 0 || stat(jb_link, &jbst) != 0 || jbst.st_size == 0)) {
+            ok = 0;
+          }
+          unlink(jb_link);
           if (ok && geteuid() == 0) {
             if (chown(jb_probe, 0, 0) == 0 && seteuid(501) == 0) {
               errno = 0;
@@ -903,7 +961,7 @@ int main(int argc, char** argv) {
         if (created_jb) rmdir("/var/jb");
       }
     }
-    printf("local-peerpid+csops+jb-chown: %s\n", ok ? "ok" : "FAIL");
+    printf("local-peerpid+csops+jb-chown+mode: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

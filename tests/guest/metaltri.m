@@ -249,6 +249,48 @@ int main(void) {
     });
     printf("metaltri: concurrent replaceRegion: %s\n", bad_concurrent ? "FAIL" : "ok");
     if (bad_concurrent) return 1;
+
+    // Overflow consumer (>256 live queues, RgfxCommitOrder::kSlots): a consumer queue created
+    // after the commit-order table is full must still name the already-registered copy queue.
+    NSMutableArray<id<MTLCommandQueue>>* hold_queues = [NSMutableArray arrayWithCapacity:260];
+    for (int qi = 0; qi < 260; ++qi) {
+      id<MTLCommandQueue> q = [device newCommandQueue];
+      if (q) [hold_queues addObject:q];
+    }
+    id<MTLCommandQueue> overflow_q = [device newCommandQueue];
+    if (hold_queues.count < 256 || !overflow_q) return fail("could not exhaust commit-order slots", nil);
+    int bad_overflow = 0;
+    for (uint32_t iter = 0; iter < 16; ++iter) {
+      uint32_t expected = 0xff000000u | ((iter * 41u + 3u) & 0xffu) << 16 |
+                          ((iter * 23u + 9u) & 0xffu) << 8 | ((iter * 17u + 5u) & 0xffu);
+      for (int k = 0; k < 16 * 16; ++k) src_px[k] = expected;
+      [upload_tex replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:src_px bytesPerRow:16 * 4];
+      id<MTLCommandBuffer> ocb = [overflow_q commandBuffer];
+      id<MTLBlitCommandEncoder> obe = [ocb blitCommandEncoder];
+      [obe copyFromTexture:upload_tex
+               sourceSlice:0
+               sourceLevel:0
+              sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(16, 16, 1)
+                  toBuffer:readback
+         destinationOffset:0
+    destinationBytesPerRow:16 * 4
+  destinationBytesPerImage:16 * 16 * 4];
+      [obe endEncoding];
+      [ocb commit];
+      [ocb waitUntilCompleted];
+      const uint32_t* got = readback.contents;
+      if (ocb.status != MTLCommandBufferStatusCompleted || got[0] != expected || got[16 * 16 - 1] != expected) {
+        printf("metaltri: overflow replaceRegion iter %u got %#x/%#x expected %#x\n",
+               iter, got[0], got[16 * 16 - 1], expected);
+        ++bad_overflow;
+        break;
+      }
+    }
+    [hold_queues removeAllObjects];
+    printf("metaltri: overflow replaceRegion: %s\n", bad_overflow ? "FAIL" : "ok");
+    if (bad_overflow) return 1;
+
   }
   printf("done\n");
   return 0;

@@ -24,7 +24,7 @@ final class BootDiagnostics {
 
     void show(Activity a) {
         pause();
-        AlertDialog dialog = new AlertDialog.Builder(a).setTitle(R.string.diag_title)
+        AlertDialog dialog = Dialogs.builder(a).setTitle(R.string.diag_title)
                 .setMessage("").setPositiveButton(android.R.string.ok, null).show();
         android.view.View view = dialog.getWindow().getDecorView();
         Runnable tick = new Runnable() {

@@ -93,9 +93,6 @@ void kv_file_of(uint32_t id, char* out, size_t cap) {
   snprintf(out, cap, "%s/ios-%u-kv", path::shm_dir(), id);
 }
 
-void bulk_file_of(uint32_t id, char* out, size_t cap) {
-  snprintf(out, cap, "%s/ios-%u-bulk", path::shm_dir(), id);
-}
 
 // Full OSSerializeBinary value tree so object references (type 12) can be resolved
 // against the original stream before serializing standalone per-key attachment blobs.
@@ -305,7 +302,7 @@ void oss_build_dict(const std::vector<KvEntry>& entries, std::vector<uint8_t>& o
 }
 
 constexpr size_t kMaxKvStoreBytes = 4u << 20;
-constexpr size_t kMaxBulkBytes = 1u << 20;
+
 
 bool write_all_fd(int fd, const uint8_t* data, size_t len) {
   size_t off = 0;
@@ -519,15 +516,16 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   return true;
 }
 
-void detach(uint32_t id) {
+bool detach(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (size_t i = 0; i < g_local.size(); ++i) {
     if (g_local[i].id != id) continue;
-    if (--g_local[i].refs > 0) return;
+    if (--g_local[i].refs > 0) return true;
     vm::release(g_local[i].addr, g_local[i].len);
     g_local.erase(g_local.begin() + static_cast<long>(i));
-    return;
+    return true;
   }
+  return false;
 }
 
 void drop_global(uint32_t id) {
@@ -548,8 +546,7 @@ void drop_global(uint32_t id) {
     char aux[path::kMax + 64];
     kv_file_of(id, aux, sizeof aux);
     unlink(aux);
-    bulk_file_of(id, aux, sizeof aux);
-    unlink(aux);
+
   }
   if (!in_ram) {
     char f[path::kMax + 64];
@@ -915,6 +912,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         for (auto& s : g->s)
           if (!s.used) {
             id = g->next_id++;
+            if (!id) id = g->next_id++;
             s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
             break;
           }
@@ -994,14 +992,20 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     }
     case 35: {  // create a mach port(id, options) -> name
       if (in.empty()) return kIOReturnBadArgument;
+      const uint32_t id = static_cast<uint32_t>(in[0]);
       {
         shm::Hold h(g->lock);
-        Surface* s = find(static_cast<uint32_t>(in[0]));
+        Surface* s = find(id);
         if (!s) return kIOReturnNotFound;
         s->refs++;  // held until the last send right goes away
       }
+      const uint32_t port = ipc::kobject_port(mig::Kobj::kIoSurface, id);
+      if (!port) {
+        drop_global(id);
+        return kIOReturnNoMemory;
+      }
       if (out.empty()) out.resize(1);
-      out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
+      out[0] = port;
       return 0;
     }
     case 9: {  // set_value(IOSurfaceValueArgs: u32 id, u32 pad, u32 flags, OSSerializeBinary) -> u32 seed
@@ -1162,57 +1166,6 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(struct_out.data(), &seed, 4);
       return 0;
     }
-    case 12: {  // set_bulk_attachments (legacy selector)
-      if (struct_in.size() < 4 || struct_in.size() > kMaxBulkBytes) return kIOReturnBadArgument;
-      uint32_t id = 0;
-      memcpy(&id, struct_in.data(), 4);
-      shm::Hold h(g->lock);
-      if (!find(id)) return kIOReturnNotFound;
-      mkdir(path::shm_dir(), 0777);
-      char f[path::kMax + 64];
-      bulk_file_of(id, f, sizeof f);
-      if (!write_file_atomic(f, reinterpret_cast<const uint8_t*>(struct_in.data()), struct_in.size())) {
-        return kIOReturnNoMemory;
-      }
-      return 0;
-    }
-    case 14: {  // get_bulk_attachments (legacy selector)
-      uint32_t id = 0;
-      if (struct_in.size() >= 4) memcpy(&id, struct_in.data(), 4);
-      else if (!in.empty()) id = static_cast<uint32_t>(in[0]);
-      else return kIOReturnBadArgument;
-      shm::Hold h(g->lock);
-      if (!find(id)) return kIOReturnNotFound;
-      char f[path::kMax + 64];
-      bulk_file_of(id, f, sizeof f);
-      int fd = open(f, O_RDONLY | O_CLOEXEC);
-      if (fd < 0) return kIOReturnNotFound;
-      struct stat st{};
-      if (fstat(fd, &st) != 0 || st.st_size <= 0 || static_cast<size_t>(st.st_size) > kMaxBulkBytes) {
-        close(fd);
-        return kIOReturnNoMemory;
-      }
-      const size_t total = static_cast<size_t>(st.st_size);
-      struct_out.resize(total);
-      size_t got = 0;
-      while (got < total) {
-        ssize_t n = read(fd, struct_out.data() + got, total - got);
-        if (n < 0) {
-          if (errno == EINTR) continue;
-          close(fd);
-          struct_out.clear();
-          return kIOReturnNoMemory;
-        }
-        if (n == 0) break;
-        got += static_cast<size_t>(n);
-      }
-      close(fd);
-      if (got != total) {
-        struct_out.clear();
-        return kIOReturnNoMemory;
-      }
-      return 0;
-    }
     case 27: {  // set bulk attachments
       // IOSurface.framework's argument (IOSurfaceClientSetBulkAttachments): the attachments, how
       // many of their bytes the caller has at 0x88, which of them changed at 0x90, the surface at
@@ -1227,7 +1180,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     }
     // Properties and bookkeeping the kernel only stores: purgeable state, ownership,
     // timestamps, accelerator binding, notifications.
-    case 5: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
+    case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
     case 31: case 33: case 43: case 44: case 50: case 52: case 54:
       return 0;
     default:
@@ -1243,8 +1196,13 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       Local l;
       if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
       auto* n = reinterpret_cast<std::atomic<uint64_t>*>(l.addr + kStUseCount);
-      if (index == 0) n->fetch_add(1);
-      else if (n->load()) n->fetch_sub(1);
+      if (index == 0) {
+        n->fetch_add(1);
+      } else {
+        uint64_t cur = n->load(std::memory_order_acquire);
+        while (cur != 0 && !n->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {}
+      }
       return 0;
     }
     case 2: case 3: {  // lock / unlock (id, options, seed*): writers change the seed
@@ -1269,20 +1227,12 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // Lets go of one reference (id): the one a create or a lookup gave. The framework
       // keeps one client a surface in a process, and calls this for each lookup that found
       // the client it already had, and once more as that client ends.
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      detach(id);
+      if (!detach(id)) return static_cast<uint32_t>(kIOReturnNotFound);
       drop_global(id);
       return 0;
     }
-    case 8: {  // remove bridged values
-      shm::Hold h(g->lock);
-      if (!find(id)) return static_cast<uint32_t>(kIOReturnNotFound);
-      char f[path::kMax + 64];
-      bulk_file_of(id, f, sizeof f);
-      if (unlink(f) != 0 && errno != ENOENT) return static_cast<uint32_t>(kIOReturnError);
+    case 8:  // remove bridged values
       return 0;
-    }
     case 9:  // remove bulk attachments (id, which: the mask of method 27)
       return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, p[1]));
     default:
@@ -1311,8 +1261,7 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
 }
 
 void unhold(uint32_t id) {
-  detach(id);
-  drop_global(id);
+  if (detach(id)) drop_global(id);
 }
 
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {

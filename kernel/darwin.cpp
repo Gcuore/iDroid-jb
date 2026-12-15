@@ -132,7 +132,7 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (r != 0) return err(errno);
   if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
   uint32_t perms = mode & 07777;
-  uint32_t host_perms = perms | (S_ISDIR(st.st_mode) ? 0700 : 0600);
+  uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
   if (r != 0) return err(errno);
   uint16_t v = static_cast<uint16_t>(perms);
@@ -255,11 +255,49 @@ uint32_t default_owner(const char* host_path, int fd) {
     host_path = buf;
   }
   if (path::is_android_storage_host_path(host_path)) return 501;
+  const char* jbm = strstr(host_path, "/private/var/jb/var/mobile");
+  if (jbm && (jbm[26] == 0 || jbm[26] == '/')) return 501;
   const char* m = strstr(host_path, "/private/var/mobile");
   if (m && (m[19] == 0 || m[19] == '/')) return 501;
   const char* u = strstr(host_path, "/Users/");
   if (u && u[7] != 0 && strncmp(u + 7, "Shared", 6) != 0) return 501;
   return 0;
+}
+
+// Whether host_path is under the installed apps' directory: at the start of the guest's path,
+// so a tree of the same names deeper down is no installed app's.
+static bool in_app_bundles(const char* host_path) {
+  static constexpr char kApps[] = "/private/var/containers/Bundle/Application/";
+  const size_t root = path::root_len() > 1 ? path::root_len() : 0;
+  return !strncmp(host_path, path::root(), root) && !strncmp(host_path + root, kApps, sizeof kApps - 1);
+}
+
+// An app runs as mobile and does not own its bundle, so iOS refuses it changes there. Only
+// mobile and only the apps' directory are asked: elsewhere a file recorded as root's here is
+// often a service's own on a device, and the full check would refuse that service.
+int app_bundle_denies(const char* host_path, uint32_t euid, uint32_t egid, bool existing) {
+  constexpr uint32_t kMobile = 501;
+  if (euid != kMobile || !in_app_bundles(host_path)) return 0;
+  struct ::stat st;
+  if (existing && lstat(host_path, &st) != 0) return 0;  // the call itself says what is missing
+  char parent[path::kMax];
+  const size_t length = static_cast<size_t>(strrchr(host_path, '/') - host_path);
+  if (length >= sizeof parent) return 0;
+  memcpy(parent, host_path, length);
+  parent[length] = 0;
+  if (stat(parent, &st) != 0) return 0;
+  apply_guest_mode(st, parent, -1);
+  const int shift = st.st_uid == euid ? 6 : st.st_gid == egid ? 3 : 0;
+  return ((st.st_mode >> shift) & 3) == 3 ? 0 : EACCES_;  // write and search
+}
+
+int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, uint32_t egid) {
+  if (!in_app_bundles(from) && !in_app_bundles(to)) return 0;  // no lookup for other renames
+  struct ::stat st;
+  // A missing source is the rename's ENOENT, whatever the destination's directory allows.
+  if (lstat(from, &st) != 0) return 0;
+  if (int e = app_bundle_denies(from, euid, egid, true)) return e;
+  return app_bundle_denies(to, euid, egid, false);
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {

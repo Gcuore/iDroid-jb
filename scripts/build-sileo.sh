@@ -4,12 +4,13 @@
 # Prepares the rootless Procursus bootstrap (dpkg, apt, coreutils, dash/bash, tar, zstd,
 # etc.) together with Sileo (org.coolstar.sileo) into build/guest-sileo/jb.tar.gz so
 # scripts/build-apk.sh bundles it in the APK and GuestFiles.java extracts it into
-# /private/var/jb preserving symlinks and permissions.
+# /private/var/jb when opted in by the user.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOOTSTRAP_URL="${PROCURSUS_BOOTSTRAP_URL:-https://apt.procurs.us/bootstraps/1900/bootstrap-iphoneos-arm64.tar.zst}"
 SILEO_URL="${SILEO_DEB_URL:-https://github.com/Sileo/Sileo/releases/download/2.5.1/org.coolstar.sileo_2.5.1_iphoneos-arm64.deb}"
+CURL_UA="Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 
 CACHE="$REPO/work/cache/sileo"
 OUT="$REPO/build/guest-sileo"
@@ -24,18 +25,20 @@ SILEO_DEB="$CACHE/org.coolstar.sileo_iphoneos-arm64.deb"
 
 if [ ! -f "$BOOTSTRAP_ZST" ]; then
     echo "build-sileo.sh: downloading Procursus rootless bootstrap..."
-    curl -fSL --retry 3 "$BOOTSTRAP_URL" -o "$BOOTSTRAP_ZST.part"
+    curl -fSL -A "$CURL_UA" --retry 3 "$BOOTSTRAP_URL" -o "$BOOTSTRAP_ZST.part"
     mv "$BOOTSTRAP_ZST.part" "$BOOTSTRAP_ZST"
 fi
 
 if [ ! -f "$SILEO_DEB" ]; then
     echo "build-sileo.sh: downloading Sileo rootless package..."
-    curl -fSL --retry 3 "$SILEO_URL" -o "$SILEO_DEB.part"
+    curl -fSL -A "$CURL_UA" --retry 3 "$SILEO_URL" -o "$SILEO_DEB.part"
     mv "$SILEO_DEB.part" "$SILEO_DEB"
 fi
 
 if ! command -v zstd >/dev/null 2>&1; then
-    if command -v brew >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+        sudo apt-get update -q && sudo apt-get install -y -q zstd
+    elif command -v brew >/dev/null 2>&1; then
         brew install zstd
     else
         echo "build-sileo.sh: zstd is required to unpack $BOOTSTRAP_ZST" >&2
@@ -55,7 +58,6 @@ CTRL_TAR="$(ls "$DEB_TMP"/control.tar.* | head -1)"
 tar -xf "$DATA_TAR" -C "$STAGE"
 tar -xf "$CTRL_TAR" -C "$DEB_TMP/control"
 
-# Normalize prefix: accept either stage/var/jb or stage/private/var/jb.
 if [ -d "$STAGE/private/var/jb" ] && [ ! -d "$STAGE/var/jb" ]; then
     mkdir -p "$STAGE/var"
     mv "$STAGE/private/var/jb" "$STAGE/var/jb"
@@ -64,27 +66,33 @@ JB="$STAGE/var/jb"
 [ -d "$JB" ] || { echo "build-sileo.sh: unpacked bootstrap missing var/jb" >&2; exit 1; }
 [ -d "$JB/Applications/Sileo.app" ] || { echo "build-sileo.sh: Sileo.app missing after unpack" >&2; exit 1; }
 
-# 3. Record org.coolstar.sileo in dpkg's status & info databases so apt/dpkg know it is installed.
+# 3. Record org.coolstar.sileo and virtual system packages in dpkg's status database, ensuring
+#    blank-line separation between every stanza so apt/dpkg never merge or drop trailing entries.
 DPKG_DIR="$JB/Library/dpkg"
 mkdir -p "$DPKG_DIR/info" "$DPKG_DIR/updates" "$DPKG_DIR/triggers"
 tar -tf "$DATA_TAR" | sed 's|^\./|/|; s|/$||' | grep -v '^$' > "$DPKG_DIR/info/org.coolstar.sileo.list"
+
+ensure_status_blank_line() {
+    if [ -s "$DPKG_DIR/status" ] && [ -n "$(tail -n 1 "$DPKG_DIR/status")" ]; then
+        printf '\n' >> "$DPKG_DIR/status"
+    fi
+}
+
 if [ -f "$DPKG_DIR/status" ] && ! grep -q '^Package: org\.coolstar\.sileo$' "$DPKG_DIR/status"; then
-    {
-        echo ""
-        awk '
-            /^Package:/ { print; print "Status: install ok installed"; next }
-            { print }
-        ' "$DEB_TMP/control/control"
-        echo ""
-    } >> "$DPKG_DIR/status"
+    ensure_status_blank_line
+    awk '
+        /^Package:/ { print; print "Status: install ok installed"; next }
+        { print }
+    ' "$DEB_TMP/control/control" >> "$DPKG_DIR/status"
+    printf '\n' >> "$DPKG_DIR/status"
 fi
 
-# 3b. Record virtual system packages expected by Procursus/Chariz/Havoc dependencies.
 if [ -f "$DPKG_DIR/status" ]; then
     append_virtual_pkg() {
         local pkg="$1" ver="$2" desc="$3"
         if ! grep -qxF "Package: ${pkg}" "$DPKG_DIR/status"; then
-            printf '\nPackage: %s\nStatus: install ok installed\nPriority: required\nSection: System\nMaintainer: iDroid\nArchitecture: iphoneos-arm64\nVersion: %s\nDescription: %s\n' \
+            ensure_status_blank_line
+            printf 'Package: %s\nStatus: install ok installed\nPriority: required\nSection: System\nMaintainer: iDroid\nArchitecture: iphoneos-arm64\nVersion: %s\nDescription: %s\n\n' \
                 "$pkg" "$ver" "$desc" >> "$DPKG_DIR/status"
         fi
     }
@@ -130,24 +138,19 @@ Components:
 EOF
 fi
 
-# 5. Ensure /var/jb/usr/bin/uicache wakes idroid-installd so newly installed GUI apps register.
-mkdir -p "$JB/usr/bin"
-if [ ! -e "$JB/usr/bin/uicache" ]; then
-    cat > "$JB/usr/bin/uicache" << 'EOF'
+# 5. Replace stock uicache, launchctl, sbreload, ldrestart, and reboot with iOS 27-compatible shims.
+#    Stock uikittools uicache calls LSApplicationWorkspace directly on /var/jb/Applications/*.app,
+#    which iOS 27 installd rejects; waking idroid-installd registers bundles via MCMAppContainer.
+mkdir -p "$JB/usr/bin" "$JB/sbin"
+cat > "$JB/usr/bin/uicache" << 'EOF'
 #!/var/jb/bin/sh
 if [ -p /private/var/mobile/Media/iDroidInbox/.wake ]; then
   printf '1' > /private/var/mobile/Media/iDroidInbox/.wake 2>/dev/null || true
 fi
 exit 0
 EOF
-    chmod 0755 "$JB/usr/bin/uicache"
-fi
+chmod 0755 "$JB/usr/bin/uicache"
 
-# 5a. Replace stock Procursus launchctl, sbreload, ldrestart, and reboot with iOS 27-compatible shims.
-#     Stock Procursus launchctl links _launch_active_user_switch (removed on iOS 27), and stock
-#     sbreload/ldrestart/reboot fail on iOS 27 xpc_pipe_routine / launchd, leaving Sileo stuck on
-#     its black transition screen after installing tweaks like Choicy. Hold and epoch-pin launchctl
-#     so apt upgrades do not overwrite the shim.
 cat > "$JB/usr/bin/sbreload" << 'EOF'
 #!/var/jb/bin/sh
 export PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"
@@ -195,7 +198,6 @@ kill_proc Sileo
 exit 0
 EOF
 chmod 0755 "$JB/usr/bin/ldrestart"
-mkdir -p "$JB/sbin"
 cp "$JB/usr/bin/ldrestart" "$JB/sbin/reboot"
 chmod 0755 "$JB/sbin/reboot"
 
@@ -229,10 +231,8 @@ if [ -f "$DPKG_DIR/status" ]; then
     ' "$DPKG_DIR/status" > "$DPKG_DIR/status.tmp" && mv "$DPKG_DIR/status.tmp" "$DPKG_DIR/status"
 fi
 
-# 5b. Pre-create APT / Sileo state directories. Keep dpkg and APT config directories
-#     root-owned (0755); privileged package operations run through the peer-authenticated
-#     idroid-installd service (guest/installer/idroid-pkgclient.c). Only Sileo's unprivileged
-#     Swift repo-index cache (sileolists) and /var/jb/tmp are writable by mobile.
+# 5b. Prepare APT and Sileo runtime directories while preserving stock locked root and PAM policy.
+
 for d in var/lib/apt/lists/partial var/lib/apt/sileolists/partial var/cache/apt/archives/partial var/log/apt tmp; do
     mkdir -p "$JB/$d"
 done
@@ -242,8 +242,6 @@ chmod 0755 "$JB/var/lib/apt" "$JB/var/lib/apt/lists" "$JB/var/lib/apt/lists/part
            "$JB/Library/dpkg/info" "$JB/Library/dpkg/updates" "$JB/Library/dpkg/triggers" 2>/dev/null || true
 chmod 0777 "$JB/var/lib/apt/sileolists" "$JB/var/lib/apt/sileolists/partial" "$JB/tmp" 2>/dev/null || true
 
-# Mark as Dopamine-compatible rootless Procursus so Sileo resolves mv/cp/rm/ln/mkdir/chmod
-# under /var/jb/usr/bin instead of falling back to nonexistent /bin/* paths.
 touch "$JB/.installed_dopamine"
 chmod 0644 "$JB/.installed_dopamine" 2>/dev/null || true
 chmod 0644 "$APT_SOURCES_D"/*.sources 2>/dev/null || true
@@ -259,7 +257,11 @@ fi
 rm -rf "$DEB_TMP"
 
 # 7. Pack var/jb contents into build/guest-sileo/jb.tar.gz using POSIX ustar/PAX tar.
-COPYFILE_DISABLE=1 tar -cf - -C "$JB" . | gzip -n > "$OUT/jb.tar.gz.part"
+if tar --version 2>/dev/null | grep -q "GNU tar"; then
+    COPYFILE_DISABLE=1 tar --owner=0 --group=0 -cf - -C "$JB" . | gzip -n > "$OUT/jb.tar.gz.part"
+else
+    COPYFILE_DISABLE=1 tar -cf - -C "$JB" . | gzip -n > "$OUT/jb.tar.gz.part"
+fi
 mv "$OUT/jb.tar.gz.part" "$OUT/jb.tar.gz"
 rm -rf "$STAGE"
 ls -lh "$OUT/jb.tar.gz"

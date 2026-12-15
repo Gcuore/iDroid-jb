@@ -11,7 +11,7 @@
 #   scripts/test-abi.sh xnu [test...]      on this Mac's XNU, against the kept records: what
 #                                          says they still hold (another macOS may differ)
 #   scripts/test-abi.sh record [test...]   on this Mac's XNU, writing the kept records
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 mode=ikernel
 case "$1" in xnu|record) mode=$1; shift ;; esac
 TESTS="$*"
@@ -53,10 +53,13 @@ if [ "$mode" != ikernel ]; then
   exec scripts/abi-compare.py --kernel "this Mac's XNU" tests/abi/expected $out $TESTS
 fi
 
+if [ "${IDROID_PREPARE:-}" != skip ]; then
+  IDROID_PREPARE=only scripts/run.sh || exit 1
+fi
 out=build/abi/ikernel-records
 mkdir -p $out
 for t in $TESTS; do
-  scripts/run.sh "/usr/local/bin/abi-$t" > "$out/$t.out" 2>&1; status=$?
+  IDROID_PREPARE=skip scripts/run.sh "/usr/local/bin/abi-$t" > "$out/$t.out" 2>&1; status=$?
   records < "$out/$t.out" > "$out/$t.txt"
   ended $status "$out/$t.txt"
 done

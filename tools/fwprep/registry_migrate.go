@@ -153,6 +153,12 @@ func migrateRegistry(dir string) error {
 		if !names[vStr("stylus")] {
 			services = append(services, nodeValue(stylusService(next)))
 		}
+		if !names[vStr("pointer")] {
+			services = append(services, nodeValue(hidService(next, "pointer", "iDroid Mouse", 0x01, 0x02, vDict{
+				{"Built-In", vBool(false)}, {"Transport", vStr("USB")},
+				{"PointerResolution", vNum(400 << 16)},
+			})))
+		}
 		for _, n := range append(motionServices(&ids{}), ringerService(&ids{})) {
 			if !names[vStr(n.name)] {
 				n.id = next.take()

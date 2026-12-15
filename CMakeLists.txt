@@ -14,9 +14,11 @@ add_executable(ikernel
   kernel/main.cpp
   kernel/log.cpp
   kernel/darwin.cpp
+  kernel/cred.cpp
   kernel/vm.cpp
   kernel/loader.cpp
   kernel/commpage.cpp
+  kernel/counter.cpp
   kernel/path.cpp
   kernel/identity.cpp
   kernel/signals.cpp
@@ -41,6 +43,7 @@ add_executable(ikernel
   kernel/iosurface.cpp
   kernel/gpu.cpp
   kernel/shm.cpp
+  kernel/sem.cpp
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp

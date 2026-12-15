@@ -62,6 +62,7 @@ int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
   snprintf(host_out, kMax, "%s", guest);
   return 0;
 }
+bool is_android_storage_host_path(const char*) { return false; }
 }  // namespace path
 namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
@@ -71,6 +72,7 @@ bool watch_network(int fd) {
   route_source = fd;
   return true;
 }
+void wake_timers() {}
 void socket_waiting(int) {}
 void socket_ready(int) {}
 void socket_connecting(int) {}
@@ -121,6 +123,16 @@ int snapshot_net(NetSnapshot* out, int max_out) {
 namespace idroid::trap {
 bool net_call(int n, const uint64_t* a, Sys* out);
 uint32_t net_ipv4_source() { return route_addr; }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  memcpy(dst, reinterpret_cast<void*>(src), n);
+  return true;
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  memcpy(reinterpret_cast<void*>(dst), src, n);
+  return true;
+}
 }
 
 using namespace idroid;
