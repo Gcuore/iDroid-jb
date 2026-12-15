@@ -323,21 +323,34 @@ public final class SileoBootstrapTest {
 
             File rootRepair = tmp.resolve("root-repair").toFile();
             SileoBootstrap.installOrRefresh(apk1, rootRepair, true);
+            File pkgClientSrc = new File(rootRepair, "usr/libexec/idroid-pkgclient");
+            check(pkgClientSrc.getParentFile().mkdirs() || pkgClientSrc.getParentFile().isDirectory(),
+                    "create usr/libexec for pkgclient");
+            byte[] pkgClientBytes = "idroid-pkgclient-bin".getBytes(StandardCharsets.UTF_8);
+            Files.write(pkgClientSrc.toPath(), pkgClientBytes);
             File repairJbSileo = new File(rootRepair, "private/var/jb/Applications/Sileo.app/Sileo");
+            File repairJbGiveMeRoot = new File(rootRepair, "private/var/jb/Applications/Sileo.app/giveMeRoot");
             File userContainerApp = new File(rootRepair,
                     "private/var/containers/Bundle/Application/USER-IPA-UUID/Sileo.app");
             check(userContainerApp.mkdirs(), "create marker-free user IPA container Sileo.app");
             Files.write(new File(userContainerApp, "Info.plist").toPath(),
                     "<string>org.coolstar.SileoStore</string>".getBytes(StandardCharsets.UTF_8));
             File userContainerBin = new File(userContainerApp, "Sileo");
+            File userContainerHelper = new File(userContainerApp, "giveMeRoot");
+            byte[] userIpaHelper = "user-ipa-custom-helper".getBytes(StandardCharsets.UTF_8);
             Files.write(userContainerBin.toPath(), userIpaNoEnt);
+            Files.write(userContainerHelper.toPath(), userIpaHelper);
             Files.write(repairJbSileo.toPath(), strippedSameBuild);
 
             SileoBootstrap.installOrRefresh(apkEntitled, rootRepair, true);
             check(SileoBootstrap.hasNoSandboxEntitlement(SileoBootstrap.readAll(repairJbSileo)),
                     "stripped jb Sileo binary with matching LC_UUID repaired from archive");
+            check(java.util.Arrays.equals(pkgClientBytes, SileoBootstrap.readAll(repairJbGiveMeRoot)),
+                    "managed rootless Sileo giveMeRoot refreshed from idroid-pkgclient");
             check(java.util.Arrays.equals(userIpaNoEnt, SileoBootstrap.readAll(userContainerBin)),
-                    "marker-free user Sileo IPA in container survives refresh unchanged");
+                    "marker-free user Sileo IPA main executable survives refresh unchanged");
+            check(java.util.Arrays.equals(userIpaHelper, SileoBootstrap.readAll(userContainerHelper)),
+                    "marker-free user Sileo IPA giveMeRoot survives refresh unchanged");
 
             // A differently built/versioned Sileo lacking the entitlement must remain untouched.
             Files.write(repairJbSileo.toPath(), otherBuildNoEnt);
