@@ -21,6 +21,7 @@ Identity g_id;
 bool g_loaded = false;
 Smbios g_smbios;
 bool g_smbios_loaded = false;
+char g_serial_override[64] = {};
 unsigned g_scale = 3;
 
 void fill_random(void* buf, size_t len) {
@@ -328,6 +329,19 @@ bool ipad() { return strncmp(get().machine, "iPad", 4) == 0; }
 
 bool ios() { return phone() || ipad(); }
 
+void set_serial_override(const char* serial) {
+  if (!serial || !serial[0]) {
+    g_serial_override[0] = '\0';
+  } else {
+    snprintf(g_serial_override, sizeof g_serial_override, "%s", serial);
+  }
+  if (g_smbios_loaded && g_serial_override[0] != '\0' && strcmp(g_smbios.serial, g_serial_override) != 0) {
+    snprintf(g_smbios.serial, sizeof g_smbios.serial, "%s", g_serial_override);
+    char hp[path::kMax];
+    if (path::resolve("/private/var/idroid/smbios.conf", true, hp) == 0) save_smbios(hp, g_smbios);
+  }
+}
+
 const Smbios& smbios() {
   if (g_smbios_loaded) return g_smbios;
   g_smbios_loaded = true;
@@ -340,9 +354,18 @@ const Smbios& smbios() {
     struct stat st;
     if (stat(hp, &st) == 0 && st.st_size > 0) {
       load_smbios_file(hp, g_smbios);
+      if (g_serial_override[0] != '\0' && strcmp(g_smbios.serial, g_serial_override) != 0) {
+        snprintf(g_smbios.serial, sizeof g_smbios.serial, "%s", g_serial_override);
+        save_smbios(hp, g_smbios);
+      }
     } else {
+      if (g_serial_override[0] != '\0') {
+        snprintf(g_smbios.serial, sizeof g_smbios.serial, "%s", g_serial_override);
+      }
       save_smbios(hp, g_smbios);
     }
+  } else if (g_serial_override[0] != '\0') {
+    snprintf(g_smbios.serial, sizeof g_smbios.serial, "%s", g_serial_override);
   }
   return g_smbios;
 }

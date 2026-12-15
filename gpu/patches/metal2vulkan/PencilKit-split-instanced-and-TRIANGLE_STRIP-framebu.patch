@@ -1,0 +1,504 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <nomu78@iwink.jp>
+Date: Tue, 15 Dec 2026 23:22:58 +0000
+Subject: [PATCH] PencilKit: split instanced and TRIANGLE_STRIP
+ framebuffer-fetch draws and fix Adreno subpass barrier
+
+Extend framebuffer-fetch draw splitting to cover instanced draws (excluding pipelines with divided instance-rate vertex bindings), point lists, and triangle strips (excluding indexed restart-enabled strips when culling, fragment FrontFacing, or two-sided stencil can observe facing), preserving deferred Adreno own_inputs pass upgrades and skipping restarts between consecutive split fetch draws. Also keep BY_REGION subpass barriers active between consecutive in-place draws on Qualcomm proprietary drivers (adreno_two_subpasses) and include attachment read access masks in the subpass self-dependency.
+
+Upstream-Status: Pending
+Signed-off-by: tqmane <nomu78@iwink.jp>
+---
+ crates/metal2vulkan-runtime/src/render.rs     |  46 +++
+ .../src/render_encoder.rs                     | 263 +++++++++++++++++-
+ .../metal2vulkan-runtime/src/render_pass.rs   |   6 +-
+ .../src/tests/indirect.rs                     |   2 +
+ 4 files changed, 304 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 8b393dda5b01b1c2947543d3e462dc2b33ff300b..ec3a447d1fcd2b664edcc74a64e46bcf66ac22c3 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -462,6 +462,10 @@ pub(crate) struct Draws {
+     /// Whether a draw must be at base instance 0: a binding has a divisor other than 1 and the
+     /// device does not report `supportsNonZeroFirstInstance` (VUID-vkCmdDraw-pNext-09461).
+     pub(crate) first_instance_zero: bool,
++    /// Whether any vertex binding has an instance-rate divisor other than 1 (step rate != 1 or
++    /// constant); splitting instanced draws by advancing `first_instance` would fetch the wrong
++    /// element for such bindings.
++    pub(crate) has_divided_instances: bool,
+     /// Whether the vertex function is post-tessellation: the content draws patches alone, through
+     /// its patch-class `VkPipeline`, and reads the encoder's tessellation factor buffer.
+     pub(crate) patches: bool,
+@@ -477,6 +481,8 @@ pub(crate) struct Draws {
+     pub(crate) selects_viewport: bool,
+     /// The fragment function reads the primitive's index within the draw.
+     pub(crate) reads_primitive_id: bool,
++    /// The fragment function reads the `FrontFacing` SPIR-V builtin (`[[front_facing]]`).
++    pub(crate) reads_front_facing: bool,
+     /// A vertex function reads a draw base, which may be its `[[base_vertex]]`.
+     pub(crate) reads_draw_bases: bool,
+     /// The push offset of the bit the fragment function keeps its fragments for
+@@ -1937,6 +1943,7 @@ fn draws(
+         .collect::<Vec<_>>();
+     let strides = (bindings.iter()).any(|b| matches!(b.stride, BindingStride::PerBind { .. }));
+     let divided = (pipeline.vertex_input.bindings.iter()).any(|binding| binding.divisor != 1);
++    let reads_front_facing = fragment_reads_front_facing(&pipeline.stages);
+     // Only a fragment stage states them.
+     let mut own_pixel: Vec<u32> = (pipeline.stages.iter())
+         .flat_map(|stage| stage.own_pixel_textures.iter().copied())
+@@ -1988,6 +1995,7 @@ fn draws(
+         offsets,
+         blocks,
+         first_instance_zero: divided && !nonzero_first_instance,
++        has_divided_instances: divided,
+         patches: pipeline.graphics.tessellation.is_some(),
+         control_point_index_type: (pipeline.graphics.tessellation.as_ref())
+             .map_or(TessellationControlPointIndexType::None, |t| {
+@@ -1995,6 +2003,7 @@ fn draws(
+             }),
+         selects_viewport: pipeline.graphics.writes_viewport_index,
+         reads_primitive_id: pipeline.graphics.reads_primitive_id,
++        reads_front_facing,
+         reads_draw_bases: pipeline
+             .dependencies
+             .iter()
+@@ -2004,6 +2013,43 @@ fn draws(
+     Ok((draws, (numbered, constexprs)))
+ }
+ 
++/// Whether any fragment stage's SPIR-V module decorates an input with `BuiltIn FrontFacing`.
++fn fragment_reads_front_facing(stages: &[metal2vulkan::pipeline::StageModule]) -> bool {
++    const OP_FUNCTION: u32 = 54;
++    const OP_DECORATE: u32 = 71;
++    const OP_MEMBER_DECORATE: u32 = 72;
++    const DECORATION_BUILTIN: u32 = 11;
++    const BUILTIN_FRONT_FACING: u32 = 17;
++    stages
++        .iter()
++        .filter(|s| s.stage == metal2vulkan::vk::ShaderStage::FRAGMENT)
++        .any(|s| {
++            let words = &s.spirv;
++            let mut i = 5usize; // SPIR-V 5-word header
++            while i < words.len() {
++                let head = words[i];
++                let count = (head >> 16) as usize;
++                let op = head & 0xffff;
++                if count == 0 || i + count > words.len() || op == OP_FUNCTION {
++                    break;
++                }
++                if (op == OP_DECORATE
++                    && count >= 4
++                    && words[i + 2] == DECORATION_BUILTIN
++                    && words[i + 3] == BUILTIN_FRONT_FACING)
++                    || (op == OP_MEMBER_DECORATE
++                        && count >= 5
++                        && words[i + 3] == DECORATION_BUILTIN
++                        && words[i + 4] == BUILTIN_FRONT_FACING)
++                {
++                    return true;
++                }
++                i += count;
++            }
++            false
++        })
++}
++
+ /// The stride source of `pipeline`'s fixed-function vertex binding `binding`, whose stride is set
+ /// per bind: the largest vertex alignment of the attributes it holds, and where they end.
+ fn per_bind(pipeline: &RenderPipeline, binding: u32) -> BindingStride {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index efd2b98b6718e8f68ea3d1aca6b94d4dddd0bd43..90607d0cb9571f66173d28e6fdfb73286029391a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1087,6 +1087,9 @@ pub struct RenderCommandEncoder {
+     /// other draw since: the next such draw orders its reads after it by the in-pass barrier, as
+     /// each of its own triangles does, and needs no restart ([`Self::order_fetch_split`]).
+     fetch_split_tail: bool,
++    /// True while inside a split framebuffer-fetch draw loop so nested splits do not restart the
++    /// render pass on every iteration.
++    splitting_fetch: bool,
+     /// A draw was recorded in the current rendering instance: since the pass began, or since the
+     /// last interrupt began it again.
+     drew_here: bool,
+@@ -1212,6 +1215,7 @@ impl CommandBuffer {
+                     pixel_owed: false,
+                     in_place_first_pending: true,
+                     fetch_split_tail: false,
++                    splitting_fetch: false,
+                     drew_here: false,
+                     inputs: None,
+                     inputs_bound: false,
+@@ -3215,8 +3219,13 @@ impl RenderCommandEncoder {
+     fn in_place_ordered(&mut self) -> Result<(), Error> {
+         // Even after an ordinary draw or a restart make the load visible to the first
+         // input read. Rasterization order covers the later input reads in this subpass.
+-        self.pixel_owed =
+-            self.in_place_first_pending || (self.pixel_owed && !self.core.raster_order);
++        // On Qualcomm proprietary drivers (adreno_two_subpasses), keep hardware rasterization-order
++        // attachment access active for intra-draw and indirect draws (e.g. PencilKit stroke baking
++        // and backboardd UI compositing), while still issuing the lightweight on-tile BY_REGION
++        // subpass barrier between consecutive draws in the same pass so rapid in-place writes are
++        // never dropped.
++        self.pixel_owed = self.in_place_first_pending
++            || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses));
+         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
+         self.in_place_first_pending = false;
+         self.building().count(Metric::AttachmentInPlaceReads);
+@@ -3310,6 +3319,9 @@ impl RenderCommandEncoder {
+     /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
+     /// split of a rendering instance still orders the load.
+     fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
++        if self.splitting_fetch {
++            return Ok(());
++        }
+         // The first split must order the load even before the first draw has begun rendering.
+         self.rendering()?;
+         if self.drew {
+@@ -4393,7 +4405,9 @@ impl RenderCommandEncoder {
+         // Restart before the list to store and reload the attachments. On Adreno 750 this
+         // avoids black edges on in-place reads, without copying attachments per triangle.
+         // Skip draws whose shaders can observe the split or whose results prevent it.
+-        if self.can_upgrade_own_inputs && !draws.in_place_colors.is_empty() {
++        if self.can_upgrade_own_inputs
++            && (!draws.in_place_colors.is_empty() || !draws.fetched.is_empty())
++        {
+             self.ensure_own_inputs(true)?;
+         }
+         let Some(state) = &self.pipeline else {
+@@ -4401,25 +4415,175 @@ impl RenderCommandEncoder {
+         };
+         let compiled = &state.inner.compiled;
+         let draws = &compiled.draws;
+-        let separate_fetch_triangles = self.own_inputs()
++        let is_point = topology == vk::PrimitiveTopology::POINT_LIST;
++        let is_list = topology == vk::PrimitiveTopology::TRIANGLE_LIST;
++        let is_strip = topology == vk::PrimitiveTopology::TRIANGLE_STRIP;
++        let separate_fetch_base = self.own_inputs()
+             && !self.core.raster_order
+             && self.pass.samples == vk::SampleCountFlags::TYPE_1
+             && !self.results.open()
+-            && topology == vk::PrimitiveTopology::TRIANGLE_LIST
+-            && !restart
+-            && instances.is_some_and(|[count, _]| count == 1)
+-            && !draws.in_place_colors.is_empty()
++            && (!draws.in_place_colors.is_empty() || !draws.fetched.is_empty())
+             && draws.planes_fetched.is_empty()
+             && !draws.patches
+             && !draws.reads_primitive_id
+             && !draws.writes_memory
+             && draws.stencil_bit.is_none();
++        // Split instanced framebuffer-fetch draws (e.g. PencilKit dab/particle stamps) so each
++        // instance observes the prior instance's color attachment writes on devices without
++        // VK_EXT_rasterization_order_attachment_access. Skip pipelines with divided instance-rate
++        // vertex bindings (divisor != 1) because advancing first_instance per draw alters which
++        // attribute element is fetched.
++        if separate_fetch_base
++            && !draws.reads_draw_bases
++            && !draws.has_divided_instances
++            && instances.is_some_and(|[count, base]| count > 1 && base.checked_add(count).is_some())
++        {
++            let Some([count, base]) = instances else { unreachable!() };
++            match call {
++                Call::Direct {
++                    vertex_start,
++                    vertex_count,
++                } => {
++                    self.order_fetch_split(fetch_split_tail)?;
++                    let was_splitting = self.splitting_fetch;
++                    self.splitting_fetch = true;
++                    let mut res = Ok(());
++                    for inst in 0..count {
++                        res = self.draw(
++                            (topology, restart),
++                            Call::Direct {
++                                vertex_start,
++                                vertex_count,
++                            },
++                            Some([1, base + inst]),
++                        );
++                        if res.is_err() {
++                            break;
++                        }
++                    }
++                    self.splitting_fetch = was_splitting;
++                    if res.is_ok() {
++                        self.fetch_split_tail = true;
++                    }
++                    return res;
++                }
++                Call::Indexed {
++                    index_count,
++                    indices,
++                    base_vertex,
++                } => {
++                    self.order_fetch_split(fetch_split_tail)?;
++                    let was_splitting = self.splitting_fetch;
++                    self.splitting_fetch = true;
++                    let mut res = Ok(());
++                    for inst in 0..count {
++                        res = self.draw(
++                            (topology, restart),
++                            Call::Indexed {
++                                index_count,
++                                indices,
++                                base_vertex,
++                            },
++                            Some([1, base + inst]),
++                        );
++                        if res.is_err() {
++                            break;
++                        }
++                    }
++                    self.splitting_fetch = was_splitting;
++                    if res.is_ok() {
++                        self.fetch_split_tail = true;
++                    }
++                    return res;
++                }
++                _ => {}
++            }
++        }
++        // Metal sets primitive restart on triangle strips unconditionally. Non-indexed
++        // (Call::Direct) draws never trigger restart; indexed restart-enabled strips can only be
++        // split safely when neither culling, fragment `[[front_facing]]`, nor two-sided stencil
++        // state can observe triangle winding parity (since restart indices reset strip parity).
++        let facing_observable = self.cull_mode != CullMode::None
++            || draws.reads_front_facing
++            || (self.tests.stencil
++                && (self.tests.faces[0] != self.tests.faces[1]
++                    || self.stencil_reference[0] != self.stencil_reference[1]));
++        let separate_fetch_triangles = separate_fetch_base
++            && (is_point || is_list || is_strip)
++            && (!restart
++                || is_point
++                || (is_strip && (matches!(call, Call::Direct { .. }) || !facing_observable)))
++            && instances.is_some_and(|[count, _]| count == 1);
+         if separate_fetch_triangles {
++            let set_strip_step_winding = |enc: &mut Self, saved: Winding, odd: bool| {
++                let want = match (saved, odd) {
++                    (Winding::Clockwise, false) | (Winding::CounterClockwise, true) => {
++                        Winding::Clockwise
++                    }
++                    (Winding::CounterClockwise, false) | (Winding::Clockwise, true) => {
++                        Winding::CounterClockwise
++                    }
++                };
++                if enc.winding != want {
++                    enc.set_front_facing_winding(want);
++                }
++            };
+             match call {
+                 Call::Direct {
+                     vertex_start,
+                     vertex_count,
+-                } if !draws.reads_draw_bases
++                } if is_point
++                    && !draws.reads_draw_bases
++                    && vertex_count > 1
++                    && vertex_start.checked_add(vertex_count).is_some() =>
++                {
++                    self.order_fetch_split(fetch_split_tail)?;
++                    for offset in 0..vertex_count {
++                        self.draw(
++                            (topology, restart),
++                            Call::Direct {
++                                vertex_start: vertex_start + offset,
++                                vertex_count: 1,
++                            },
++                            instances,
++                        )?;
++                    }
++                    self.fetch_split_tail = true;
++                    return Ok(());
++                }
++                Call::Indexed {
++                    index_count,
++                    indices,
++                    base_vertex,
++                } if is_point && index_count > 1 => {
++                    let size = match indices.index_type {
++                        IndexType::UInt16 => 2,
++                        IndexType::UInt32 => 4,
++                    };
++                    self.order_fetch_split(fetch_split_tail)?;
++                    for offset in 0..index_count {
++                        let indices = IndexBuffer {
++                            offset: indices.offset + u64::from(offset) * size,
++                            ..indices
++                        };
++                        self.draw(
++                            (topology, restart),
++                            Call::Indexed {
++                                index_count: 1,
++                                indices,
++                                base_vertex,
++                            },
++                            instances,
++                        )?;
++                    }
++                    self.fetch_split_tail = true;
++                    return Ok(());
++                }
++                Call::Direct {
++                    vertex_start,
++                    vertex_count,
++                } if is_list
++                    && !draws.reads_draw_bases
+                     && vertex_count > 3
+                     && vertex_count.is_multiple_of(3)
+                     && vertex_start.checked_add(vertex_count).is_some() =>
+@@ -4438,11 +4602,44 @@ impl RenderCommandEncoder {
+                     self.fetch_split_tail = true;
+                     return Ok(());
+                 }
++                Call::Direct {
++                    vertex_start,
++                    vertex_count,
++                } if is_strip
++                    && !draws.reads_draw_bases
++                    && vertex_count > 4
++                    && vertex_start.checked_add(vertex_count).is_some() =>
++                {
++                    let saved = self.winding;
++                    self.order_fetch_split(fetch_split_tail)?;
++                    let mut res = Ok(());
++                    for offset in 0..=(vertex_count - 3) {
++                        set_strip_step_winding(self, saved, (offset & 1) != 0);
++                        res = self.draw(
++                            (topology, restart),
++                            Call::Direct {
++                                vertex_start: vertex_start + offset,
++                                vertex_count: 3,
++                            },
++                            instances,
++                        );
++                        if res.is_err() {
++                            break;
++                        }
++                    }
++                    if self.winding != saved {
++                        self.set_front_facing_winding(saved);
++                    }
++                    if res.is_ok() {
++                        self.fetch_split_tail = true;
++                    }
++                    return res;
++                }
+                 Call::Indexed {
+                     index_count,
+                     indices,
+                     base_vertex,
+-                } if index_count > 3 && index_count.is_multiple_of(3) => {
++                } if is_list && index_count > 3 && index_count.is_multiple_of(3) => {
+                     let size = match indices.index_type {
+                         IndexType::UInt16 => 2,
+                         IndexType::UInt32 => 4,
+@@ -4466,6 +4663,47 @@ impl RenderCommandEncoder {
+                     self.fetch_split_tail = true;
+                     return Ok(());
+                 }
++                Call::Indexed {
++                    index_count,
++                    indices,
++                    base_vertex,
++                } if is_strip && index_count > 4 => {
++                    let size = match indices.index_type {
++                        IndexType::UInt16 => 2,
++                        IndexType::UInt32 => 4,
++                    };
++                    let saved = self.winding;
++                    self.order_fetch_split(fetch_split_tail)?;
++                    let mut res = Ok(());
++                    for offset in 0..=(index_count - 3) {
++                        if !restart {
++                            set_strip_step_winding(self, saved, (offset & 1) != 0);
++                        }
++                        let indices = IndexBuffer {
++                            offset: indices.offset + u64::from(offset) * size,
++                            ..indices
++                        };
++                        res = self.draw(
++                            (topology, restart),
++                            Call::Indexed {
++                                index_count: 3,
++                                indices,
++                                base_vertex,
++                            },
++                            instances,
++                        );
++                        if res.is_err() {
++                            break;
++                        }
++                    }
++                    if self.winding != saved {
++                        self.set_front_facing_winding(saved);
++                    }
++                    if res.is_ok() {
++                        self.fetch_split_tail = true;
++                    }
++                    return res;
++                }
+                 _ => {}
+             }
+         }
+@@ -4587,7 +4825,9 @@ impl RenderCommandEncoder {
+         // (`pixel_regions`), in place or through the feedback loop, else, through the loop, the
+         // global one a memory barrier owes; without the loop it copies again what it reads of
+         // what the earlier draws left out of date in the shadow.
+-        if (!draws.fetched.is_empty() || (self.own_inputs() && !draws.in_place_colors.is_empty()))
++        if (!draws.fetched.is_empty()
++            || (self.own_inputs()
++                && (!draws.in_place_colors.is_empty() || !draws.in_place_textures.is_empty())))
+             && self.drew
+         {
+             self.pixel_owed = true;
+@@ -6357,6 +6597,7 @@ impl RenderCommandEncoder {
+         self.pixel_owed = false;
+         self.wrote = false;
+         self.in_place_first_pending = true;
++        (self.drew_here, self.fetch_split_tail) = (false, false);
+         self.inputs_bound = false;
+         self.dirty = ALL;
+         self.topology = None;
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 2755925c3eae6b0fc2b8e9c0d1ad70c2bff70aeb..2973bd7aa36037ee7f0bce5f794d9241f974ac18 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -344,7 +344,8 @@ impl Shape {
+             let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+             let mut dst_stage = vk::PipelineStageFlags::FRAGMENT_SHADER
+                 | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+-            let mut src_access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
++            let mut src_access =
++                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+             let mut dst_access = vk::AccessFlags::INPUT_ATTACHMENT_READ
+                 | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                 | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+@@ -353,7 +354,8 @@ impl Shape {
+                     | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+                 src_stage |= ds_stage;
+                 dst_stage |= ds_stage;
+-                src_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
++                src_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
++                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+                 dst_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+             }
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index e932be642cf9d29851262a96387953a587eaf1fd..61b3977bde973a497c491ddc84e9f598bf40ee80 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -124,10 +124,12 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         offsets: None,
+         blocks: [None; crate::render::TABLES],
+         first_instance_zero: false,
++        has_divided_instances: false,
+         patches: false,
+         control_point_index_type: metal2vulkan::metal::TessellationControlPointIndexType::None,
+         selects_viewport: false,
+         reads_primitive_id: false,
++        reads_front_facing: false,
+         reads_draw_bases: false,
+         stencil_bit: None,
+     }

@@ -76,5 +76,9 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 void cpu_reads(uint32_t id);
 // Increments the surface's seed after GPU writes so CoreAnimation / PencilKit observe updates.
 void bump_seed(uint32_t id);
+// Before this process writes the pixels of surface `id` without a lock of the client's (the
+// scaler's copy into it): the GPU reads them at its next use, and the seed changes as at a
+// writer's unlock.
+void cpu_writes(uint32_t id);
 
 }  // namespace idroid::iosurface

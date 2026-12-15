@@ -26,7 +26,7 @@ struct Identity {
 // unique, internally consistent Apple hardware identity across IOKit, sysctl, gethostuuid,
 // and BSD network interfaces. Users may also customize /private/var/idroid/smbios.conf.
 struct Smbios {
-  char serial[24] = {};             // 12-char Apple serial (IOPlatformSerialNumber / serial-number)
+  char serial[64] = {};             // Apple serial (IOPlatformSerialNumber / serial-number)
   char mlb[32] = {};                // 17-char MLB serial (mlb-serial-number)
   char uuid_str[40] = {};           // uppercase UUIDv4 (IOPlatformUUID / kern.uuid)
   uint8_t uuid_bytes[16] = {};      // raw UUID bytes (gethostuuid)
@@ -46,6 +46,8 @@ unsigned display_scale();
 
 // Read once a process, from the root set at start.
 const Identity& get();
+// Optional CLI serial number override (--serial), synced into smbios() before fork.
+void set_serial_override(const char* serial);
 // Persistent per-device SMBIOS identity (initialized before fork in PID 1).
 const Smbios& smbios();
 // Whether the root is a phone's (the firmware iDroid was made for), a watch's, or a Mac's.

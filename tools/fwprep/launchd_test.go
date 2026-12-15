@@ -164,7 +164,7 @@ func TestDNSJob(t *testing.T) {
 // services, v19 dmd (which ScreenTimeAgent connects to), and v21-v22 fairplayd.H2/A2
 // (kept disabled to avoid FairPlayIOKit whitebox respawn loops).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -219,7 +219,7 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 		"com.apple.identityservicesd", "com.apple.syncdefaultsd",
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd", "com.apple.ind", "com.apple.devicecheckd",
-		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd",
+		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd", "com.apple.homed",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	original := map[string]any{
@@ -2261,30 +2261,44 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	if doc["IOGFlags"] != uint64(4) {
 		t.Errorf("IOGFlags = %#v, want 4", doc["IOGFlags"])
 	}
-	if ppmm, ok := doc["target-default-ppmm"].(float64); !ok || ppmm != 8.58 {
-		t.Errorf("target-default-ppmm = %#v, want 8.58", doc["target-default-ppmm"])
+	// 8.58 made 960x540 @ 2.0x the default on a 1920x1080@160 panel; 10.0 keeps it native.
+	if ppmm, ok := doc["target-default-ppmm"].(float64); !ok || ppmm != 10.0 {
+		t.Errorf("target-default-ppmm = %#v, want 10.0", doc["target-default-ppmm"])
 	}
 	scales, _ := doc["scale-resolutions"].([]any)
-	if len(scales) != 20 {
-		t.Fatalf("scale-resolutions len = %d, want 20", len(scales))
+	if len(scales) != 13 {
+		t.Fatalf("scale-resolutions len = %d, want 13", len(scales))
 	}
-	wantPairs := [][2]uint32{{3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}, {2340, 1080}}
-	for _, want := range wantPairs {
-		found := false
-		for _, item := range scales {
-			b, ok := item.([]byte)
-			if !ok || len(b) != 8 {
-				t.Fatalf("scale-resolutions entry = %T (len %d), want 8-byte []byte", item, len(b))
-			}
-			w := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
-			h := uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7])
-			if w == want[0] && h == want[1] {
-				found = true
-				break
+	pairs := make([][2]uint32, 0, len(scales))
+	for _, item := range scales {
+		b, ok := item.([]byte)
+		if !ok || len(b) != 8 {
+			t.Fatalf("scale-resolutions entry = %T (len %d), want 8-byte []byte", item, len(b))
+		}
+		pairs = append(pairs, [2]uint32{
+			uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]),
+			uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7]),
+		})
+	}
+	has := func(w, h uint32) bool {
+		for _, p := range pairs {
+			if p[0] == w && p[1] == h {
+				return true
 			}
 		}
-		if !found {
+		return false
+	}
+	for _, want := range [][2]uint32{{3840, 2160}, {2880, 1620}, {2560, 1440}, {2560, 1600}, {3440, 1440}, {2340, 1080}, {2400, 1080}} {
+		if !has(want[0], want[1]) {
 			t.Errorf("scale-resolutions missing %dx%d", want[0], want[1])
+		}
+	}
+	// Entries 1920px wide or smaller make CoreDisplay pick a scaled default (1280x720 @ 1.0x
+	// or 960x540 @ 2.0x) over the native 1920x1080 @ 1.0x; none may be listed, so that no
+	// HiDPI backing size fits a 1920px-wide or smaller panel.
+	for _, p := range pairs {
+		if p[0] <= 1920 {
+			t.Errorf("scale-resolutions lists %dx%d, which would replace native 1.0x on FHD panels", p[0], p[1])
 		}
 	}
 

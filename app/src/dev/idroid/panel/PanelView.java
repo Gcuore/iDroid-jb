@@ -36,6 +36,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -194,6 +195,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private boolean connected;
+    private ReadyRedraw readyRedraw;   // guarded by lock: only the current connection's fallback
     private boolean ready;             // guarded by lock; iOS said its Home Screen is up
     private long connectedAt;          // guarded by lock
     // Guarded by lock: the frames after iOS's word, how many there were then, how many were last
@@ -932,6 +934,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    static final class PerformanceSnapshot {
+        final long linkFrames;
+        final boolean connected, panelOn;
+        final int requestedHz;
+
+        private PerformanceSnapshot(long linkFrames, boolean connected, boolean panelOn, int requestedHz) {
+            this.linkFrames = linkFrames;
+            this.connected = connected;
+            this.panelOn = panelOn;
+            this.requestedHz = requestedHz;
+        }
+    }
+
+    PerformanceSnapshot performanceSnapshot() {
+        synchronized (lock) {
+            return new PerformanceSnapshot(linkFrames, connected, panelOn, requestedHz);
+        }
+    }
+
     /** The panel's rectangle in this view, and how many of this screen's pixels one of its own is. */
     void screen(RectF out) {
         synchronized (lock) { out.set(screen); }
@@ -1468,6 +1489,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (cpu) draw();
     }
 
+    private int guestBrightness = -1;  // main thread
+
+    void applyBrightness(Activity a) {
+        WindowBrightness.apply(a, guestBrightness);
+    }
+
+    @Override
+    public void onBrightness(PanelLink source, int percent) {
+        post(() -> {
+            synchronized (lock) {
+                if (link != source) return;
+            }
+            guestBrightness = percent;
+            if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
+        });
+    }
+
     @Override
     public void onPower(PanelLink source, boolean on, int hz) {
         // A stopped reader may finish a packet after the replacement has sent its state.
@@ -1563,10 +1601,32 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         });
     }
 
+    // A disconnect can race the reader's postDelayed, or the view can detach before
+    // removeCallbacks. Don't retain the panel; check the connection again on delivery.
+    private static final class ReadyRedraw extends WeakReference<PanelView> implements Runnable {
+        ReadyRedraw(PanelView panel) { super(panel); }
+
+        @Override
+        public void run() {
+            PanelView panel = get();
+            if (panel == null) return;
+            synchronized (panel.lock) {
+                if (panel.readyRedraw != this) return;
+                panel.readyRedraw = null;
+            }
+            panel.draw();
+            panel.keepMoving();
+        }
+    }
+
     @Override
     public void onConnection(PanelLink source, boolean isConnected) {
+        ReadyRedraw previous, next;
         synchronized (lock) {
             if (link != source) return;
+            previous = readyRedraw;
+            next = isConnected ? new ReadyRedraw(this) : null;
+            readyRedraw = next;
             long now = SystemClock.uptimeMillis();
             boolean wasUp = up(now);
             if (isConnected && stats != null) stats.connection(android.os.SystemClock.elapsedRealtime());
@@ -1575,11 +1635,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (!isConnected) cursorVisible = false;
             if (wasUp) downSince = now;
         }
+        if (!isConnected) onBrightness(source, -1);
+        if (previous != null) removeCallbacks(previous);
         if (isConnected) {
             int q;
             synchronized (lock) { q = quarterTurns; }
             source.setDisplayQuarterTurns(q);
-            postDelayed(() -> { draw(); keepMoving(); }, readyAtLatest);
+            postDelayed(next, readyAtLatest);
         }
         if (!isConnected) {
             DisplayLink.cursorPos(this, 0, 0, 0, 0, 0, 0, false);

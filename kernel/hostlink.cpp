@@ -86,6 +86,7 @@ uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
+uint32_t g_brightness = 0;  // slider + 1, zero until CoreBrightness publishes a position
 uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
 uint32_t g_cursor_img_seq = 0;  // under g_lock
 uint32_t g_cursor_w = 0, g_cursor_h = 0;  // under g_lock
@@ -323,6 +324,7 @@ void* serve_client(void* arg) {
   std::vector<uint8_t> out;
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
+  uint32_t sent_brightness = 0;
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   uint32_t sent_cursor_img = 0;
   uint32_t sent_cursor_pos = 0;
@@ -343,7 +345,7 @@ void* serve_client(void* arg) {
     pthread_mutex_lock(&g_lock);
     while (true) {
       gone = client.gone;
-      power_changed = !gone && sent_power != g_power;
+      power_changed = !gone && (sent_power != g_power || sent_brightness != g_brightness);
       sensor = (gone || power_changed) ? 0 : sensor_changed();
       cursor_img = !gone && !power_changed && !sensor && client.wants_cursor &&
                    g_cursor_img_seq != 0 && sent_cursor_img != g_cursor_img_seq;
@@ -380,6 +382,7 @@ void* serve_client(void* arg) {
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+      hdr[3] = sent_brightness = g_brightness;
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;
@@ -1013,8 +1016,15 @@ void* volume_main(void* arg) {
           have_pending = false;  // what the last client could not take is not this one's
           have_in = 0;
           fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-          // What iOS has now: a link that comes back must not wait for a change.
-          if (have_last) send(client, last, sizeof last, MSG_DONTWAIT | MSG_NOSIGNAL);
+          // What iOS has now: a link that comes back must not wait for a change. Marked as
+          // the replay, for the app to drop it if the phone's volume is the newer one.
+          if (have_last) {
+            uint8_t replay[8];
+            memcpy(replay, &kVolumeReplayMagic, sizeof kVolumeReplayMagic);
+            memcpy(replay + sizeof kVolumeReplayMagic, last + sizeof kVolumeReplayMagic,
+                   sizeof replay - sizeof kVolumeReplayMagic);
+            send(client, replay, sizeof replay, MSG_DONTWAIT | MSG_NOSIGNAL);
+          }
         }
       }
     }
@@ -1054,7 +1064,13 @@ void* volume_main(void* arg) {
           uint32_t magic;
           memcpy(&magic, inrec, 4);
           // A volume the phone set goes to the guest, which applies it to iOS's own.
-          if (magic == kVolumeMagic) send(in, inrec, sizeof inrec, MSG_DONTWAIT | MSG_NOSIGNAL);
+          if (magic == kVolumeMagic) {
+            send(in, inrec, sizeof inrec, MSG_DONTWAIT | MSG_NOSIGNAL);
+            // The guest applies it: what a link that comes back is told is this, not the
+            // level from before the phone set its own.
+            memcpy(last, inrec, sizeof last);
+            have_last = true;
+          }
           have_in = 0;
         }
       } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
@@ -1418,6 +1434,15 @@ void torch_after_fork(bool child) {
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }
+
+void brightness(uint32_t slider) {
+  pthread_mutex_lock(&g_lock);
+  if (g_brightness != slider + 1) {
+    g_brightness = slider + 1;
+    pthread_cond_broadcast(&g_cond);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
 
 void power(bool on) {
   pthread_mutex_lock(&g_lock);

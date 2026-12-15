@@ -116,6 +116,13 @@
     <string name="time_left">剩余约 %1$s</string>
     <string name="notification_title_install">正在准备 iOS 固件</string>
     <string name="firmware_delete">删除下载</string>
+    <string name="staging_clean">清理未完成的安装</string>
+    <string name="staging_title">清理 %1$s 未完成的安装？</string>
+    <string name="staging_detail">仅删除已解包的临时文件。保留下载进度、本地 IPSW、已安装的系统及其数据。</string>
+    <string name="staging_working">正在清理安装临时文件…</string>
+    <string name="staging_cleared">已清理安装临时文件。</string>
+    <string name="staging_changed">所选设备或安装状态已变化，未删除任何文件。</string>
+    <string name="staging_failed">部分临时文件未能清理，请重试。</string>
 
     <string name="notice_title">iPhone 运行可能较慢</string>
     <string name="notice_banner_title">这台设备未达到 iDroid 的推荐配置</string>
@@ -126,7 +133,7 @@
     <string name="notice_continue">我知道了</string>
 
     <string name="first_boot_title">首次启动</string>
-    <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：那会结束 iOS。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
+    <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：这可能会中断设置。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
     <string name="first_boot_body_mac">macOS 首次启动会进入登录窗口并初始化桌面环境，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 在登录窗口使用初始账号 <b>darwin</b> 和密码 <b>darwin</b> 登录。\n• 屏幕默认支持原生触屏。下拉（或轻点）顶部中央的小刘海拉手可展开 Mac 控制栏，随时在原生触屏与<b>触控板</b>模式间切换（单指移动指针、轻点左键、按住半秒再滑动拖动窗口、双指右键或滚动）。\n• 可通过顶部控制栏或右下角悬浮 <b>⌨</b> 按钮打开 Android 键盘与 Mac 修饰键（悬浮按钮可在设置中关闭）。\n• 保持 iDroid 在前台、屏幕常亮，最好接上充电器。</string>
     <string name="first_boot_start">启动 iOS</string>
     <string name="first_boot_no_firmware">固件还没有安装。</string>
@@ -196,10 +203,17 @@
     <string name="settings_nav_bar">安卓导航栏</string>
     <string name="settings_nav_bar_on">始终显示在屏幕下方，从底部边缘上滑总是交给 iOS</string>
     <string name="settings_nav_bar_off">隐藏；从底部边缘滑动可能会让它重新出现</string>
+    <string name="location_access">Android 定位权限</string>
+    <string name="location_allowed">已允许。还需在客体系统中为各应用授权。</string>
+    <string name="location_denied">未允许。如需在地图中定位，请点按此处，进入“权限 → 位置信息”，允许仅在使用 iDroid 时访问。</string>
     <string name="settings_camera">iPhone 相机</string>
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
+    <string name="camera_wide">优先使用超广角</string>
+    <string name="camera_wide_detail">下次打开 iPhone 后置相机时使用最广视角。iOS 中的变焦标签保持不变。</string>
     <string name="settings_pip">画中画</string>
     <string name="settings_pip_on">返回安卓桌面时，在小窗中显示 %1$s</string>
+    <string name="stop_on_remove">划掉任务时关闭 iOS</string>
+    <string name="stop_on_remove_detail">从安卓最近任务中划掉 iPhone 会结束当前会话，未保存的内容可能丢失。仅返回桌面会继续运行。</string>
     <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
     <string name="settings_sileo">Sileo 与 rootless 环境</string>
     <string name="settings_sileo_detail">在 /var/jb 下安装 Procursus 命令行工具、dpkg/apt 与 Sileo</string>
@@ -223,6 +237,16 @@
     <string name="settings_watch_charger">手表放在充电器上</string>
     <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用电池</string>
+    <string name="settings_serial">序列号</string>
+    <string name="settings_serial_default">%1$s（默认）</string>
+    <string name="settings_serial_detail">向 %1$s（设置 › 通用 › 关于本机）报告的序列号。仅支持英文字母和数字；留空则恢复默认（%2$s）。重启 %1$s 后生效。</string>
+    <string name="settings_serial_random">随机生成</string>
+    <string name="settings_serial_invalid">请输入 1–32 位英文字母或数字。</string>
+    <string name="settings_serial_saved">序列号已保存，重启 %1$s 后生效。</string>
+    <string name="settings_serial_failed">保存序列号失败：%1$s</string>
+    <string name="settings_serial_restart">立即重启 %1$s？</string>
+    <string name="settings_serial_restart_detail">新的序列号会在下次启动时生效。重启会关闭当前运行中的 %1$s。</string>
+    <string name="settings_serial_restart_now">立即重启</string>
     <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
     <string name="settings_delete_system">删除系统</string>
     <string name="settings_delete_system_detail">释放已安装系统占用的存储空间</string>
@@ -263,10 +287,16 @@
     <string name="settings_turnip_ubwc_hint">启用 UBWC 和标志提示</string>
     <string name="settings_turnip_ubwc">启用 UBWC</string>
     <string name="settings_turnip_sysmem">系统内存回退模式</string>
+    <string name="settings_performance">性能浮层</string>
+    <string name="settings_performance_detail">显示交付帧率、屏幕刷新率和 iOS 请求帧率</string>
     <string name="settings_feedback">反馈问题</string>
     <string name="settings_feedback_detail">在 GitHub 上提交：问题报告、提问或建议</string>
+    <string name="feedback_prefill">使用以下信息打开问题表单</string>
+    <string name="feedback_chooser">不分享设备信息，前往 GitHub 选择</string>
     <string name="settings_logs">分享日志</string>
     <string name="settings_logs_detail">iOS、GPU 和安装过程的日志，打包成 ZIP 文件</string>
+    <string name="logs_text">文本日志</string>
+    <string name="logs_text_detail">如果 ZIP 上传失败，可以预览设备信息和日志片段。分享前请删除个人信息。</string>
     <string name="logs_collecting">正在收集日志…</string>
     <string name="logs_failed">收集日志失败：%1$s</string>
     <string name="settings_about">关于</string>
@@ -297,6 +327,16 @@
     <string name="update_failed">检查失败：%1$s</string>
 
     <string name="diag_title">启动与显示诊断</string>
+    <string name="boot_preparing">正在准备 iOS · %1$d 秒</string>
+    <string name="boot_panel">等待连接显示面板 · %1$d 秒</string>
+    <string name="boot_frame">等待首帧画面 · %1$d 秒</string>
+    <string name="boot_home">等待桌面就绪信号 · %1$d 秒</string>
+    <string name="boot_help">%1$s\n查看诊断</string>
+    <string name="boot_wait">继续等待</string>
+    <string name="boot_hide">本次隐藏</string>
+    <string name="boot_restart">重启 iOS</string>
+    <string name="boot_confirm">首次启动可能需要几分钟。强制重启可能丢失未保存的内容。本次启动摘要将保存在本机，可在「启动与显示诊断」中查看。</string>
+    <string name="boot_previous">上次重启前的记录</string>
     <string name="diag_none">本次应用运行期间没有本地启动记录。</string>
     <string name="diag_ended">已结束</string>
     <string name="diag_host">可用内存  %1$d / %2$d MiB\n安卓温控状态  %3$s</string>

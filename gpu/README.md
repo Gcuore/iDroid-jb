@@ -342,21 +342,23 @@ one per line, which replaces the host's `-v` for that boot.
 
 ## In-place attachment reads (`gpu/patches/metal2vulkan`)
 
-The attachment feedback loop requires both `VK_EXT_attachment_feedback_loop_layout` and
-`VK_EXT_attachment_feedback_loop_dynamic_state` with their respective features. Each draw
-enables the loop for colour only when it reads through it. Tile-image reads additionally
-require `VK_EXT_shader_tile_image` with colour reads and accelerated coherent access.
+The attachment feedback loop requires `VK_EXT_attachment_feedback_loop_layout`,
+`VK_EXT_attachment_feedback_loop_dynamic_state` and `VK_KHR_dynamic_rendering_local_read`
+with their respective features. A draw enables the loop for colour only when it
+reads through it. Tile-image reads also require `VK_EXT_shader_tile_image` with
+colour reads and accelerated coherent access.
 
 Without the loop (as on the Adreno 840 and Mali-G715), `metal2vulkan` uses a Vulkan
 render pass object. When the colour attachments support input usage, Metal's framebuffer
 fetch (`[[color(n)]]`) reads the current pixel with `subpassLoad` in `GENERAL` layout.
 
-Four changes in `gpu/patches/metal2vulkan` brought the App Library comparison against
+Four changes to `metal2vulkan` brought the App Library comparison against
 the copy-form reference from about 73,662 differing pixels to zero.
 
 - Clear `DontCare` colour loads to zero.
-- Enable `VK_EXT_rasterization_order_attachment_access` where available. With this feature,
-  skip per-draw in-pass barriers after the first load-to-read barrier.
+- Without the feedback loop, [upstream](https://github.com/steelbrain/metal2vulkan/pull/62)
+  enables `VK_EXT_rasterization_order_attachment_access` where available. With this
+  feature, iDroid skips per-draw barriers after the first load-to-read barrier.
 - Always order the load before the first in-place read with a `BY_REGION` barrier.
 - On Qualcomm proprietary drivers, use two subpasses for single-sample passes with at least
   one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
@@ -383,10 +385,13 @@ to fall back to non-coherent `HOST_VISIBLE` memory types (preferring `HOST_CACHE
 `aarch64` Android with `VK_DRIVER_ID_ARM_PROPRIETARY` when `Shared` coherence is active
 and `vkMapMemory` maps the imported pages in-place at the caller's pointer (leveraging
 ARMv8/v9 PIPT data caches so `Coherence` flush/invalidate covers cross-process `memfd`
-aliases). `gpu/patches/reims-vgpu` extends `EscapedCopies` `use_heap` declarations to
-direct non-coherent imports so escaped GPU-address-only accesses receive submission flush
-and completion invalidate without CPU copy-in. All other platforms and drivers keep the
-`HOST_COHERENT`-only requirement and copy fallback.
+aliases). Other platforms and drivers keep the `HOST_COHERENT` requirement and copy fallback.
+
+For direct non-coherent imports, `EscapedCopies` needs no CPU copy. A command that
+can read through an address outside its bindings declares the block with
+`declare_read_block` for a flush before submission. A possible write uses `use_heap`
+and also invalidates the block on completion. Declaring a heap alone costs no cache
+maintenance. Bound buffers and textures still name their own ranges.
 
 `logicOp` and `dualSrcBlend` are optional too in iDroid's metal2vulkan profile. A driver
 without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
@@ -400,8 +405,14 @@ the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
 On devices without rasterization ordering, eligible single-sample triangle-list
-draws that use `[[color(n)]]` restart the render pass once before the first
-triangle. An in-pass barrier lets in-place reads see earlier triangles' writes.
+draws that use `[[color(n)]]`, or whose extended-range blend is computed in the
+shader, restart the render pass once before the first triangle. An in-pass barrier
+lets in-place reads see earlier triangles' writes.
+The restart is left out where the draw before, in the same rendering instance,
+was itself such a split draw: the in-pass barrier orders it as it orders the
+split's own triangles. On an Adreno 750 this removed 40 to 50% of the restarts
+Core Animation's material layers cause; the `reims-vgpu: passes over` line in the
+GPU host's log counts them.
 The workaround skips draws with visibility results and
 non-indexed draws whose vertex shader reads draw bases.
 
@@ -410,17 +421,19 @@ non-indexed draws whose vertex shader reads draw bases.
 The runtime renders into `RGB8_444_2P` and `RGB8_420_2P` through an `RGBA16Float`
 image allocated on first use. For [4:2:0](https://github.com/steelbrain/metal2vulkan/pull/57),
 the store writes the green plane at full size and averages blue and red over each
-2 × 2 group for the other plane. The converted `YCBCR8_420_2P` and `YCBCR8_444_2P`
-formats support reading and sampling. On Adreno 840 the [integer conversion
+2 × 2 group for the other plane. A render target of `RGB8_420_2P` needs even
+dimensions. The converted `YCBCR8_420_2P`, `YCBCR8_444_2P` and `YCBCR10_420_2P`
+formats also render through a float image. A store converts its colours back
+to the planes using the texture's range and matrix. On Adreno 840 the [integer conversion
 fix](https://github.com/steelbrain/metal2vulkan/pull/55) covers reads, nearest samples
 and gathers. Linear filtering uses the device's plane samples.
 
 Photos requests `ShaderRead | ShaderWrite | RenderTarget` on a two-plane photo.
 Camera requests `ShaderWrite | RenderTarget | PixelFormatView` on an `RGB8_420_2P`
 target. The [texture keeps the declared usage](https://github.com/steelbrain/metal2vulkan/pull/60).
-Its planes support reads, and the two RGB formats support rendering. A shader
-write through a slot still lacks a storage element. A converted format can be read
-with render usage declared, but a pass into it fails.
+Its planes support reads. A shader write through a slot still lacks a storage
+element. A converted 4:2:0 texture of odd width or height can be created and read,
+but the runtime refuses a render pass into it.
 
 For a WebKit mask that multiplies an `RGB10A8_2P_XR10` destination, the
 [fixed-function blend](https://github.com/steelbrain/metal2vulkan/pull/58)
@@ -430,9 +443,28 @@ With destination codes `(512, 256, 984, 191)` and a mask of
 `(1.25, 0.25, -0.25, 0.5)`, that path on Adreno 840 and native Metal on M4 Pro
 both produced `(544, 352, 234, 96)`. The alpha plane blends separately.
 
+When host pages need a copy, binding a vertex or fragment buffer syncs the
+whole buffer, including the bytes before the binding offset. A draw marks
+only the active pipeline's writable slots for writeback. Upstream's
+[block check](https://github.com/steelbrain/reims-vgpu/pull/273) can also
+rule out writes to an entire block. The first writable use of each 4 KiB
+chunk still needs a snapshot even when the bytes match.
+
+A `replaceRegion:` upload through a staging buffer can return before the GPU
+finishes the blit. With `COMMIT_ORDER` and `SURFACE_ORDER`, the copy queue
+signals its timeline and each other queue waits on the GPU for the latest
+published upload. Commit order alone let a concurrent `metaltri` reader on
+Adreno 840 see the previous pixels. The bundle waits for completion on the
+CPU for readback, shared exports, reserve reuse and uploads it cannot publish.
+
 A `set_bytes` copy read as a 64-bit integer exposed a separate compiler issue on
 Adreno 840. See [splitting a 64-bit integer on Adreno 840](../docs/gpu/adreno-integer-words.md)
 for the two Vulkan operations that separate the words without losing bits.
+
+On Linux and Android the completion thread can wait on a submission's
+`SYNC_FD` and a host wakeup `eventfd`. This avoids busy polling in some
+drivers' timeline waits. The thread uses the timeline wait when it needs to
+watch event semaphores or the device cannot export a fence for that submission.
 
 ## What does not work yet
 
@@ -472,32 +504,37 @@ has them).
 
 ## The patches
 
-`gpu/patches/NAME/` is this tree's changes to one upstream source as a series:
-`NNNN-subject.patch`, each one change with its reason (`git format-patch`'s, applied in order by
-`git am`). In `work/src/NAME` the series is the branch `idroid`: the pinned commit, then what
-`prepare.sh` does to it where there is one, then a commit for each patch.
-`refs/idroid/base` names the commit the series starts after.
+`gpu/patches/NAME/` is this tree's changes to one upstream source as a series: unnumbered
+`<slug>.patch` files (each one change with its reason, written by `git format-patch` without a
+numeric prefix; duplicate slugs in the same series are disambiguated as `<slug>-2.patch`,
+`<slug>-3.patch`, …) listed in apply order in `gpu/patches/NAME/series` (one filename per line,
+blank lines and `#` comments ignored, applied by `git am`). In `work/src/NAME` the series is the
+branch `idroid`: the pinned commit, then what `prepare.sh` does to it where there is one, then a
+commit for each patch. `refs/idroid/base` names the commit the series starts after.
 
 ```sh
 scripts/gpu-sources.sh          # says whether each working copy matches its patches; applies them
                                 # anew where they or the pin changed and the copy holds no work
-scripts/gpu-sources.sh save     # the working copy's commits -> gpu/patches/NAME (commit those)
+scripts/gpu-sources.sh save     # the working copy's commits -> gpu/patches/NAME/*.patch + series
 ```
 
 - **A new change** is a new commit on `idroid`, its message saying what and why, with a
   `Signed-off-by:` and an `Upstream-Status:` line (below). Then `save`.
 - **A change to an existing patch** goes into that patch's commit:
   `git commit --fixup=<its commit>`, then `git rebase -i --autosquash refs/idroid/base`. Then
-  `save`; only the patches that changed are written again.
+  `save`; only the patches that changed (and `series` if the order or filenames changed) are
+  written again. Inserting, reordering, or dropping a patch no longer renumbers other patch files.
 - **A newer upstream commit:** change the source's line in `gpu/sources.lock` and run
   `scripts/gpu-sources.sh`. It fetches
   the commit, prepares it and applies the series three-way. Where a patch no longer applies,
   `git am` stops at that patch with the conflict in the files: resolve it, `git am --continue`,
   and `save` once the series is through. A patch upstream has taken whole is left out, and the
-  script says so: `save` then drops it from `gpu/patches`.
+  script says so: `save` then drops it from `gpu/patches` and `series` (and removes `series` if
+  no patches remain).
 - **A patch sent upstream:** each patch's message ends with `Upstream-Status:` `Pending` (not
   sent), `Submitted <url>`, or `Inappropriate [why]` (iDroid's alone, as the first of
-  `reims-vgpu`'s). Once upstream has it, delete the patch and move the pin past it.
+  `reims-vgpu`'s). Once upstream has it, delete the patch and its `series` entry (or drop its
+  commit and run `save`) and move the pin past it.
 
 The patches of a source apply in order, and a later one may build on an earlier one's lines:
 `iDroid:` in a message names the commit of this repository (and its pull request) the change came

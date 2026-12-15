@@ -45,4 +45,8 @@ void init_panel_power();
 // tablets snap back to landscape without requiring a physical rotation.
 void note_springboard_exec();
 
+// Override the platform serial number (IOPlatformSerialNumber and DeviceTree serial-number)
+// reported by IOKit. Empty or null keeps the registry's default.
+void set_serial(const char* serial);
+
 }  // namespace idroid::iokit

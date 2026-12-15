@@ -73,6 +73,7 @@ final class LogShare {
                 if (!f.isFile() && !home.equals(appFiles)) f = new File(appFiles, name);
                 if (seen.add(name)) tail(out, name, f, LOG_TAIL);
             }
+            if (seen.add(PREVIOUS)) tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
             for (String rel : GUEST_FILES) {
                 String entryName = "guest/" + new File(rel).getName();
                 if (seen.add(entryName)) tail(out, entryName, new File(home, rel), CRASH_TAIL);
@@ -82,6 +83,43 @@ final class LogShare {
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         });
+    }
+
+    // A small, editable alternative to an archive. No logcat, crash reports or file listing.
+    static String excerpt(Context c) {
+        File home = Kernel.home(c);
+        StringBuilder text = new StringBuilder(SettingsActivity.device(c));
+        appendExcerpt(text, new File(home, "gpu-probe.log"), 8192);
+        appendExcerpt(text, new File(home, "ikernel.log"), 24576);
+        return text.toString();
+    }
+
+    // At most 100 lines per file. Read one extra byte to recognize an exact line boundary.
+    static void appendExcerpt(StringBuilder text, File file, int limit) {
+        if (!file.isFile()) return;
+        try (RandomAccessFile r = new RandomAccessFile(file, "r")) {
+            long end = r.length(), start = Math.max(0, end - limit - 1);
+            byte[] buf = new byte[(int) (end - start)];
+            r.seek(start);
+            r.readFully(buf);
+            int first = buf.length;
+            int lines = 0;
+            while (first > 0) {
+                if (buf[--first] == '\n' && first < buf.length - 1 && ++lines == 100) {
+                    first++;
+                    break;
+                }
+            }
+            if (first == 0 && buf.length > limit) {
+                while (first < buf.length && buf[first++] != '\n') {}
+            }
+            if (first < buf.length) {
+                text.append("\n--- ").append(file.getName()).append(" ---\n")
+                        .append(new String(buf, first, buf.length - first, java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (IOException ignored) {
+            // A missing or truncated log does not prevent sharing the other one.
+        }
     }
 
     interface Contents {
@@ -200,6 +238,43 @@ final class LogShare {
             out.closeEntry();
         } catch (IOException e) {
             out.closeEntry();  // (one unreadable file does not spoil the rest)
+        }
+    }
+
+    private static final String PREVIOUS = "ikernel.previous.log";
+    private static final int PREVIOUS_BYTES = 64 * 1024;
+
+    // ProcessBuilder truncates ikernel.log even if the user only reopens the app to
+    // share a failure. Keep one bounded tail per device, never a growing log history.
+    static void beforeBoot(File home) {
+        File previous = new File(home, PREVIOUS);
+        File tmp = null;
+        try (RandomAccessFile in = new RandomAccessFile(new File(home, "ikernel.log"), "r")) {
+            long end = in.length();
+            long start = Math.max(0, end - PREVIOUS_BYTES);
+            in.seek(start == 0 ? 0 : start - 1);
+            int preceding = start == 0 ? '\n' : in.read();
+            byte[] data = new byte[(int) (end - start)];
+            in.readFully(data);
+            int offset = 0;
+            if (preceding != '\n') {
+                while (offset < data.length && data[offset++] != '\n') {}
+            }
+            if (offset == data.length) {
+                previous.delete();
+                return;
+            }
+            tmp = File.createTempFile("previous-boot-", ".tmp", home);
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(data, offset, data.length - offset);
+            }
+            if (!tmp.renameTo(previous)) previous.delete();
+            else tmp = null;
+        } catch (IOException ignored) {
+            // First boot, or no space. Never mislabel an older boot or block startup.
+            previous.delete();
+        } finally {
+            if (tmp != null) tmp.delete();
         }
     }
 

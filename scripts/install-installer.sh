@@ -20,3 +20,6 @@ fi
 if [ -f build/guest-installer/idroid-pkgclient ]; then
   dput build/guest-installer/idroid-pkgclient "$D/root/usr/libexec/idroid-pkgclient"
 fi
+if [ -f build/guest-installer/idroid-sensors.dylib ]; then
+  dput build/guest-installer/idroid-sensors.dylib "$D/root/usr/libexec/idroid-sensors.dylib"
+fi
