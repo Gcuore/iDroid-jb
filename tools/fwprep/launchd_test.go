@@ -161,10 +161,10 @@ func TestDNSJob(t *testing.T) {
 // v12 intelligentroutingd and generativeexperiencesd, v13 kept the iPad's fairplayd.A2, v14
 // the App Store's daemons, v15 duetexpertd and mobileassetd, v16 the Apple Account, iCloud
 // and Find My services, v17 bookassetd, v18 the Wallet and Screen Time widgets' data
-// services, v19 dmd (which ScreenTimeAgent connects to), and v20 fairplayd.H2/A2 (enabled
-// on demand for virtual-SEP / absd).
+// services, v19 dmd (which ScreenTimeAgent connects to), and v21-v22 fairplayd.H2/A2
+// (kept disabled to avoid FairPlayIOKit whitebox respawn loops).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -220,7 +220,6 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd", "com.apple.ind", "com.apple.devicecheckd",
 		"com.apple.financed", "com.apple.ScreenTimeAgent", "com.apple.dmd",
-		"com.apple.fairplayd.H2", "com.apple.fairplayd.A2",
 	}
 	jobKey := func(label string) string { return "/System/Library/LaunchDaemons/" + label + ".plist" }
 	original := map[string]any{
@@ -235,9 +234,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 		overrides[label] = true
 	}
-	const pruned = "com.apple.watchdogd"
-	original[jobKey(pruned)] = map[string]any{
-		"Label": pruned, "MachServices": map[string]any{"com.apple.watchdogd.example": true}}
+	const fairplay = "com.apple.fairplayd.A2"
+	original[jobKey(fairplay)] = map[string]any{
+		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{
@@ -294,8 +293,8 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	if jobs[installerJobKey] == nil {
 		t.Error("installer job missing")
 	}
-	if jobs[jobKey(pruned)] != nil {
-		t.Error("watchdogd still holds its Mach services")
+	if jobs[jobKey(fairplay)] != nil {
+		t.Error("fairplayd.A2 still holds its Mach services")
 	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
@@ -313,8 +312,8 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 			t.Errorf("%s still in disabled.plist", label)
 		}
 	}
-	if disabled[pruned] != true {
-		t.Error("watchdogd not in disabled.plist")
+	if disabled[fairplay] != true {
+		t.Error("fairplayd.A2 not in disabled.plist")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")

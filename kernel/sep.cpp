@@ -711,10 +711,9 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
                           obytes, ret_out);
     }
 
-    case 43: {  // aks_operation(handle, DER SET) — log decoded op + return empty DER SET
+    case 43: {  // aks_operation(handle, DER SET) — return empty DER SET
       static constexpr uint8_t kEmptySet[] = {0x31, 0x00};
-      uint32_t cnt = g_sep ? g_sep->trace_count.fetch_add(1, std::memory_order_relaxed) : 0;
-      if (log_on(Log::kMissing) || cnt < 96) {
+      if (log_on(Log::kMissing)) {
         std::string summary = summarize_der_set(inband);
         logf("ikernel: vSEP AppleKeyStore(%s pid %d) sel=43(aks_op) handle=%lld der=%s ool_out=%llu",
              prog_base(g_exe_path), proc::self_pid(),
@@ -726,9 +725,7 @@ bool aks_method(uint32_t conn_type, uint32_t selector, const std::vector<uint64_
     }
 
     default: {
-      // Trace unhandled AppleKeyStore calls so future vSEP selectors can be implemented exactly.
-      uint32_t cnt = g_sep ? g_sep->trace_count.fetch_add(1, std::memory_order_relaxed) : 0;
-      if (log_on(Log::kMissing) || cnt < 96) {
+      if (log_on(Log::kMissing)) {
         char hex[193] = {};
         size_t n = inband.size() < 64 ? inband.size() : 64;
         for (size_t i = 0; i < n; ++i)

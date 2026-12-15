@@ -20,7 +20,6 @@
 #include "memobj.h"
 #include "proc.h"
 #include "sensors.h"
-#include "sep.h"
 #include "sysctl_reply.h"
 #include "trap.h"
 #include "vm.h"
@@ -526,12 +525,6 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       return Sys::ok();
     }
     const Entry* e = by_name(nm, nl);
-    if (sep::is_traced_daemon(g_exe_path)) {
-      const char* base = strrchr(g_exe_path, '/');
-      logf("ikernel: SEP sysctl_n2o(%s pid %d) %.*s -> %s",
-           base ? base + 1 : g_exe_path, proc::self_pid(), static_cast<int>(nl), nm,
-           e ? "found" : "missing");
-    }
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
       // Unknown: an OID that reads ENOENT until the guest writes a value.
@@ -603,12 +596,6 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1])) return location_value(a);
   const Entry* e = by_name(nm, a[1]);
-  if (sep::is_traced_daemon(g_exe_path)) {
-    const char* base = strrchr(g_exe_path, '/');
-    logf("ikernel: SEP sysctlbyname(%s pid %d) %.*s -> %s",
-         base ? base + 1 : g_exe_path, proc::self_pid(), static_cast<int>(a[1]), nm,
-         e ? "found" : "missing");
-  }
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);
     if (a[4] && a[1] < sizeof g_dyn[0].name) {  // a write: remember it

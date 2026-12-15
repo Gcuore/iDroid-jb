@@ -3346,7 +3346,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<int> found = match_all(m);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
-      if (sep::is_traced_daemon(g_exe_path)) {
+      if (log_on(Log::kMissing) && sep::is_traced_daemon(g_exe_path)) {
         const char* base = strrchr(g_exe_path, '/');
         logf("ikernel: SEP match(%s pid %d) %s -> %zu",
              base ? base + 1 : g_exe_path, proc::self_pid(), describe(m).c_str(), found.size());
@@ -3398,12 +3398,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string p = rd.cstr();
       int i = from_path(p);
       ILOG(kMissing, "IOKit path %s -> %d", p.c_str(), i);
-      if (sep::is_traced_daemon(g_exe_path)) {
-        const char* base = strrchr(g_exe_path, '/');
-        logf("ikernel: SEP path(%s pid %d) %s -> %d (%s)",
-             base ? base + 1 : g_exe_path, proc::self_pid(), p.c_str(), i,
-             i >= 0 ? g_nodes[i].name.c_str() : "not-found");
-      }
       out.ports.push_back(object_port(i));
       return true;
     }
@@ -3481,12 +3475,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t cap = rd.u32();
       Value snapshot;
       const Value* v = node_properties(node, snapshot).get(nm.c_str());
-      if (sep::is_traced_daemon(g_exe_path)) {
-        const char* base = strrchr(g_exe_path, '/');
-        logf("ikernel: SEP propbytes(%s pid %d) %s.%s -> %s",
-             base ? base + 1 : g_exe_path, proc::self_pid(), g_nodes[node].name.c_str(),
-             nm.c_str(), v ? "found" : "not-found");
-      }
       if (!v) { out.ret = kIOReturnNoResources; return true; }
       std::string bytes;
       if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
@@ -3514,12 +3502,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         v = node_properties(c, snapshot).get(nm.c_str());
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
-      if (sep::is_traced_daemon(g_exe_path)) {
-        const char* base = strrchr(g_exe_path, '/');
-        logf("ikernel: SEP prop(%s pid %d) %s.%s -> %s",
-             base ? base + 1 : g_exe_path, proc::self_pid(), g_nodes[node].name.c_str(),
-             nm.c_str(), v ? "found" : "not-found");
-      }
       if (log_on(Log::kMissing) &&
           (log_on(Log::kTrap) || !said_before(std::hash<std::string>()(nm) * 31 + static_cast<uint64_t>(node))))
         logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), v ? "found" : "not found");

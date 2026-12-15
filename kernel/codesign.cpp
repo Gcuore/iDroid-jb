@@ -20,10 +20,7 @@
 #include "path.h"
 #include "pidfd.h"
 #include "proc.h"
-#include "sep.h"
 #include "trap.h"
-
-namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -302,12 +299,6 @@ Sys csops(Ctx&, const uint64_t* a) {
   int32_t target_pid = pid ? pid : proc::self_pid();
   proc::ExecImage img;
   if (!proc::image_of(target_pid, gpath, sizeof gpath, &img)) return Sys::fail(d::ESRCH_);
-  if (sep::is_traced_daemon(g_exe_path)) {
-    const char* base = strrchr(g_exe_path, '/');
-    logf("ikernel: SEP csops(%s pid %d) target=%d(%s) op=%u usize=%llu",
-         base ? base + 1 : g_exe_path, proc::self_pid(), target_pid, gpath, ops,
-         static_cast<unsigned long long>(usize));
-  }
   const bool is_user_app = strncmp(gpath, "/private/var/containers/Bundle/Application/", 43) == 0 ||
                            strncmp(gpath, "/var/containers/Bundle/Application/", 35) == 0;
   switch (ops) {

@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v21\n"
+const launchdPruneVersion = "p1-2-v22\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -28,9 +28,14 @@ const launchdPruneVersion = "p1-2-v21\n"
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
-	// Absent IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd.H2 (iPhone) and
-	// fairplayd.A2 (iPad) are enabled on demand in launchdReenabledLabels so absd can reach
-	// com.apple.fairplayd.versioned against ikernel's virtual SEP / FairPlayIOKit layer.
+	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
+	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
+	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
+	// answer that never comes (or respawns fairplayd continuously when FairPlayIOKit sel=21's
+	// proprietary whitebox handshake cannot be satisfied); locationd makes one on a queue its
+	// listener waits on, and every client asking locationd hangs with it.
+	"com.apple.fairplayd.H2",
+	"com.apple.fairplayd.A2",
 	"com.apple.watchdogd",
 	"com.apple.DumpPanic",
 	"com.apple.dt.remotepairingdeviced",
@@ -336,8 +341,6 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
 	"com.apple.dmd",
-	"com.apple.fairplayd.H2",
-	"com.apple.fairplayd.A2",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
