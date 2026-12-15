@@ -38,6 +38,7 @@
 #include "object_list.h"
 #include "path.h"
 #include "proc.h"
+#include "sep.h"
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
@@ -92,7 +93,7 @@ constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 constexpr int32_t kIOReturnNoDevice = static_cast<int32_t>(0xe00002c0);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
-constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrapped keys
+// AppleKeyStore wrapped key operations live in kernel/sep.cpp.
 
 // The built-in panel the framebuffer service reports: CLI --panel override or the root's device (identity.h).
 #define kPanelWidth (g_panel_width ? g_panel_width : identity::get().panel_width)
@@ -654,17 +655,21 @@ void add_virtual_services() {
 
   // Publish com_apple_driver_FairPlayIOKit and AvpFairPlay so FairPlay/Absinthe daemons
   // (adid, absd, fairplayd) can open their user clients against our virtual SEP layer.
-  auto ensure_service = [&](const char* name) {
+  auto ensure_service = [&](const char* name, const char* uc_cls) {
     for (const auto& nd : g_nodes) {
       if (nd.cls == name) return;
     }
     Node svc;
     svc.name = svc.cls = name;
     svc.chain = {name, "IOService", "IORegistryEntry", "OSObject"};
+    svc.props.t = Value::kDict;
+    svc.props.dict = {{"IOClass", str(name)},
+                      {"IOProviderClass", str("IOResources")},
+                      {"IOUserClientClass", str(uc_cls)}};
     publish(std::move(svc));
   };
-  ensure_service("com_apple_driver_FairPlayIOKit");
-  ensure_service("AvpFairPlay");
+  ensure_service("com_apple_driver_FairPlayIOKit", "com_apple_driver_FairPlayIOKitUserClient");
+  ensure_service("AvpFairPlay", "AvpFairPlayUserClient");
 
   if (identity::mac()) {
     Node disk;
@@ -3341,14 +3346,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<int> found = match_all(m);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
-      {
+      if (sep::is_traced_daemon(g_exe_path)) {
         const char* base = strrchr(g_exe_path, '/');
-        const char* prog = base ? base + 1 : g_exe_path;
-        if (!strcmp(prog, "absd") || !strcmp(prog, "adid") ||
-            !strncmp(prog, "fairplay", 8) || !strcmp(prog, "mobileactivationd")) {
-          logf("ikernel: SEP match(%s pid %d) %s -> %zu",
-               prog, proc::self_pid(), describe(m).c_str(), found.size());
-        }
+        logf("ikernel: SEP match(%s pid %d) %s -> %zu",
+             base ? base + 1 : g_exe_path, proc::self_pid(), describe(m).c_str(), found.size());
       }
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
       else out.ports.push_back(iterator_port(found));
@@ -3397,6 +3398,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string p = rd.cstr();
       int i = from_path(p);
       ILOG(kMissing, "IOKit path %s -> %d", p.c_str(), i);
+      if (sep::is_traced_daemon(g_exe_path)) {
+        const char* base = strrchr(g_exe_path, '/');
+        logf("ikernel: SEP path(%s pid %d) %s -> %d (%s)",
+             base ? base + 1 : g_exe_path, proc::self_pid(), p.c_str(), i,
+             i >= 0 ? g_nodes[i].name.c_str() : "not-found");
+      }
       out.ports.push_back(object_port(i));
       return true;
     }
@@ -3474,6 +3481,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t cap = rd.u32();
       Value snapshot;
       const Value* v = node_properties(node, snapshot).get(nm.c_str());
+      if (sep::is_traced_daemon(g_exe_path)) {
+        const char* base = strrchr(g_exe_path, '/');
+        logf("ikernel: SEP propbytes(%s pid %d) %s.%s -> %s",
+             base ? base + 1 : g_exe_path, proc::self_pid(), g_nodes[node].name.c_str(),
+             nm.c_str(), v ? "found" : "not-found");
+      }
       if (!v) { out.ret = kIOReturnNoResources; return true; }
       std::string bytes;
       if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
@@ -3501,6 +3514,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         v = node_properties(c, snapshot).get(nm.c_str());
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
+      if (sep::is_traced_daemon(g_exe_path)) {
+        const char* base = strrchr(g_exe_path, '/');
+        logf("ikernel: SEP prop(%s pid %d) %s.%s -> %s",
+             base ? base + 1 : g_exe_path, proc::self_pid(), g_nodes[node].name.c_str(),
+             nm.c_str(), v ? "found" : "not-found");
+      }
       if (log_on(Log::kMissing) &&
           (log_on(Log::kTrap) || !said_before(std::hash<std::string>()(nm) * 31 + static_cast<uint64_t>(node))))
         logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), v ? "found" : "not found");
@@ -4039,82 +4058,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const uint8_t command = static_cast<uint8_t>(inband[kCommand]);
           obytes[kResult] = command == kGetKeyFromIndex ? kKeyIndexRangeError : kKeyNotFound;
         }
-      } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
-        // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
-        // has been unlocked since boot 4. A phone without a passcode: its keybag is open
-        // from boot on (what waits for "first unlock" goes ahead).
-        oscal[0] = 2 | 4;
-      } else if (cls == "AppleKeyStore" && selector == 10 && !inband.empty() && inband.size() <= 64) {
-        // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
-        // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
-        // that keeps a secret from whoever holds the files: a wrapped key is the key in an
-        // envelope (magic, class, then the key: 8 bytes longer, as AES key wrap makes it)
-        // that only unwraps as the class it was wrapped for.
-        uint32_t env[2] = {kWrappedKeyMagic, scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0};
-        if (inband_out < 8 + inband.size()) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = static_cast<uint32_t>(8 + inband.size());
-        obytes.resize(inband_out);
-        memcpy(obytes.data(), env, 8);
-        memcpy(obytes.data() + 8, inband.data(), inband.size());
-        if (scalar_out >= 1) oscal[0] = env[1];
-      } else if (cls == "AppleKeyStore" && selector == 11) {
-        // aks_unwrap_key(wrapped, class, handle) -> key
-        uint32_t env[2] = {};
-        if (inband.size() >= 8) memcpy(env, inband.data(), 8);
-        uint32_t cls_wanted = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
-        if (inband.size() <= 8 || env[0] != kWrappedKeyMagic || env[1] != cls_wanted ||
-            inband_out < inband.size() - 8) {
-          out.ret = kIOReturnBadArgument;  // not a key wrapped here, or for another class
-          return true;
-        }
-        inband_out = static_cast<uint32_t>(inband.size() - 8);
-        obytes.assign(inband.begin() + 8, inband.end());
-      } else if (cls == "AppleKeyStore" && selector == 0) {
-        // AppleKeyStoreUserClient::open — trivial no-op, keep out of SEP trace budget.
-      } else if (cls == "AppleKeyStore" && selector == 17) {
-        // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
-        // MobileKeyBag reads the integer "sls" as the device lock state. On a device
-        // without a passcode that state is 3 (disabled), distinct from selector 7's flags.
-        constexpr uint8_t state[] = {0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3};
-        if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
-          out.ret = kIOReturnBadArgument;
-          return true;
-        }
-        if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = sizeof state;
-        memcpy(obytes.data(), state, sizeof state);
-      } else if (cls == "AppleKeyStore" && selector == 35 && scalars.size() == 1 &&
-                 inband.empty() && scalar_out == 0 && inband_out > 0) {
-        // aks_get_extended_device_state(handle) returns a DER SET describing the virtual SEP's
-        // unlocked, no-passcode state: {"sls": 3 (disabled), "lks": 6 (no-passcode | unlocked)}.
-        constexpr uint8_t ext_state[] = {
-            0x31, 20,
-            0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3,
-            0x30, 8, 0x0c, 3, 'l', 'k', 's', 0x02, 1, 6,
-        };
-        if (inband_out < sizeof ext_state) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = sizeof ext_state;
-        memcpy(obytes.data(), ext_state, sizeof ext_state);
+      } else if (cls == "AppleKeyStore") {
+        int32_t sr = 0;
+        sep::aks_method(cn.type, selector, scalars, inband, scalar_out, &inband_out,
+                        ool_addr, ool_out, &ool_written, oscal, obytes, &sr);
+        if (sr) { out.ret = sr; return true; }
       } else if (cls == "com_apple_driver_FairPlayIOKit" || cls == "AvpFairPlay" ||
-                 cls == "AppleSEPManager" || cls == "AppleKeyStore") {
-        // Trace SEP / FairPlayIOKit / unhandled AppleKeyStore calls (bounded per process) so
-        // software virtual-SEP emulation can implement exact selectors and payload formats.
-        static std::atomic<uint32_t> sep_trace_count{0};
-        if (log_on(Log::kMissing) || sep_trace_count.fetch_add(1, std::memory_order_relaxed) < 64) {
-          char hex[145] = {};
-          size_t n = inband.size() < 48 ? inband.size() : 48;
-          for (size_t i = 0; i < n; ++i)
-            snprintf(hex + i * 3, 4, "%02x ", static_cast<unsigned char>(inband[i]));
-          const char* base = strrchr(g_exe_path, '/');
-          uint64_t s0 = scalars.size() > 0 ? scalars[0] : 0;
-          uint64_t s1 = scalars.size() > 1 ? scalars[1] : 0;
-          logf("ikernel: SEP %s(%s pid %d) type=%u sel=%u sc_in=%zu(0x%llx,0x%llx) in=%zu sc_out=%u out=%u ool_out=%llu hex=[%s]",
-               cls.c_str(), base ? base + 1 : g_exe_path, proc::self_pid(),
-               cn.type, selector, scalars.size(),
-               static_cast<unsigned long long>(s0), static_cast<unsigned long long>(s1),
-               inband.size(), scalar_out, inband_out,
-               static_cast<unsigned long long>(ool_out), hex);
-        }
+                 cls == "AppleSEPManager") {
+        int32_t sr = 0;
+        sep::fairplay_or_sep_method(cls, cn.type, selector, scalars, inband, scalar_out,
+                                    &inband_out, ool_addr, ool_out, &ool_written, oscal, obytes, &sr);
+        if (sr) { out.ret = sr; return true; }
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;

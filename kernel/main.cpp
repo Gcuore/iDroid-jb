@@ -31,6 +31,7 @@
 #include "threads.h"
 #include "ipc.h"
 #include "iokit.h"
+#include "sep.h"
 #include "shm.h"
 #include "proc.h"
 #include "iokit.h"
@@ -284,6 +285,7 @@ int main(int argc, char** argv) {
          gpu_host ? "host" : (gpu_record ? "record" : "cpu"), sb.serial, sb.uuid_str, program);
   }
   sensors::init();  // the same for location fixes
+  sep::init();      // persistent software virtual SEP keys before first fork
   wifi::init();
   if (wifi_socket) wifi::enable();
   iokit::init();

@@ -1603,6 +1603,7 @@ static IMP gOrigEstablishSigningSession = NULL;
 static IMP gOrigSigningSessionSig = NULL;
 static IMP gOrigAbsintheSig = NULL;
 static IMP gOrigAbsCtxInit = NULL;
+static SEL gAbsCtxInitSel = NULL;
 static IMP gOrigAbsCtxKeyEst = NULL;
 static IMP gOrigAbsCtxSign = NULL;
 
@@ -1636,12 +1637,15 @@ static NSString *formatErrChain(NSError *err) {
   if (!err) return @"(null)";
   NSError *under = err.userInfo[NSUnderlyingErrorKey];
   if ([under isKindOfClass:[NSError class]]) {
-    return [NSString stringWithFormat:@"%@(%ld) under=%@(%ld) %@",
+    return [NSString stringWithFormat:@"%@(%ld) under=%@(%ld) userInfo=%@ %@",
                                       err.domain, (long)err.code,
                                       under.domain, (long)under.code,
+                                      under.userInfo ?: @{},
                                       under.localizedDescription];
   }
-  return [NSString stringWithFormat:@"%@(%ld) %@", err.domain, (long)err.code, err.localizedDescription];
+  return [NSString stringWithFormat:@"%@(%ld) userInfo=%@ %@",
+                                    err.domain, (long)err.code, err.userInfo ?: @{},
+                                    err.localizedDescription];
 }
 
 static void hooked_absintheSig(id self, SEL _cmd, NSData *data, void (^completion)(NSData *, NSError *)) {
@@ -1658,9 +1662,98 @@ static id hooked_absCtxInit(id self, SEL _cmd, NSData *cert, NSError *__autorele
   NSError *__autoreleasing *ep = error ? error : &localErr;
   id res = ((id (*)(id, SEL, id, NSError *__autoreleasing *))gOrigAbsCtxInit)(self, _cmd, cert, ep);
   NSUInteger outLen = [res isKindOfClass:[NSData class]] ? [(NSData *)res length] : 0;
-  alog(@"AAAbsintheContext NACInit(Tg5w) certLen=%lu outLen=%lu err=%@",
-       (unsigned long)cert.length, (unsigned long)outLen, formatErrChain(*ep));
+  alog(@"AAAbsintheContext NACInit(%s) certLen=%lu outLen=%lu err=%@",
+       sel_getName(_cmd), (unsigned long)cert.length, (unsigned long)outLen, formatErrChain(*ep));
   return res;
+}
+
+static void runAbsintheProbeIfRequested(void) {
+  static NSString *const kProbeFlag = @"/private/var/idroid/absinthe-probe";
+  if (access(kProbeFlag.UTF8String, F_OK) != 0) return;
+  unlink(kProbeFlag.UTF8String);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    @autoreleasepool {
+      sleep(1);
+      Class ctxCls = NSClassFromString(@"AAAbsintheContext");
+      if (!ctxCls || !gAbsCtxInitSel) {
+        alog(@"absinthe-probe: AAAbsintheContext=%@ initSel=%s", ctxCls,
+             gAbsCtxInitSel ? sel_getName(gAbsCtxInitSel) : "(null)");
+        return;
+      }
+      NSURL *certURL = [NSURL URLWithString:@"https://setup.icloud.com/setup/qualify/cert?ver=P3.13.0"];
+      NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:certURL];
+      req.timeoutInterval = 15.0;
+      NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES);
+      [live enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+        if (![k isEqualToString:@"ts"]) [req setValue:v forHTTPHeaderField:k];
+      }];
+      NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+      NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+      __block NSData *certData = nil;
+      __block NSInteger certStatus = 0;
+      __block NSError *httpErr = nil;
+      NSURLSessionDataTask *t = [sess dataTaskWithRequest:req
+                                        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        if ([r isKindOfClass:[NSHTTPURLResponse class]]) certStatus = [(NSHTTPURLResponse *)r statusCode];
+        certData = d;
+        httpErr = e;
+        dispatch_semaphore_signal(sem);
+      }];
+      [t resume];
+      dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+      alog(@"absinthe-probe: GET cert status=%ld len=%lu err=%@",
+           (long)certStatus, (unsigned long)certData.length, formatErrChain(httpErr));
+      if (certStatus != 200 || certData.length == 0) return;
+
+      id ctx = [[ctxCls alloc] init];
+      NSError *__autoreleasing initErr = nil;
+      id sessReq = ((id (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
+          ctx, gAbsCtxInitSel, certData, &initErr);
+      NSUInteger reqLen = [sessReq isKindOfClass:[NSData class]] ? [(NSData *)sessReq length] : 0;
+      alog(@"absinthe-probe: NACInit(%s) outLen=%lu err=%@",
+           sel_getName(gAbsCtxInitSel), (unsigned long)reqLen, formatErrChain(initErr));
+      if (![sessReq isKindOfClass:[NSData class]] || reqLen == 0) return;
+
+      NSURL *sessURL = [NSURL URLWithString:@"https://setup.icloud.com/setup/qualify/session"];
+      NSMutableURLRequest *sreq = [NSMutableURLRequest requestWithURL:sessURL];
+      sreq.HTTPMethod = @"POST";
+      sreq.timeoutInterval = 15.0;
+      [sreq setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+      [live enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+        if (![k isEqualToString:@"ts"]) [sreq setValue:v forHTTPHeaderField:k];
+      }];
+      sreq.HTTPBody = (NSData *)sessReq;
+      __block NSData *sessResp = nil;
+      __block NSInteger sessStatus = 0;
+      __block NSError *sessHttpErr = nil;
+      NSURLSessionDataTask *st = [sess dataTaskWithRequest:sreq
+                                         completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        if ([r isKindOfClass:[NSHTTPURLResponse class]]) sessStatus = [(NSHTTPURLResponse *)r statusCode];
+        sessResp = d;
+        sessHttpErr = e;
+        dispatch_semaphore_signal(sem);
+      }];
+      [st resume];
+      dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+      alog(@"absinthe-probe: POST qualify/session status=%ld len=%lu err=%@",
+           (long)sessStatus, (unsigned long)sessResp.length, formatErrChain(sessHttpErr));
+      if (sessStatus != 200 || sessResp.length == 0) return;
+
+      NSError *__autoreleasing keyErr = nil;
+      BOOL ok = ((BOOL (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
+          ctx, NSSelectorFromString(@"R6XtwiyjL3q2:error:"), sessResp, &keyErr);
+      alog(@"absinthe-probe: NACKeyEst ok=%d err=%@", (int)ok, formatErrChain(keyErr));
+      if (!ok) return;
+
+      NSError *__autoreleasing signErr = nil;
+      NSData *sample = [@"idroid-absinthe-probe" dataUsingEncoding:NSUTF8StringEncoding];
+      id sig = ((id (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
+          ctx, NSSelectorFromString(@"cao1NI5PNJBn:error:"), sample, &signErr);
+      NSUInteger sigLen = [sig isKindOfClass:[NSData class]] ? [(NSData *)sig length] : 0;
+      alog(@"absinthe-probe: NACSign sigLen=%lu err=%@", (unsigned long)sigLen, formatErrChain(signErr));
+    }
+  });
 }
 
 static BOOL hooked_absCtxKeyEst(id self, SEL _cmd, NSData *sessInfo, NSError *__autoreleasing *error) {
@@ -1853,15 +1946,28 @@ static void idroid_anisette_init(void) {
     }
     Class ctxCls = NSClassFromString(@"AAAbsintheContext");
     if (ctxCls) {
-      Method mInit = class_getInstanceMethod(ctxCls, NSSelectorFromString(@"Tg5wWIqSGfpBGYGo:error:"));
-      if (mInit) {
-        char *rt = method_copyReturnType(mInit);
-        if (rt && rt[0] == '@') {
-          gOrigAbsCtxInit = method_setImplementation(mInit, (IMP)hooked_absCtxInit);
-          alog(@"hooked -[AAAbsintheContext Tg5wWIqSGfpBGYGo:error:]");
+      unsigned int mcnt = 0;
+      Method *mlist = class_copyMethodList(ctxCls, &mcnt);
+      NSMutableArray<NSString *> *mnames = [NSMutableArray array];
+      for (unsigned int i = 0; i < mcnt; ++i) {
+        SEL s = method_getName(mlist[i]);
+        const char *sn = sel_getName(s);
+        const char *enc = method_getTypeEncoding(mlist[i]);
+        [mnames addObject:[NSString stringWithFormat:@"%s(%s)", sn, enc ?: "?"]];
+        // Discover NACInit dynamically across iOS versions (takes (NSData*, NSError**) -> NSData*).
+        if (!gOrigAbsCtxInit && strcmp(sn, "cao1NI5PNJBn:error:") != 0 &&
+            strstr(sn, ":error:") != NULL && method_getNumberOfArguments(mlist[i]) == 4) {
+          char *rt = method_copyReturnType(mlist[i]);
+          if (rt && rt[0] == '@') {
+            gAbsCtxInitSel = s;
+            gOrigAbsCtxInit = method_setImplementation(mlist[i], (IMP)hooked_absCtxInit);
+            alog(@"hooked -[AAAbsintheContext %s] (NACInit)", sn);
+          }
+          free(rt);
         }
-        free(rt);
       }
+      free(mlist);
+      alog(@"AAAbsintheContext methods(%u): %@", mcnt, [mnames componentsJoinedByString:@", "]);
       Method mKey = class_getInstanceMethod(ctxCls, NSSelectorFromString(@"R6XtwiyjL3q2:error:"));
       if (mKey) {
         char *rt = method_copyReturnType(mKey);
@@ -1879,6 +1985,9 @@ static void idroid_anisette_init(void) {
           alog(@"hooked -[AAAbsintheContext cao1NI5PNJBn:error:]");
         }
         free(rt);
+      }
+      if ([gProcName isEqualToString:@"Preferences"]) {
+        runAbsintheProbeIfRequested();
       }
     }
   }

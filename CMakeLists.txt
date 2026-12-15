@@ -47,6 +47,7 @@ add_executable(ikernel
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
+  kernel/sep.cpp
   kernel/battery.cpp
   kernel/sensors.cpp
   kernel/torch.cpp
