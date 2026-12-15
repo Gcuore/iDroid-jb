@@ -29,7 +29,7 @@ static NSString *const kMetaPath = @"/private/var/idroid/anisette-meta.json";
 static NSString *const kLivePath = @"/private/var/idroid/anisette-live.json";
 static NSString *const kSmbiosPath = @"/private/var/idroid/smbios.conf";
 static NSString *const kLogPath = @"/private/var/idroid/anisette.log";
-static NSString *const kDefaultServerURL = @"https://ani.sidestore.io";
+static NSString *const kDefaultServerURL = @"https://mac-ani.jkcoxson.com";
 
 static NSLock *gLock = nil;
 static NSURLSession *gInternalSession = nil;
@@ -824,6 +824,10 @@ static NSLock *gRespLock = nil;
 static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBodies = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gTaskStatus = nil;
 static NSMutableDictionary<NSString *, NSString *> *gTaskURLs = nil;
+static NSURL *gLastGetPhotoURL = nil;
+static NSDictionary<NSString *, NSString *> *gLastGetPhotoOrigHdrs = nil;
+static NSDictionary<NSString *, NSString *> *gLastGetPhotoAlignedHdrs = nil;
+static NSTimeInterval gLastGetPhotoProbeAt = 0;
 
 static NSString *taskKeyFor(NSURLSession *session, NSURLSessionTask *task) {
   return [NSString stringWithFormat:@"%p:%lu", (__bridge void *)session,
@@ -892,6 +896,142 @@ static NSString *shortHashHex4(NSString *s) {
   uint8_t digest[CC_SHA256_DIGEST_LENGTH];
   CC_SHA256(d.bytes, (CC_LONG)d.length, digest);
   return [NSString stringWithFormat:@"%02x%02x%02x%02x", digest[0], digest[1], digest[2], digest[3]];
+}
+
+static void runGetPhoto401Ablation(void) {
+  NSURL *url = nil;
+  NSDictionary<NSString *, NSString *> *origHdrs = nil;
+  NSDictionary<NSString *, NSString *> *alignedHdrs = nil;
+  NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+  [gRespLock lock];
+  if (gLastGetPhotoURL && gLastGetPhotoAlignedHdrs && (now - gLastGetPhotoProbeAt) > 15.0) {
+    gLastGetPhotoProbeAt = now;
+    url = gLastGetPhotoURL;
+    origHdrs = gLastGetPhotoOrigHdrs;
+    alignedHdrs = gLastGetPhotoAlignedHdrs;
+  }
+  [gRespLock unlock];
+  if (!url || !alignedHdrs) return;
+
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    @autoreleasepool {
+      // Log safe structural info of orig vs aligned (no secrets).
+      NSString *origCI = headerValueCI(origHdrs, @"X-MMe-Client-Info") ?: @"-";
+      NSString *origLU = headerValueCI(origHdrs, @"X-Apple-I-MD-LU") ?: @"";
+      NSString *alignedLU = headerValueCI(alignedHdrs, @"X-Apple-I-MD-LU") ?: @"";
+      NSString *origMD = headerValueCI(origHdrs, @"X-Apple-I-MD") ?: @"";
+      NSString *alignedMD = headerValueCI(alignedHdrs, @"X-Apple-I-MD") ?: @"";
+      alog(@"getPhoto-probe: start origCI=%@ origMD=%@ alignedMD=%@ origLULen=%lu sameLU=%d",
+           origCI, shortHashHex4(origMD), shortHashHex4(alignedMD),
+           (unsigned long)origLU.length, (int)[origLU isEqualToString:alignedLU]);
+
+      // Extract rhs from Basic auth safely in memory only (never log it).
+      NSString *authHdr = headerValueCI(alignedHdrs, @"Authorization");
+      NSString *rhsSecret = nil;
+      if (authHdr.length > 6 && [[authHdr substringToIndex:6] caseInsensitiveCompare:@"Basic "] == NSOrderedSame) {
+        NSData *dec = [[NSData alloc] initWithBase64EncodedString:[authHdr substringFromIndex:6] options:0];
+        NSString *s = dec.length ? [[NSString alloc] initWithData:dec encoding:NSUTF8StringEncoding] : nil;
+        NSRange col = s ? [s rangeOfString:@":"] : NSMakeRange(NSNotFound, 0);
+        if (col.location != NSNotFound) {
+          rhsSecret = [s substringFromIndex:col.location + 1];
+          BOOL hasTilde = [rhsSecret containsString:@"~"];
+          BOOL hasSlash = [rhsSecret containsString:@"/"];
+          BOOL hasPlus = [rhsSecret containsString:@"+"];
+          BOOL hasDot = [rhsSecret containsString:@"."];
+          BOOL hasSpace = [rhsSecret containsString:@" "];
+          alog(@"getPhoto-probe: rhsShape len=%lu tilde=%d slash=%d plus=%d dot=%d space=%d",
+               (unsigned long)rhsSecret.length, (int)hasTilde, (int)hasSlash,
+               (int)hasPlus, (int)hasDot, (int)hasSpace);
+        }
+      }
+
+      NSString *devID = headerValueCI(alignedHdrs, @"X-Mme-Device-Id") ?: @"";
+      NSString *adsid = headerValueCI(alignedHdrs, @"X-Apple-ADSID") ?: @"";
+      NSMutableArray<NSDictionary *> *variants = [NSMutableArray array];
+
+      if (origHdrs.count > 0) {
+        [variants addObject:@{@"name" : @"orig", @"hdrs" : origHdrs}];
+      }
+      {
+        NSMutableDictionary *h = [alignedHdrs mutableCopy];
+        if (origCI.length && ![origCI isEqualToString:@"-"]) h[@"X-MMe-Client-Info"] = origCI;
+        [variants addObject:@{@"name" : @"origCI", @"hdrs" : h}];
+      }
+      {
+        NSMutableDictionary *h = [alignedHdrs mutableCopy];
+        h[@"X-MMe-Client-Info"] =
+            @"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AppleAccount/1.0 (com.apple.systempreferences/14.0)>";
+        h[@"User-Agent"] = @"iOS Mac 16G29 MAC Setup Assistant";
+        [variants addObject:@{@"name" : @"macCI_UA", @"hdrs" : h}];
+      }
+      {
+        NSMutableDictionary *h = [alignedHdrs mutableCopy];
+        if (origLU.length) {
+          h[@"X-Apple-I-MD-LU"] = origLU;
+        } else {
+          [h removeObjectForKey:@"X-Apple-I-MD-LU"];
+        }
+        [variants addObject:@{@"name" : @"origLU", @"hdrs" : h}];
+      }
+      if (devID.length > 0) {
+        NSMutableDictionary *h = [alignedHdrs mutableCopy];
+        NSData *dd = [devID.uppercaseString dataUsingEncoding:NSUTF8StringEncoding];
+        h[@"X-Apple-I-MD-LU"] = [dd base64EncodedStringWithOptions:0];
+        [variants addObject:@{@"name" : @"b64LU", @"hdrs" : h}];
+      }
+      {
+        NSMutableDictionary *h = [NSMutableDictionary dictionary];
+        if (authHdr.length) h[@"Authorization"] = authHdr;
+        if (adsid.length) h[@"X-Apple-ADSID"] = adsid;
+        if (origCI.length && ![origCI isEqualToString:@"-"]) h[@"X-MMe-Client-Info"] = origCI;
+        [variants addObject:@{@"name" : @"noAnisette", @"hdrs" : h}];
+      }
+      if (adsid.length > 0 && rhsSecret.length > 0) {
+        NSString *pair = [NSString stringWithFormat:@"%@:%@", adsid, rhsSecret];
+        NSString *b64 = [[pair dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
+        NSMutableDictionary *h1 = [alignedHdrs mutableCopy];
+        h1[@"Authorization"] = [@"Basic " stringByAppendingString:b64];
+        [variants addObject:@{@"name" : @"altdsidBasic", @"hdrs" : h1}];
+
+        NSMutableDictionary *h2 = [alignedHdrs mutableCopy];
+        [h2 removeObjectForKey:@"Authorization"];
+        h2[@"X-Apple-GS-Token"] = b64;
+        [variants addObject:@{@"name" : @"gsToken", @"hdrs" : h2}];
+      }
+
+      NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+      cfg.timeoutIntervalForRequest = 10.0;
+      cfg.timeoutIntervalForResource = 15.0;
+      NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+      dispatch_group_t grp = dispatch_group_create();
+      for (NSDictionary *v in variants) {
+        NSString *vname = v[@"name"];
+        NSDictionary<NSString *, NSString *> *vh = v[@"hdrs"];
+        NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url];
+        r.HTTPMethod = @"GET";
+        for (NSString *k in vh) [r setValue:vh[k] forHTTPHeaderField:k];
+        dispatch_group_enter(grp);
+        void (^cb)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+          NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]]
+                             ? [(NSHTTPURLResponse *)resp statusCode]
+                             : 0;
+          NSString *rc = [resp isKindOfClass:[NSHTTPURLResponse class]]
+                             ? headerValueCI((NSDictionary<NSString *, NSString *> *)[(NSHTTPURLResponse *)resp allHeaderFields], @"x-apple-reason-code")
+                             : nil;
+          alog(@"getPhoto-probe [%@]: status=%ld len=%lu reason=%@ err=%@",
+               vname, (long)sc, (unsigned long)data.length, rc ?: @"-", err.localizedDescription ?: @"-");
+          dispatch_group_leave(grp);
+        };
+        NSURLSessionDataTask *t = gOrigDataTaskWithReqComp
+                                      ? ((id (*)(id, SEL, id, id))gOrigDataTaskWithReqComp)(
+                                            sess, @selector(dataTaskWithRequest:completionHandler:), r, cb)
+                                      : [sess dataTaskWithRequest:r completionHandler:cb];
+        [t resume];
+      }
+      dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+      [sess finishTasksAndInvalidate];
+    }
+  });
 }
 
 static void logRedactedGSAResponse(NSString *urlStr, NSInteger statusCode, NSData *body, NSError *err) {
@@ -1349,6 +1489,16 @@ static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
   }
   NSMutableURLRequest *mreq = [req mutableCopy];
   alignMutableURLRequestInPlace(mreq);
+  if ([req.URL.path containsString:@"/setup/account/getPhoto"] &&
+      headerValueCI(reqHdrs, @"Authorization") != nil &&
+      !(curDev.length && expectedDev.length &&
+        [curDev caseInsensitiveCompare:expectedDev] == NSOrderedSame)) {
+    [gRespLock lock];
+    gLastGetPhotoURL = [req.URL copy];
+    gLastGetPhotoOrigHdrs = [reqHdrs copy];
+    gLastGetPhotoAlignedHdrs = [mreq.allHTTPHeaderFields copy];
+    [gRespLock unlock];
+  }
   return mreq;
 }
 
@@ -1441,6 +1591,9 @@ static void hooked_dynDelegateComplete(
         logRedactedErrorHeaders(u, (NSHTTPURLResponse *)task.response);
       }
       logRedactedGSAResponse(u, sc, body, error);
+      if (sc == 401 && [u containsString:@"/setup/account/getPhoto"]) {
+        runGetPhoto401Ablation();
+      }
     }
   }
   NSValue *v = gOrigDelCompMap[NSStringFromClass([self class])];
