@@ -128,6 +128,18 @@ var codePatches = []codePatch{
 	// str x9, [x20, #8856]; nop.
 	{addr: 0x1843DA054, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
 		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
+	// QuartzCore CA::OGL::PathRasterizer::begin: builds the vertex uniform float4(w, h, 1.125/w,
+	// 1.125/h) for path_cubic_vert / path_rect_vert from surface->size ([x12, #0x30]) without
+	// checking bit 10 (0x400, 90-degree rotated render target) of surface->flags ([x12, #0x13c]).
+	// On a landscape rotated framebuffer (setRotation:3, e.g. iPadOS GPU cursor), the viewport,
+	// projection and FragCoord use swapped (h, w) while PathRasterizer passes physical (w, h),
+	// shifting pixel coordinates by h/w and clipping the cursor everywhere past the bottom edge.
+	// Swap v3.2s when bit 10 of [x12, #0x13c] is set, then compute float2(1.125/w', 1.125/h') in
+	// single precision so the check fits in the same 6 words (x12 is dead afterwards):
+	//   ldrh w12, [x12, #0x13c]; tbz w12, #10, +8; rev64 v3.2s, v3.2s;
+	//   scvtf v3.2s, v3.2s; fmov v5.2s, #1.125; fdiv v4.2s, v5.2s, v3.2s.
+	{addr: 0x18444DD3C, sum: "14e245e661743c11065923fe833a60753c6e23ce17deda190c62c9ca69d1e3a0",
+		words: []uint32{0x7942798C, 0x3650004C, 0x0EA00863, 0x0E21D863, 0x0F03F645, 0x2E23FCA4}},
 	// WebCore PlatformCALayer::contentsFormatForLayer: request standard
 	// contents (mov w0, #1) for the software window server. With a P3 display
 	// the web process otherwise paints b3a8 and w30r tiles that the software
@@ -1147,7 +1159,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-5\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad
+	phoneCachePatchVersion = "phone-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: PathRasterizer rotated surface size
 )
 
 func refreshCachePatches(root string) error {
