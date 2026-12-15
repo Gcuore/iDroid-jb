@@ -302,4 +302,13 @@
     <string name="running_channel">システム実行中</string>
     <string name="running_title">iOS を実行中</string>
     <string name="running_text">通知やタイマーが動作し続けるよう、バックグラウンドで実行を維持しています。</string>
+    <string name="settings_sileo">Sileo と rootless ブートストラップ</string>
+    <string name="settings_sileo_detail">/var/jb に Procursus CLI ツール、dpkg/apt、Sileo を導入</string>
+    <string name="settings_tweaks">Tweak インジェクションを有効化</string>
+    <string name="settings_tweaks_detail">ElleKit 導入時にゲストアプリへ Tweak を読み込む</string>
+    <string name="safemode_channel">セーフモード通知</string>
+    <string name="safemode_title">セーフモードで起動しました</string>
+    <string name="safemode_body_culprit">Tweak 有効時に SpringBoard が繰り返しクラッシュしたため、Tweak を一時的に無効化しました。\n\n原因とみられる Tweak: %1$s\n\nSileo を開いてこの Tweak を削除してください。</string>
+    <string name="safemode_body_loaded">Tweak 有効時に SpringBoard が繰り返しクラッシュしたため、Tweak を一時的に無効化しました。\n\n読み込まれていた Tweak: %1$s\n\nSileo を開いて非互換の Tweak を削除してください。</string>
+    <string name="safemode_body_unknown">Tweak 有効時に SpringBoard が繰り返しクラッシュしたため、Tweak を一時的に無効化しました。\n\nSileo を開いて最近インストールした Tweak を削除してください。</string>
 </resources>

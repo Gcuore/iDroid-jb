@@ -29,9 +29,19 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // copied before the old image goes. Used by the first process, posix_spawn's child and
 // execve.
 [[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
+// Evaluates Safe Mode state and opt-in ElleKit tweak injection for `exe_path`, updating
+// `self().path`, `self().tweak_injected`, and `*envp_io` / `*nenv_io` in place.
+void apply_managed_tweaks(const char* exe_path, char*** envp_io, int* nenv_io);
+// Registers an already-forked native host child process in the shared process table under
+// `self_pid()` (with task = -1) and binds a forked child's `g_self` to its own `getpid()`.
+int32_t register_host_child(int32_t host_pid);
+bool bind_self_to_host_pid();
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
+// Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
+// so the safe-mode fallback notice can report which tweak to remove in Sileo.
+void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
 
@@ -149,6 +159,11 @@ int32_t asid_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
+// Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
+bool tweak_injected(int32_t pid);
+// Explicitly opt in to managed ElleKit tweak injection (--tweaks; off by default).
+void set_sileo_enabled(bool enabled);
+void set_tweaks_enabled(bool enabled);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);

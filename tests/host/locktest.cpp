@@ -17,13 +17,28 @@
 
 #include <sys/mman.h>
 
+#include <sys/stat.h>
+
 #include "../../kernel/bsd_lock.h"
 #include "../../kernel/commpage.h"
+#include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/signals.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
+uint32_t g_log_mask = 0;
+bool guest_sigchld_autoreap() { return false; }
+bool guest_signal_has_pending(ThreadHost*) { return false; }
+bool guest_signal_is_caught(int) { return false; }
+namespace ipc {
+void task_destroy(int, int32_t) {}
+}  // namespace ipc
+namespace torch {
+void on_process_exit() {}
+void release_process(int32_t) {}
+}  // namespace torch
 void logf(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -296,6 +311,198 @@ int main() {
     if (proc::is_protected_daemon(p)) {
       printf("protected_daemon(%s): FAILED (expected false)\n", p ? p : "null");
       failures++;
+    }
+  }
+
+  // 6. Two SpringBoard startup crashes with tweaks enter Safe Mode and write safe-mode.txt;
+  //    removing the offending tweak and issuing Sileo's SIGKILL respring (which kills the
+  //    process in Linux without running on_exit()) clears Safe Mode via poll_children() or
+  //    wait4() so tweak injection resumes and the Safe Mode notice does not repeat.
+  {
+    char tmpl[] = "/tmp/idroid-safemode-XXXXXX";
+    char* root = mkdtemp(tmpl);
+    char alt_tmpl[] = "/data/local/tmp/idroid-safemode-XXXXXX";
+    if (!root) root = mkdtemp(alt_tmpl);
+    if (!root) {
+      printf("safe-mode mkdtemp: FAILED\n");
+      failures++;
+    } else {
+      auto mkp = [&](const char* rel) {
+        char p[512];
+        snprintf(p, sizeof p, "%s%s", root, rel);
+        mkdir(p, 0755);
+      };
+      auto touch = [&](const char* rel, const char* content) {
+        char p[512];
+        snprintf(p, sizeof p, "%s%s", root, rel);
+        int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        if (fd >= 0) {
+          (void)write(fd, content, strlen(content));
+          close(fd);
+        }
+      };
+      auto rm = [&](const char* rel) {
+        char p[512];
+        snprintf(p, sizeof p, "%s%s", root, rel);
+        unlink(p);
+      };
+      auto has_file = [&](const char* rel, char* out, size_t cap) -> bool {
+        char p[512];
+        snprintf(p, sizeof p, "%s%s", root, rel);
+        int fd = open(p, O_RDONLY);
+        if (fd < 0) return false;
+        if (out && cap > 0) {
+          ssize_t n = read(fd, out, cap - 1);
+          out[n > 0 ? n : 0] = '\0';
+        }
+        close(fd);
+        return true;
+      };
+
+      mkp("/private");
+      mkp("/private/var");
+      mkp("/private/var/idroid");
+      mkp("/private/var/jb");
+      mkp("/private/var/jb/usr");
+      mkp("/private/var/jb/usr/lib");
+      mkp("/private/var/jb/usr/lib/TweakInject");
+      {
+        char var_link[512];
+        snprintf(var_link, sizeof var_link, "%s/var", root);
+        (void)symlink("private/var", var_link);
+      }
+      touch("/private/var/jb/usr/lib/TweakInject.dylib", "injector");
+      touch("/private/var/jb/usr/lib/TweakInject/BadTweak.dylib", "bad");
+      touch("/private/var/jb/usr/lib/TweakInject/GoodTweak.dylib", "good");
+
+      path::set_root(root);
+      proc::set_sileo_enabled(true);
+      proc::set_tweaks_enabled(true);
+
+      constexpr const char* kSB =
+          "/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+
+      struct SBResult {
+        bool injected;
+        bool env_has_injector;
+      };
+
+      // Spawns a SpringBoard child that either crashes on SIGSEGV via on_exit(11), exits 0, or
+      // stays alive waiting for Sileo's SIGKILL respring.
+      auto spawn_sb = [&](int mode, int32_t* out_gpid, pid_t* out_hpid, SBResult* out_res) -> bool {
+        int p2c[2], c2p[2];
+        if (pipe(p2c) != 0 || pipe(c2p) != 0) return false;
+        fflush(stdout);
+        pid_t h = fork();
+        if (h < 0) return false;
+        if (h == 0) {
+          close(p2c[1]);
+          close(c2p[0]);
+          char go = 0;
+          if (read(p2c[0], &go, 1) != 1) _exit(2);
+          close(p2c[0]);
+          if (!proc::bind_self_to_host_pid()) _exit(3);
+          int nenv = 1;
+          char** envp = static_cast<char**>(calloc(2, sizeof(char*)));
+          envp[0] = strdup("PATH=/usr/bin:/bin");
+          proc::apply_managed_tweaks(kSB, &envp, &nenv);
+          SBResult r{};
+          r.injected = proc::tweak_injected(proc::self_pid());
+          for (int i = 0; i < nenv; ++i) {
+            if (envp[i] && strstr(envp[i], "DYLD_INSERT_LIBRARIES=/var/jb/usr/lib/TweakInject.dylib"))
+              r.env_has_injector = true;
+          }
+          if (write(c2p[1], &r, sizeof r) != sizeof r) _exit(4);
+          close(c2p[1]);
+          if (mode == 1) {  // crash on SIGSEGV during startup
+            proc::note_tweak_culprit("BadTweak.dylib", true);
+            proc::on_exit(11 /* SIGSEGV */);
+            _exit(0);
+          } else if (mode == 2) {  // running in Safe Mode until Sileo sends SIGKILL
+            while (true) pause();
+          } else {  // clean shutdown
+            proc::on_exit(0);
+            _exit(0);
+          }
+        }
+        close(p2c[0]);
+        close(c2p[1]);
+        int32_t gpid = proc::register_host_child(h);
+        char go = 1;
+        (void)write(p2c[1], &go, 1);
+        close(p2c[1]);
+        SBResult r{};
+        bool got = read(c2p[0], &r, sizeof r) == sizeof r;
+        close(c2p[0]);
+        if (out_gpid) *out_gpid = gpid;
+        if (out_hpid) *out_hpid = h;
+        if (out_res) *out_res = r;
+        return got && gpid > 0;
+      };
+
+      bool sm_ok = true;
+      for (int reap_via_wait4 = 0; reap_via_wait4 <= 1; ++reap_via_wait4) {
+        touch("/private/var/jb/usr/lib/TweakInject/BadTweak.dylib", "bad");
+        rm("/private/var/idroid/safe-mode.txt");
+
+        // Startup crashes #1 and #2 with tweaks enabled.
+        for (int crash = 1; crash <= 2; ++crash) {
+          int32_t gpid = 0;
+          pid_t hpid = 0;
+          SBResult r{};
+          if (!spawn_sb(1, &gpid, &hpid, &r) || !r.injected || !r.env_has_injector) sm_ok = false;
+          waitpid(hpid, nullptr, 0);
+        }
+        if (has_file("/private/var/idroid/safe-mode.txt", nullptr, 0)) sm_ok = false;
+
+        // Launch #3 enters Safe Mode: no tweak injection, and safe-mode.txt names BadTweak.dylib.
+        int32_t sb_safe_gpid = 0;
+        pid_t sb_safe_hpid = 0;
+        SBResult safe_r{};
+        char notice[256] = {};
+        if (!spawn_sb(2, &sb_safe_gpid, &sb_safe_hpid, &safe_r) ||
+            safe_r.injected || safe_r.env_has_injector ||
+            !has_file("/private/var/idroid/safe-mode.txt", notice, sizeof notice) ||
+            !strstr(notice, "crashes=2\nexact=1\nculprit=BadTweak.dylib\n")) {
+          sm_ok = false;
+        }
+
+        // SafeModeNotice consumes safe-mode.txt; user removes BadTweak.dylib and taps Respring in
+        // Sileo (which sends SIGKILL via proc::kill so on_exit() never executes).
+        rm("/private/var/idroid/safe-mode.txt");
+        rm("/private/var/jb/usr/lib/TweakInject/BadTweak.dylib");
+        trap::Ctx dummy_ctx{};
+        uint64_t kill_args[3] = {static_cast<uint64_t>(sb_safe_gpid), SIGKILL, 1};
+        if (proc::kill(dummy_ctx, kill_args).err != 0) sm_ok = false;
+
+        if (!reap_via_wait4) {
+          proc::poll_children();
+          waitpid(sb_safe_hpid, nullptr, 0);
+        } else {
+          uint64_t wait_args[4] = {static_cast<uint64_t>(sb_safe_gpid), 0, 0, 0};
+          if (proc::wait4(dummy_ctx, wait_args).err != 0) sm_ok = false;
+        }
+
+        // Launch #4 after Sileo's SIGKILL respring: tweak injection MUST resume for GoodTweak.dylib
+        // and safe-mode.txt MUST NOT be recreated.
+        int32_t sb_resumed_gpid = 0;
+        pid_t sb_resumed_hpid = 0;
+        SBResult resumed_r{};
+        if (!spawn_sb(0, &sb_resumed_gpid, &sb_resumed_hpid, &resumed_r) ||
+            !resumed_r.injected || !resumed_r.env_has_injector ||
+            has_file("/private/var/idroid/safe-mode.txt", nullptr, 0)) {
+          sm_ok = false;
+        }
+        waitpid(sb_resumed_hpid, nullptr, 0);
+      }
+
+      proc::set_tweaks_enabled(false);
+      proc::set_sileo_enabled(false);
+      char cleanup_cmd[600];
+      snprintf(cleanup_cmd, sizeof cleanup_cmd, "rm -rf '%s'", root);
+      (void)system(cleanup_cmd);
+      printf("safe-mode SIGKILL respring recovery: %s\n", sm_ok ? "ok" : "FAILED");
+      if (!sm_ok) failures++;
     }
   }
 

@@ -282,4 +282,13 @@
     <string name="running_channel">系統執行中</string>
     <string name="running_title">iOS 正在執行</string>
     <string name="running_text">在後臺保持執行，以便通知和計時器繼續工作。</string>
+    <string name="settings_sileo">Sileo 與 rootless 環境</string>
+    <string name="settings_sileo_detail">在 /var/jb 下安裝 Procursus 命令列工具、dpkg/apt 與 Sileo</string>
+    <string name="settings_tweaks">啟用外掛注入</string>
+    <string name="settings_tweaks_detail">已安裝 ElleKit 時為客體應用程式載入外掛</string>
+    <string name="safemode_channel">安全模式提醒</string>
+    <string name="safemode_title">SpringBoard 已進入安全模式</string>
+    <string name="safemode_body_culprit">啟用外掛後 SpringBoard 反覆崩潰，已暫時停用外掛。\n\n疑似外掛：%1$s\n\n請開啟 Sileo 解除安裝該外掛，然後重新啟動主畫面。</string>
+    <string name="safemode_body_loaded">啟用外掛後 SpringBoard 反覆崩潰，已暫時停用外掛。\n\n已載入外掛：%1$s\n\n請開啟 Sileo 解除安裝不相容的外掛，然後重新啟動主畫面。</string>
+    <string name="safemode_body_unknown">啟用外掛後 SpringBoard 反覆崩潰，已暫時停用外掛。\n\n請開啟 Sileo 解除安裝最近安裝的外掛，然後重新啟動主畫面。</string>
 </resources>

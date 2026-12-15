@@ -312,4 +312,13 @@
     <string name="settings_shutdown_all_confirm">모든 인스턴스를 끌까요?</string>
     <string name="settings_shutdown_all_confirm_detail">실행 중인 모든 iDroid 시스템이 멈추고 앱이 닫힙니다. 설치된 앱과 데이터는 유지됩니다.</string>
     <string name="settings_shutdown_all_detail">실행 중인 모든 iDroid 시스템을 멈추고 앱을 닫아 메모리를 확보합니다</string>
+    <string name="settings_sileo">Sileo 및 rootless 부트스트랩</string>
+    <string name="settings_sileo_detail">/var/jb 아래에 Procursus CLI 도구, dpkg/apt 및 Sileo 설치</string>
+    <string name="settings_tweaks">트윅 주입 활성화</string>
+    <string name="settings_tweaks_detail">ElleKit 설치 시 게스트 앱에 트윅 로드</string>
+    <string name="safemode_channel">안전 모드 알림</string>
+    <string name="safemode_title">안전 모드로 부팅됨</string>
+    <string name="safemode_body_culprit">트윅을 켠 상태에서 SpringBoard가 반복적으로 충돌하여 트윅을 일시적으로 비활성화했습니다.\n\n의심되는 트윅: %1$s\n\nSileo를 열어 해당 트윅을 제거하세요.</string>
+    <string name="safemode_body_loaded">트윅을 켠 상태에서 SpringBoard가 반복적으로 충돌하여 트윅을 일시적으로 비활성화했습니다.\n\n로드된 트윅: %1$s\n\nSileo를 열어 호환되지 않는 트윅을 제거하세요.</string>
+    <string name="safemode_body_unknown">트윅을 켠 상태에서 SpringBoard가 반복적으로 충돌하여 트윅을 일시적으로 비활성화했습니다.\n\nSileo를 열어 최근 설치한 트윅을 제거하세요.</string>
 </resources>

@@ -13,6 +13,7 @@
 #include "torch.h"
 #include "wifi.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -111,6 +112,7 @@ struct Proc {
   int32_t asid;                   // audit session id (default 100000, inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  bool tweak_injected;            // managed opt-in ElleKit tweak injector applied by ikernel
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
@@ -127,11 +129,17 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
+  std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
+  std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
+  bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
+  char sb_culprit[256];                    // culprit tweak .dylib name(s) recorded before safe mode
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
 Table* g;
 int g_self = 0;  // slot (== task) of this process
+bool g_sileo_enabled = false;   // explicit opt-in via --sileo (off by default)
+bool g_tweaks_enabled = false;  // explicit opt-in via --tweaks (off by default)
 
 Proc& self() { return g->procs[g_self]; }
 
@@ -388,11 +396,72 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
+  // Support #! shebang scripts (e.g. dpkg maintainer scripts, /var/jb CLI scripts).
+  for (int depth = 0; depth < 4; ++depth) {
+    char host_path[path::kMax];
+    if (path::resolve(path_buf, true, host_path) != 0) break;
+    int sfd = open(host_path, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) break;
+    char hdr[256];
+    ssize_t n = read(sfd, hdr, sizeof hdr - 1);
+    close(sfd);
+    if (n < 2 || hdr[0] != '#' || hdr[1] != '!') break;
+    hdr[n] = '\0';
+    char* nl = strpbrk(hdr, "\r\n");
+    if (nl) *nl = '\0';
+    char* p = hdr + 2;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (!*p) break;
+    char* interp = p;
+    while (*p && *p != ' ' && *p != '\t') ++p;
+    char* opt = nullptr;
+    if (*p) {
+      *p++ = '\0';
+      while (*p == ' ' || *p == '\t') ++p;
+      if (*p) {
+        opt = p;
+        char* end = opt + strlen(opt);
+        while (end > opt && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+      }
+    }
+    const char* resolved_interp = interp;
+    char check_host[path::kMax];
+    if (g_sileo_enabled && (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, R_OK) != 0)) {
+      if (strcmp(interp, "/bin/sh") == 0 &&
+          path::resolve("/var/jb/bin/sh", true, check_host) == 0 && access(check_host, R_OK) == 0) {
+        resolved_interp = "/var/jb/bin/sh";
+      } else if (strcmp(interp, "/bin/bash") == 0 &&
+                 path::resolve("/var/jb/bin/bash", true, check_host) == 0 && access(check_host, R_OK) == 0) {
+        resolved_interp = "/var/jb/bin/bash";
+      } else if (strcmp(interp, "/usr/bin/env") == 0 &&
+                 path::resolve("/var/jb/usr/bin/env", true, check_host) == 0 && access(check_host, R_OK) == 0) {
+        resolved_interp = "/var/jb/usr/bin/env";
+      }
+    }
+    int extra = opt ? 2 : 1;
+    int tail = argc > 1 ? argc - 1 : 0;
+    int new_argc = extra + 1 + tail;
+    char** new_argv = static_cast<char**>(calloc(static_cast<size_t>(new_argc + 1), sizeof(char*)));
+    if (!new_argv) break;
+    int idx = 0;
+    new_argv[idx++] = strdup(resolved_interp);
+    if (opt) new_argv[idx++] = strdup(opt);
+    new_argv[idx++] = strdup(path_buf);
+    for (int i = 1; i < argc; ++i) new_argv[idx++] = argv[i];
+    if (argc > 0) free(argv[0]);
+    free(argv);
+    argv = new_argv;
+    argc = new_argc;
+    snprintf(path_buf, sizeof path_buf, "%s", resolved_interp);
+  }
+
   snprintf(g_exe_path, 1024, "%s", path_buf);
   ipc::set_reclaim_buffer(0, 0);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
   hold_image(path_buf);
+
+  apply_managed_tweaks(path_buf, &envp, &nenv);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -479,22 +548,275 @@ void stay_if_ending() {
   while (true) pause();  // (until the host ends the process)
 }
 
+namespace {
+
+constexpr const char* kSpringBoardPath =
+    "/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+
+void clear_sb_crash_state() {
+  if (!g) return;
+  g->sb_tweak_crashes.store(0, std::memory_order_release);
+  {
+    shm::Hold h(g->lock);
+    g->sb_culprit[0] = 0;
+    g->sb_culprit_exact = false;
+  }
+  char final_hp[path::kMax], part_hp[path::kMax];
+  if (path::resolve("/private/var/idroid/safe-mode.txt", false, final_hp) == 0) unlink(final_hp);
+  if (path::resolve("/private/var/idroid/safe-mode.txt.part", false, part_hp) == 0) unlink(part_hp);
+}
+
+// Updates Safe Mode crash/recovery state once when a SpringBoard instance transitions to exited,
+// whether reported by the process itself in on_exit() or by its parent in poll_children()/wait4()
+// after an untrapped host signal such as Sileo's SIGKILL respring.
+void note_springboard_termination(bool was_tweak_injected, int darwin_status) {
+  if (!g) return;
+  const int sig = darwin_status & 0x7f;
+  if (was_tweak_injected) {
+    if (sig == 4 || sig == 5 || sig == 6 || sig == 10 || sig == 11) {
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      const int64_t started = g->sb_last_exec_ns.load(std::memory_order_acquire);
+      if (started > 0 && now_ns - started < 60LL * 1000000000LL) {
+        uint32_t n = g->sb_tweak_crashes.fetch_add(1, std::memory_order_acq_rel) + 1;
+        logf("ikernel: SpringBoard crashed on signal %d with tweaks (%u/2 before safe mode)",
+             sig, n);
+      } else {
+        clear_sb_crash_state();
+      }
+    } else if (darwin_status == 0 || sig == SIGKILL || sig == SIGTERM) {
+      clear_sb_crash_state();
+    }
+  } else if (g->sb_tweak_crashes.load(std::memory_order_acquire) >= 2 &&
+             (darwin_status == 0 || sig == SIGKILL || sig == SIGTERM)) {
+    clear_sb_crash_state();
+  }
+}
+
+}  // namespace
+
+void apply_managed_tweaks(const char* exe_path, char*** envp_io, int* nenv_io) {
+  if (!exe_path || !envp_io || !nenv_io) return;
+  char**& envp = *envp_io;
+  int& nenv = *nenv_io;
+  if (g) {
+    shm::Hold h(g->lock);
+    if (strcmp(self().path, exe_path) != 0) {
+      snprintf(self().path, sizeof self().path, "%s", exe_path);
+      set_comm(self(), exe_path);
+    }
+    self().tweak_injected = false;
+  }
+
+  // Opt-in rootless ElleKit / TweakInject injection into SpringBoard and UIKit apps.
+  // Disabled by default (bootstrap installation does not enable tweaks); activated only when
+  // explicitly enabled via --tweaks or /private/var/idroid/tweaks-enabled, and never affects
+  // unrelated processes that merely set DYLD_INSERT_LIBRARIES on their own.
+  bool safe_mode_env = false;
+  int insert_idx = -1;
+  for (int i = 0; i < nenv; ++i) {
+    if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+      insert_idx = i;
+    } else if (strcmp(envp[i], "_SafeMode=1") == 0 || strcmp(envp[i], "_MSSafeMode=1") == 0) {
+      safe_mode_env = true;
+    }
+  }
+
+  auto is_tweak_target = [](const char* p) -> bool {
+    if (strcmp(p, kSpringBoardPath) == 0) return true;
+    if (!strstr(p, ".app/") || strstr(p, ".appex/")) return false;
+    return strncmp(p, "/Applications/", 14) == 0 ||
+           strncmp(p, "/System/Applications/", 21) == 0 ||
+           strncmp(p, "/var/containers/Bundle/Application/", 35) == 0 ||
+           strncmp(p, "/private/var/containers/Bundle/Application/", 43) == 0 ||
+           strncmp(p, "/var/jb/Applications/", 21) == 0 ||
+           strncmp(p, "/private/var/jb/Applications/", 29) == 0;
+  };
+  auto host_exists = [](const char* gpath) -> bool {
+    char hp[path::kMax];
+    return path::resolve(gpath, true, hp) == 0 && access(hp, R_OK) == 0;
+  };
+  auto dir_has_dylib = [](const char* gdir) -> bool {
+    char hp[path::kMax];
+    if (path::resolve(gdir, true, hp) != 0) return false;
+    DIR* dir = opendir(hp);
+    if (!dir) return false;
+    bool found = false;
+    while (dirent* e = readdir(dir)) {
+      size_t l = strlen(e->d_name);
+      if (l > 6 && strcmp(e->d_name + l - 6, ".dylib") == 0) {
+        found = true;
+        break;
+      }
+    }
+    closedir(dir);
+    return found;
+  };
+
+  const bool tweaks_opt_in =
+      g_sileo_enabled && (g_tweaks_enabled || host_exists("/private/var/idroid/tweaks-enabled"));
+  const bool is_springboard = strcmp(exe_path, kSpringBoardPath) == 0;
+  const bool safe_mode_active =
+      tweaks_opt_in && g && g->sb_tweak_crashes.load(std::memory_order_acquire) >= 2;
+  if (tweaks_opt_in && is_springboard && g) {
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    g->sb_last_exec_ns.store(now_ns, std::memory_order_release);
+    uint32_t crashes = g->sb_tweak_crashes.load(std::memory_order_acquire);
+    if (crashes >= 2) {
+      char culprit[256] = {};
+      bool exact = false;
+      {
+        shm::Hold h(g->lock);
+        snprintf(culprit, sizeof culprit, "%s", g->sb_culprit);
+        exact = g->sb_culprit_exact;
+      }
+      logf("ikernel: SpringBoard crashed %u times with tweaks (culprit: %s); booting SpringBoard in safe mode",
+           crashes, culprit[0] ? culprit : "unknown");
+      char dir_hp[path::kMax], part_hp[path::kMax], final_hp[path::kMax];
+      if (path::resolve("/private/var/idroid", true, dir_hp) == 0) mkdir(dir_hp, 0755);
+      if (path::resolve("/private/var/idroid/safe-mode.txt.part", false, part_hp) == 0 &&
+          path::resolve("/private/var/idroid/safe-mode.txt", false, final_hp) == 0) {
+        int sfd = open(part_hp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (sfd >= 0) {
+          char msg[384];
+          int n = snprintf(msg, sizeof msg, "crashes=%u\nexact=%d\nculprit=%s\n",
+                           crashes, exact ? 1 : 0, culprit[0] ? culprit : "unknown");
+          if (n > 0) (void)write(sfd, msg, static_cast<size_t>(n));
+          close(sfd);
+          rename(part_hp, final_hp);
+        }
+      }
+    }
+  }
+
+  if (tweaks_opt_in && !safe_mode_env && !safe_mode_active && is_tweak_target(exe_path) &&
+      !host_exists("/var/mobile/.eksafemode") &&
+      !host_exists("/var/jb/var/mobile/.eksafemode") &&
+      !host_exists("/var/jb/usr/lib/ellekit/.safemode")) {
+    const char* injector = nullptr;
+    if (host_exists("/var/jb/usr/lib/TweakInject.dylib"))
+      injector = "/var/jb/usr/lib/TweakInject.dylib";
+    else if (host_exists("/var/jb/usr/lib/ellekit/libinjector.dylib"))
+      injector = "/var/jb/usr/lib/ellekit/libinjector.dylib";
+    if (injector && (dir_has_dylib("/var/jb/usr/lib/TweakInject") ||
+                     dir_has_dylib("/var/jb/Library/MobileSubstrate/DynamicLibraries"))) {
+      bool injected = false;
+      if (insert_idx >= 0) {
+        if (strstr(envp[insert_idx] + 22, injector) != nullptr) {
+          injected = true;
+        } else {
+          size_t need = strlen(envp[insert_idx]) + 1 + strlen(injector) + 1;
+          char* updated = static_cast<char*>(malloc(need));
+          if (updated) {
+            snprintf(updated, need, "%s:%s", envp[insert_idx], injector);
+            free(envp[insert_idx]);
+            envp[insert_idx] = updated;
+            injected = true;
+          }
+        }
+      } else {
+        char** new_envp =
+            static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+        if (new_envp) {
+          envp = new_envp;
+          size_t need = 22 + strlen(injector) + 1;
+          char* entry = static_cast<char*>(malloc(need));
+          if (entry) {
+            snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", injector);
+            envp[nenv++] = entry;
+            envp[nenv] = nullptr;
+            injected = true;
+          }
+        }
+      }
+      if (injected && g) {
+        shm::Hold h(g->lock);
+        self().tweak_injected = true;
+      }
+    }
+  }
+}
+
+int32_t register_host_child(int32_t host_pid) {
+  if (!g || host_pid <= 0) return -1;
+  shm::Hold h(g->lock);
+  int pslot = -1;
+  for (int k = 0; k < kMaxProcs; ++k)
+    if (!g->procs[k].used) { pslot = k; break; }
+  if (pslot < 0) return -1;
+  int32_t pid = g->next_pid++;
+  Proc& p = g->procs[pslot];
+  memset(static_cast<void*>(&p), 0, sizeof p);
+  p.used = true;
+  p.pid = pid;
+  p.ppid = self().pid;
+  p.pgid = self().pgid ? self().pgid : kProcessGroup;
+  p.sid = self().sid ? self().sid : kProcessGroup;
+  p.host_pid = host_pid;
+  p.host_pgid = self().host_pgid;
+  p.cred = self().cred;
+  p.persona = self().persona;
+  p.asid = self().asid ? self().asid : 100000;
+  p.start_abstime = commpage::absolute_time();
+  p.task = -1;
+  p.image.fd = -1;
+  return pid;
+}
+
+bool bind_self_to_host_pid() {
+  if (!g) return false;
+  g_ending.store(0, std::memory_order_release);
+  const pid_t me = getpid();
+  shm::Hold h(g->lock);
+  for (int k = 0; k < kMaxProcs; ++k) {
+    if (g->procs[k].used && !g->procs[k].exited && g->procs[k].host_pid == me) {
+      g_self = k;
+      return true;
+    }
+  }
+  return false;
+}
+
+void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
+  if (!g || !dylib_name || !dylib_name[0]) return;
+  if (!self().tweak_injected || strcmp(self().path, kSpringBoardPath) != 0)
+    return;
+  shm::Hold h(g->lock);
+  if (g->sb_culprit_exact && !from_backtrace) return;
+  snprintf(g->sb_culprit, sizeof g->sb_culprit, "%s", dylib_name);
+  g->sb_culprit_exact = from_backtrace;
+}
+
 void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (!g) return;
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
+  bool notify_sb = false;
+  bool was_tweak_injected = false;
+  int task = -1;
+  int32_t my_pid = 0;
   {
     shm::Hold h(g->lock);
-    self().status = status;
-    self().exited = true;  // its task slot may be reused; the entry waits for the reaper
+    if (!self().exited) {
+      notify_sb = strcmp(self().path, kSpringBoardPath) == 0;
+      was_tweak_injected = self().tweak_injected;
+      self().status = status;
+      self().exited = true;  // its task slot may be reused; the entry waits for the reaper
+    }
+    task = take_task(self());
+    my_pid = self().pid;
     if (Proc* parent = by_pid(self().ppid))
       __atomic_store_n(&parent->child_exited, 1, __ATOMIC_RELEASE);
   }
+  if (notify_sb) note_springboard_termination(was_tweak_injected, status);
   shm::wake_all(&g->events);
   torch::on_process_exit();
-  ipc::task_destroy(self().task, self().pid);
+  if (task >= 0) ipc::task_destroy(task, my_pid);
   shm::Hold h(g->lock);
   self().task_gone = true;
 }
@@ -723,6 +1045,9 @@ bool poll_children() {
       continue;
     }
     int task = -1;
+    bool notify_sb = false;
+    bool was_tweak_injected = false;
+    int exit_status = 0;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
@@ -732,9 +1057,13 @@ bool poll_children() {
       logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
+      exit_status = p.status;
+      notify_sb = strcmp(p.path, kSpringBoardPath) == 0;
+      was_tweak_injected = p.tweak_injected;
       p.exited = true;
       task = take_task(p);
     }
+    if (notify_sb) note_springboard_termination(was_tweak_injected, exit_status);
     if (task >= 0) ipc::task_destroy(task, kids[i].pid);
     torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
@@ -1240,6 +1569,15 @@ bool sandboxed(int32_t pid) {
   return p && p->sandboxed;
 }
 
+bool tweak_injected(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  return p && p->tweak_injected;
+}
+
+void set_sileo_enabled(bool enabled) { g_sileo_enabled = enabled; }
+void set_tweaks_enabled(bool enabled) { g_tweaks_enabled = enabled; }
+
 void set_container(int32_t pid, const char* path) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid ? pid : self().pid);
@@ -1512,18 +1850,26 @@ void reap_auto_reaped_children() {
     if (r <= 0) break;
     int32_t out_pid = 0;
     int reap_task = -1;
+    bool notify_sb = false;
+    bool was_tweak_injected = false;
+    int darwin_st = wait_status_to_darwin(st);
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
       if (p) {
         out_pid = p->pid;
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
+          if (!p->exited) {
+            notify_sb = strcmp(p->path, kSpringBoardPath) == 0;
+            was_tweak_injected = p->tweak_injected;
+          }
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);
         }
       }
     }
+    if (notify_sb) note_springboard_termination(was_tweak_injected, darwin_st);
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
     if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
   }
@@ -1554,18 +1900,26 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     if (r == 0) return trap::Sys::ok(0);
     int32_t out_pid = 0;
     int reap_task = -1;
+    bool notify_sb = false;
+    bool was_tweak_injected = false;
+    int darwin_st = wait_status_to_darwin(st);
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
       if (p) {
         out_pid = p->pid;
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
+          if (!p->exited) {
+            notify_sb = strcmp(p->path, kSpringBoardPath) == 0;
+            was_tweak_injected = p->tweak_injected;
+          }
           p->exited = true;
           p->used = false;
           reap_task = take_task(*p);
         }
       }
     }
+    if (notify_sb) note_springboard_termination(was_tweak_injected, darwin_st);
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
     if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;

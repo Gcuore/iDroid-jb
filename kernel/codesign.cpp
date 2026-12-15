@@ -198,12 +198,20 @@ Sys csops(Ctx&, const uint64_t* a) {
   uint64_t uaddr = a[2], usize = a[3];
   char gpath[512];
   proc::ExecImage img;
-  if (!proc::image_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath, &img)) return Sys::fail(d::ESRCH_);
+  const int32_t target_pid = pid ? pid : proc::self_pid();
+  if (!proc::image_of(target_pid, gpath, sizeof gpath, &img)) return Sys::fail(d::ESRCH_);
   switch (ops) {
     case 0: {  // STATUS: as a hardened, validated platform binary: CS_VALID, HARD, KILL,
                // RESTRICT, ENFORCEMENT, REQUIRE_LV, ENTITLEMENTS_VALIDATED, DYLD_PLATFORM,
-               // PLATFORM_BINARY, SIGNED (daemons trust entitlements only when validated)
-      uint32_t flags = 0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x4000000 | 0x20000000;
+               // PLATFORM_BINARY, SIGNED (daemons trust entitlements only when validated).
+               // Only explicitly opt-in managed tweak-injection targets (proc::tweak_injected)
+               // drop CS_RESTRICT/LV/HARD/KILL and set CS_DEBUGGED; all other processes retain
+               // the unmodified base flags.
+      uint32_t flags = 0x1u | 0x100u | 0x200u | 0x800u | 0x1000u | 0x2000u | 0x4000u | 0x2000000u | 0x4000000u | 0x20000000u;
+      if (proc::tweak_injected(target_pid)) {
+        flags &= ~(0x100u | 0x200u | 0x800u | 0x2000u);
+        flags |= 0x10000000u;  // CS_DEBUGGED
+      }
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &flags, 4);
       return Sys::ok();
     }

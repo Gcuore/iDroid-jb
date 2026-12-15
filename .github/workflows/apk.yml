@@ -318,6 +318,18 @@ jobs:
             echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
           fi
 
+      - uses: actions/cache@v6
+        id: sileo
+        with:
+          path: build/guest-sileo/jb.tar.gz
+          key: sileo-${{ hashFiles('scripts/build-sileo.sh') }}
+
+      - name: Sileo and Procursus rootless bootstrap
+        if: steps.sileo.outputs.cache-hit != 'true'
+        run: |
+          command -v zstd >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q zstd; }
+          scripts/build-sileo.sh
+
       - name: APK
         id: apk
         run: |

@@ -131,7 +131,7 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (r != 0) return err(errno);
   if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
   uint32_t perms = mode & 07777;
-  uint32_t host_perms = perms | (S_ISDIR(st.st_mode) ? 0700 : 0600);
+  uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
   if (r != 0) return err(errno);
   uint16_t v = static_cast<uint16_t>(perms);
@@ -252,6 +252,8 @@ uint32_t default_owner(const char* host_path, int fd) {
     buf[n] = 0;
     host_path = buf;
   }
+  const char* jbm = strstr(host_path, "/private/var/jb/var/mobile");
+  if (jbm && (jbm[26] == 0 || jbm[26] == '/')) return 501;
   const char* m = strstr(host_path, "/private/var/mobile");
   if (m && (m[19] == 0 || m[19] == '/')) return 501;
   const char* u = strstr(host_path, "/Users/");

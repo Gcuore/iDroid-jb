@@ -20,6 +20,9 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -Os -fobjc-ar
   -dynamiclib -install_name /usr/libexec/idroid-map-snapshot.dylib -framework Foundation \
   guest/maps/MapSnapshot.m -o "$O/idroid-map-snapshot.dylib"
 codesign -f -s - "$O/idroid-map-snapshot.dylib"
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -Wall   guest/installer/idroid-pkgclient.c -o "$O/idroid-pkgclient"
+codesign -f -s - "$O/idroid-pkgclient" 2>/dev/null
+ls -l "$O/idroid-pkgclient"
 
 app="$O/share/Payload/Install.app"
 ext="$app/PlugIns/Share.appex"

@@ -438,6 +438,29 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
+        if (Device.current(this).ios()) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            java.io.File root = new java.io.File(Kernel.home(this), "root");
+            boolean sileoOn = prefs.getBoolean(SileoBootstrap.ENABLED, SileoBootstrap.isInstalled(root));
+            boolean tweaksOn = sileoOn && prefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED, false);
+            LinearLayout jbGroup = group(null);
+            ui.switchRow(jbGroup, getString(R.string.settings_sileo),
+                    getString(R.string.settings_sileo_detail), sileoOn,
+                    (button, checked) -> {
+                        android.content.SharedPreferences.Editor ed =
+                                prefs.edit().putBoolean(SileoBootstrap.ENABLED, checked);
+                        if (!checked) ed.putBoolean(SileoBootstrap.TWEAKS_ENABLED, false);
+                        ed.apply();
+                        button.post(this::render);
+                    });
+            if (sileoOn) {
+                ui.switchRow(jbGroup, getString(R.string.settings_tweaks),
+                        getString(R.string.settings_tweaks_detail), tweaksOn,
+                        (button, checked) -> prefs.edit()
+                                .putBoolean(SileoBootstrap.TWEAKS_ENABLED, checked).apply());
+            }
+            ui.footer(jbGroup, Device.current(this).words(getString(R.string.display_next_boot)));
+        }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = ui.row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail),

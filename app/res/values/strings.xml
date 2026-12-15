@@ -306,4 +306,14 @@
     <string name="running_channel">System running</string>
     <string name="running_title">iOS is running</string>
     <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
+    <!-- Opt-in rootless bootstrap, Sileo, tweak injection, and Safe Mode notice. -->
+    <string name="settings_sileo">Sileo and rootless bootstrap</string>
+    <string name="settings_sileo_detail">Install Procursus CLI tools, dpkg/apt, and Sileo under /var/jb</string>
+    <string name="settings_tweaks">Enable tweak injection</string>
+    <string name="settings_tweaks_detail">Load ElleKit tweaks into guest apps when installed</string>
+    <string name="safemode_channel">Safe mode alerts</string>
+    <string name="safemode_title">Booted in Safe Mode</string>
+    <string name="safemode_body_culprit">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nSuspected tweak: %1$s\n\nOpen Sileo to remove this tweak.</string>
+    <string name="safemode_body_loaded">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nLoaded tweaks: %1$s\n\nOpen Sileo to remove incompatible tweaks.</string>
+    <string name="safemode_body_unknown">SpringBoard crashed repeatedly with tweaks enabled, so tweaks were temporarily disabled.\n\nOpen Sileo to remove recently installed tweaks.</string>
 </resources>
