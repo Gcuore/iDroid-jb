@@ -2139,55 +2139,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (buttons == 0 && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)) {
             buttons = 1;
         }
-        if (!mac) {
-            // iOS / iPadOS backboardd expects relative pointer deltas (in logical points).
-            if (e.getPointerCount() <= 0) return true;
-        float density = Math.max(1f, getResources().getDisplayMetrics().density);
-            float dx = 0f, dy = 0f;
-            if (action == MotionEvent.ACTION_HOVER_ENTER || !mouseHasLast) {
-                if (!mouseCursorAwake) {
-                    // Tiny nudge wakes iPadOS pointer cursor immediately on hover entry / after touch.
-                    dx = 0.5f;
-                    mouseCursorAwake = true;
-                }
-            } else {
-                dx = (x - mouseLastX) / density;
-                dy = (y - mouseLastY) / density;
-                // Guard against large re-entry jumps (e.g. after ColorOS Taskbar/edge hover exit)
-                // slamming the iPadOS cursor into the screen rim and triggering edge gestures.
-                if (Math.abs(dx) > 120f || Math.abs(dy) > 120f) {
-                    dx = 0f;
-                    dy = 0f;
-                }
-                // Suppress outward edge over-push on uncaptured mice so hitting ColorOS's top/bottom
-                // bar does not drive iPadOS's SBIndirectPanGestureRecognizer into a stuck state.
-                final float edge = 4f;
-                if (viewH > 0) {
-                    if (y <= edge && dy < 0f) dy = 0f;
-                    else if (y >= viewH - edge && dy > 0f) dy = 0f;
-                }
-                if (viewW > 0) {
-                    if (x <= edge && dx < 0f) dx = 0f;
-                    else if (x >= viewW - edge && dx > 0f) dx = 0f;
-                }
-            }
-            if (ptrLogBudget > 0) {
-                ptrLogBudget--;
-                android.util.Log.i("iDroidPtr", "hover dev=" + e.getDeviceId()
-                        + " src=0x" + Integer.toHexString(e.getSource())
-                        + " act=" + action + " btn=" + buttons
-                        + " xy=(" + x + "," + y + ") d=(" + dx + "," + dy + ")");
-            }
-            if (!mouseHasLast || dx != 0f || dy != 0f || buttons != mouseButtons) {
-                mouseLastX = x;
-                mouseLastY = y;
-                mouseHasLast = true;
-                mouseButtons = buttons;
-                if (dx != 0f || dy != 0f) mouseCursorAwake = true;
-                link.pointer(timeOf(e), buttons, 0, dx, dy);
-            }
-            return true;
-        }
+        // Map uncaptured pointer/touchpad coordinates (both macOS and iOS/iPadOS) directly to
+        // normalized [0, 1] absolute coordinates inside the guest display rect. Sending relative
+        // deltas from Android's clamped cursor position caused the hidden Android pointer to hit
+        // the Android screen edge before the iPadOS cursor reached the iPad screen edge.
+        if (e.getPointerCount() <= 0) return true;
         float nx, ny;
         synchronized (lock) {
             if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
@@ -2202,11 +2158,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         nx = Math.max(0f, Math.min(1f, nx));
         ny = Math.max(0f, Math.min(1f, ny));
-        if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons) {
+        if (ptrLogBudget > 0) {
+            ptrLogBudget--;
+            android.util.Log.i("iDroidPtr", "abs dev=" + e.getDeviceId()
+                    + " src=0x" + Integer.toHexString(e.getSource())
+                    + " act=" + action + " btn=" + buttons
+                    + " xy=(" + x + "," + y + ") n=(" + nx + "," + ny + ")");
+        }
+        if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons
+                || (!mac && !mouseCursorAwake)) {
             mouseLastX = nx;
             mouseLastY = ny;
             mouseHasLast = true;
             mouseButtons = buttons;
+            mouseCursorAwake = true;
             link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, nx, ny);
         }
         return true;
