@@ -187,6 +187,7 @@ int main(int argc, char** argv) {
   }
   if (!root || i >= argc) usage();
   if (sileo_enabled) {
+    proc::set_sileo_enabled(true);
     envs[0] = "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
   }
   envs[nenv] = nullptr;

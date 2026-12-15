@@ -22,7 +22,6 @@ import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -64,6 +63,8 @@ public final class SetupActivity extends Activity {
     private String firmwareShape;
     /** A device chosen on the welcome step is being made the app's (Kernel.switchTo takes a moment). */
     private boolean switching;
+    /** 向导页同样使用粘性全屏；null 仅在 attach 前。 */
+    private ImmersiveMode immersive;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -81,15 +82,6 @@ public final class SetupActivity extends Activity {
         root.setBackgroundColor(ui.bg);
         int pad = dp(24);
         root.setPadding(pad, dp(32), pad, dp(16));
-        // On Android 15+ the guide extends under the status bar and display cutout.
-        if (Build.VERSION.SDK_INT >= 35) {
-            root.setOnApplyWindowInsetsListener((v, insets) -> {
-                android.graphics.Insets safe = insets.getInsets(
-                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                v.setPadding(pad + safe.left, dp(32) + safe.top, pad + safe.right, dp(16) + safe.bottom);
-                return insets;
-            });
-        }
 
         stepLabel = text(root, "", 13, GREY);
         title = text(root, "", 28, WHITE);
@@ -121,6 +113,8 @@ public final class SetupActivity extends Activity {
         bar.addView(next);
         root.addView(bar);
         setContentView(root);
+        // 下载 / 初始化向导也隐藏状态栏与导航栏；root 自身的内边距会叠加刘海安全区。
+        immersive = ImmersiveMode.attach(this, root);
 
         if (saved != null) step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
         else if (DownloadService.running() || getIntent().getBooleanExtra(FIRMWARE_STEP, false)) step = Step.FIRMWARE;
@@ -138,13 +132,23 @@ public final class SetupActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (immersive != null) immersive.apply();  // 从系统权限/设置页返回后重新隐藏系统栏
         render();  // what the user did elsewhere (Settings) shows on coming back
         main.post(tick);
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (immersive == null) return;
+        if (hasFocus) immersive.apply();
+        else immersive.cancel();
+    }
+
+    @Override
     protected void onPause() {
         main.removeCallbacks(tick);
+        if (immersive != null) immersive.cancel();
         super.onPause();
     }
 

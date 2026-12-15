@@ -200,8 +200,9 @@ public final class SileoBootstrapTest {
             check(Files.isSymbolicLink(new File(root, "bin/sh").toPath()),
                     "/bin/sh symlink restored on re-enable");
 
-            // 6. Interrupted first extraction after writing Library/dpkg/status must NOT treat the
-            //    bootstrap as installed and must complete extraction cleanly on the next boot.
+            // 6. Interrupted first extraction after writing Library/dpkg/status (and interrupted
+            //    retry cleanup while installation indicators remain) must keep .idroid_extracting
+            //    present and complete extraction cleanly on the next boot.
             File rootInterrupted = tmp.resolve("root-interrupted").toFile();
             File truncatedApk = tmp.resolve("truncated.apk").toFile();
             ByteArrayOutputStream truncRaw = new ByteArrayOutputStream();
@@ -237,19 +238,48 @@ public final class SileoBootstrapTest {
                 threwOnTruncated = true;
             }
             check(threwOnTruncated, "truncated archive throws IOException");
-            check(new File(rootInterrupted, "private/var/jb/Library/dpkg/status").isFile(),
+            File jbInterrupted = new File(rootInterrupted, "private/var/jb");
+            check(new File(jbInterrupted, "Library/dpkg/status").isFile(),
                     "dpkg/status was already extracted before interruption");
             check(!SileoBootstrap.isInstalled(rootInterrupted),
                     "interrupted first extraction is NOT marked installed");
             check(!SileoBootstrap.isActiveForBoot(rootInterrupted),
                     "interrupted first extraction is NOT marked active");
 
+            // Simulate retry cleanup interrupted before dpkg/status or .installed_dopamine is
+            // removed: EXTRACTING_MARKER must never be visited or deleted by cleanPartialInstall.
+            Files.write(new File(jbInterrupted, ".installed_dopamine").toPath(),
+                    "partial\n".getBytes(StandardCharsets.UTF_8));
+            boolean cleanupInterrupted = false;
+            try {
+                SileoBootstrap.cleanPartialInstall(jbInterrupted, target -> {
+                    check(!SileoBootstrap.EXTRACTING_MARKER.equals(target.getName()),
+                            "cleanPartialInstall must never delete EXTRACTING_MARKER");
+                    if ("status".equals(target.getName())
+                            || ".installed_dopamine".equals(target.getName())) {
+                        throw new IOException("simulated termination during retry cleanup");
+                    }
+                });
+            } catch (IOException expected) {
+                cleanupInterrupted = true;
+            }
+            check(cleanupInterrupted, "simulated cleanup interruption threw IOException");
+            check(new File(jbInterrupted, SileoBootstrap.EXTRACTING_MARKER).isFile(),
+                    "EXTRACTING_MARKER remains present across interrupted retry cleanup");
+            check(new File(jbInterrupted, "Library/dpkg/status").isFile()
+                    || new File(jbInterrupted, ".installed_dopamine").isFile(),
+                    "installation indicator still present after interrupted cleanup");
+            check(!SileoBootstrap.isInstalled(rootInterrupted),
+                    "partial tree after interrupted cleanup is still NOT considered installed");
+
             // Retry on next boot with intact apk1 completes full extraction including Sileo.app.
             SileoBootstrap.installOrRefresh(apk1, rootInterrupted, true);
             check(SileoBootstrap.isInstalled(rootInterrupted),
-                    "retry after interrupted extraction marks bootstrap installed");
-            check(new File(rootInterrupted, "private/var/jb/Applications/Sileo.app/Sileo").isFile(),
-                    "retry after interrupted extraction extracts Sileo.app/Sileo");
+                    "retry after interrupted cleanup marks bootstrap installed");
+            check(!new File(jbInterrupted, SileoBootstrap.EXTRACTING_MARKER).exists(),
+                    "EXTRACTING_MARKER removed once extraction completes");
+            check(new File(jbInterrupted, "Applications/Sileo.app/Sileo").isFile(),
+                    "retry after interrupted cleanup extracts Sileo.app/Sileo");
         } finally {
             deleteTree(tmp);
         }

@@ -183,7 +183,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ManagedSettingsAgent",
 	"com.apple.familycircled",
 	"com.apple.askpermissiond",
-	"com.apple.dmd",
 	"com.apple.deviceconfigurationd",
 	"com.apple.DeviceConfigurationAgent",
 	"com.apple.appmanagedfeaturesd",
@@ -311,6 +310,9 @@ var accountServiceLabels = []string{
 //	com.apple.financed, com.apple.ScreenTimeAgent: the Wallet and Screen Time widgets
 //	open their Core Data stores over XPC. Without these services they retry until
 //	chronod's watchdog terminates the extensions.
+//	com.apple.dmd: ScreenTimeAgent opens a DMFConnection (CATXPCTransport) to com.apple.dmd
+//	and reconnects without a pause when that connection is invalidated: with dmd missing,
+//	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
 var launchdReenabledLabels = append([]string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -337,6 +339,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.bookassetd",
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
+	"com.apple.dmd",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -706,6 +709,9 @@ func jobCmd(args []string) error {
 			return err
 		}
 		if err := ensureMacDNSJob(*root); err != nil {
+			return err
+		}
+		if err := ensureMacDisplayOverride(*root); err != nil {
 			return err
 		}
 		if err := preferMacLoginJPEG(*root); err != nil {

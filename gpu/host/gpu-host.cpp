@@ -3482,6 +3482,13 @@ int main(int argc, char** argv) {
       say("accept: %s", strerror(errno));
       return 1;
     }
-    std::thread([fd] { host.serve(fd); }).detach();
+    static std::atomic<uint32_t> client_seq{0};
+    uint32_t id = client_seq.fetch_add(1, std::memory_order_relaxed);
+    std::thread([fd, id] {
+      char name[16];
+      snprintf(name, sizeof name, "gpu-client-%u", id);
+      pthread_setname_np(pthread_self(), name);
+      host.serve(fd);
+    }).detach();
   }
 }

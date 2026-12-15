@@ -41,6 +41,10 @@ final class SileoBootstrap {
         void setMode(File f, int mode, boolean directory) throws IOException;
     }
 
+    interface CleanupObserver {
+        void beforeDelete(File target) throws IOException;
+    }
+
     private SileoBootstrap() { }
 
     /**
@@ -91,17 +95,21 @@ final class SileoBootstrap {
                 if (entry != null) {
                     String want = entry.getCrc() + ":" + entry.getSize() + "\n";
                     if (!initialized) {
-                        if (extracting.exists()) {
-                            cleanChildren(jb);
-                        }
                         if (!jb.isDirectory() && !jb.mkdirs()) {
                             throw new IOException("cannot create " + jb);
                         }
                         modes.setMode(jb, 0755, true);
-                        try (OutputStream mOut = new FileOutputStream(extracting)) {
-                            mOut.write("1\n".getBytes(StandardCharsets.UTF_8));
+                        if (!extracting.isFile()) {
+                            Files.deleteIfExists(extracting.toPath());
+                            try (OutputStream mOut = new FileOutputStream(extracting)) {
+                                mOut.write("1\n".getBytes(StandardCharsets.UTF_8));
+                            }
+                            modes.setMode(extracting, 0644, false);
                         }
-                        modes.setMode(extracting, 0644, false);
+                        // Keep EXTRACTING_MARKER continuously present while cleaning any partial
+                        // installation so an interrupted retry cleanup can never leave dpkg/status
+                        // or .installed_dopamine behind without the incomplete-install marker.
+                        cleanPartialInstall(jb, null);
                         try (InputStream raw = apk.getInputStream(entry);
                              GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
                             extractTar(gz, jb, modes);
@@ -124,14 +132,21 @@ final class SileoBootstrap {
         modes.setMode(active, 0644, false);
     }
 
-    private static void cleanChildren(File dir) throws IOException {
+    static void cleanPartialInstall(File jb, CleanupObserver observer) throws IOException {
+        cleanChildren(jb, EXTRACTING_MARKER, observer);
+    }
+
+    private static void cleanChildren(File dir, String keepName, CleanupObserver observer)
+            throws IOException {
         File[] kids = dir.listFiles();
         if (kids == null) return;
         for (File k : kids) {
+            if (keepName != null && keepName.equals(k.getName())) continue;
             Path p = k.toPath();
             if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
-                cleanChildren(k);
+                cleanChildren(k, null, observer);
             }
+            if (observer != null) observer.beforeDelete(k);
             Files.deleteIfExists(p);
         }
     }

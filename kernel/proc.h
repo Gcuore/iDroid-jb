@@ -29,6 +29,13 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // copied before the old image goes. Used by the first process, posix_spawn's child and
 // execve.
 [[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
+// Evaluates Safe Mode state and opt-in ElleKit tweak injection for `exe_path`, updating
+// `self().path`, `self().tweak_injected`, and `*envp_io` / `*nenv_io` in place.
+void apply_managed_tweaks(const char* exe_path, char*** envp_io, int* nenv_io);
+// Registers an already-forked native host child process in the shared process table under
+// `self_pid()` (with task = -1) and binds a forked child's `g_self` to its own `getpid()`.
+int32_t register_host_child(int32_t host_pid);
+bool bind_self_to_host_pid();
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
@@ -157,12 +164,13 @@ bool tweak_injected(int32_t pid);
 // Whether iDroid's Anisette v3 bridge was injected into akd by ikernel.
 bool anisette_injected(int32_t pid);
 // Explicitly opt in to managed ElleKit tweak injection (--tweaks; off by default).
+void set_sileo_enabled(bool enabled);
 void set_tweaks_enabled(bool enabled);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
-// The process's dyld_all_image_infos address and size (seeded from dyld, updated by PROC_INFO_CALL_SET_DYLD_IMAGES).
-void set_dyld_info(uint64_t addr, uint64_t size);
+// Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
+bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.
 void issue_container(int32_t pid, const char* path);

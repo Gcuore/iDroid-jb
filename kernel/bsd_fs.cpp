@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 #include "cred.h"
 #include "darwin.h"
@@ -217,23 +218,27 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
   struct stat guest = st;
   d::apply_guest_mode(guest, src, -1, false);
   if (S_ISLNK(st.st_mode)) {
-    char target[path::kMax];
-    ssize_t n = readlink(src, target, sizeof target - 1);
+    std::unique_ptr<char[]> target(new char[path::kMax]);
+    ssize_t n = readlink(src, target.get(), path::kMax - 1);
     if (n < 0) return d::err(errno);
     target[n] = 0;
-    if (symlink(target, dst) != 0) return d::err(errno);
+    if (symlink(target.get(), dst) != 0) return d::err(errno);
   } else if (S_ISDIR(st.st_mode)) {
     if (depth > 64) return d::ELOOP_;
     if (mkdir(dst, (st.st_mode & 07777) | 0700) != 0) return d::err(errno);
     DIR* dir = opendir(src);
     if (!dir) return d::err(errno);
     int e = 0;
+    std::unique_ptr<char[]> s2(new char[path::kMax]);
+    std::unique_ptr<char[]> d2(new char[path::kMax]);
     while (dirent* de = readdir(dir)) {
       if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-      char s2[path::kMax], d2[path::kMax];
-      if (snprintf(s2, sizeof s2, "%s/%s", src, de->d_name) >= static_cast<int>(sizeof s2) ||
-          snprintf(d2, sizeof d2, "%s/%s", dst, de->d_name) >= static_cast<int>(sizeof d2)) { e = d::ENAMETOOLONG_; break; }
-      if ((e = clone_tree(s2, d2, own, depth + 1))) break;
+      if (snprintf(s2.get(), path::kMax, "%s/%s", src, de->d_name) >= static_cast<int>(path::kMax) ||
+          snprintf(d2.get(), path::kMax, "%s/%s", dst, de->d_name) >= static_cast<int>(path::kMax)) {
+        e = d::ENAMETOOLONG_;
+        break;
+      }
+      if ((e = clone_tree(s2.get(), d2.get(), own, depth + 1))) break;
     }
     closedir(dir);
     if (e) return e;
@@ -261,7 +266,6 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     if (out < 0) { int e = d::err(errno); close(in); return e; }
     int e = 0;
     bool cloned = false;
-#ifndef __ANDROID__
     static std::atomic<bool> g_ficlone_unsupported{false};
     if (!g_ficlone_unsupported.load(std::memory_order_relaxed)) {
       // Android SELinux denies FICLONE on app_data_file / shell data mounts with EACCES
@@ -271,7 +275,6 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
                errno == EACCES || errno == EPERM)
         g_ficlone_unsupported.store(true, std::memory_order_relaxed);
     }
-#endif
     if (!cloned) {
       off_t left = st.st_size;
       while (left > 0 && !e) {
@@ -280,10 +283,11 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
         if (k == 0) break;
         if (errno == EINTR) continue;
         // (not across these file systems, or not this kernel): by hand
-        char buf[1 << 16];
+        constexpr size_t kCopyBufSize = 1 << 16;
+        std::unique_ptr<char[]> buf(new char[kCopyBufSize]);
         ssize_t r;
-        while ((r = read(in, buf, sizeof buf)) > 0)
-          if (write(out, buf, static_cast<size_t>(r)) != r) { e = d::err(errno); break; }
+        while ((r = read(in, buf.get(), kCopyBufSize)) > 0)
+          if (write(out, buf.get(), static_cast<size_t>(r)) != r) { e = d::err(errno); break; }
         if (r < 0) e = d::err(errno);
         break;
       }
@@ -300,12 +304,16 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
   }
   if (!S_ISLNK(st.st_mode)) {
     // The firmware's own attributes (not the ones the mode and owner are kept in).
-    char names[4096], value[8192];
-    ssize_t n = llistxattr(src, names, sizeof names);
-    for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
-      if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
-      ssize_t v = lgetxattr(src, names + i, value, sizeof value);
-      if (v >= 0) lsetxattr(dst, names + i, value, static_cast<size_t>(v), 0);
+    constexpr size_t kNamesCap = 4096, kValueCap = 8192;
+    std::unique_ptr<char[]> names(new char[kNamesCap]);
+    ssize_t n = llistxattr(src, names.get(), kNamesCap);
+    std::unique_ptr<char[]> value;
+    for (ssize_t i = 0; i < n; i += static_cast<ssize_t>(strlen(names.get() + i)) + 1) {
+      if (strncmp(names.get() + i, "user.", 5) != 0 || strncmp(names.get() + i, "user.idroid.", 12) == 0)
+        continue;
+      if (!value) value.reset(new char[kValueCap]);
+      ssize_t v = lgetxattr(src, names.get() + i, value.get(), kValueCap);
+      if (v >= 0) lsetxattr(dst, names.get() + i, value.get(), static_cast<size_t>(v), 0);
     }
     uint32_t gperms = guest.st_mode & 07777;
     uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
@@ -985,8 +993,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool byfd = n == B_fclonefileat;
       uint32_t fl = static_cast<uint32_t>(a[byfd ? 3 : 4]);
       if (byfd) {
-        char g[path::kMax];
-        if ((e = fd_guest_path(static_cast<int>(a[0]), g)) || (e = path::resolve(g, true, hp))) { *out = Sys::fail(e); return true; }
+        if ((e = fd_guest_path(static_cast<int>(a[0]), gpath)) || (e = path::resolve(gpath, true, hp))) { *out = Sys::fail(e); return true; }
       } else if ((e = at(static_cast<int64_t>(a[0]), a[1], !(fl & 1), hp))) {
         *out = Sys::fail(e);
         return true;
@@ -1036,13 +1043,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       long r = lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2);
       if (r < 0 && (lf & 2u) && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)) {
         // Fallback 3-step swap when host filesystem (e.g. Android f2fs/fuse) lacks RENAME_EXCHANGE.
-        char tmp[path::kMax];
-        snprintf(tmp, sizeof tmp, "%s.idroid-swap-%d", hp2, getpid());
-        if (rename(hp, tmp) == 0) {
+        std::unique_ptr<char[]> tmp(new char[path::kMax]);
+        snprintf(tmp.get(), path::kMax, "%s.idroid-swap-%d", hp2, getpid());
+        if (rename(hp, tmp.get()) == 0) {
           if (rename(hp2, hp) == 0) {
-            if (rename(tmp, hp2) == 0) { r = 0; }
-            else { int se = errno; rename(hp, hp2); rename(tmp, hp); errno = se; }
-          } else { int se = errno; rename(tmp, hp); errno = se; }
+            if (rename(tmp.get(), hp2) == 0) { r = 0; }
+            else { int se = errno; rename(hp, hp2); rename(tmp.get(), hp); errno = se; }
+          } else { int se = errno; rename(tmp.get(), hp); errno = se; }
         }
       }
       *out = host(r);
@@ -1066,60 +1073,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (link(hp, hp2) == 0) *out = Sys::ok();
       else {
         e = path::link_fallback(hp, hp2, errno);
-        if (e == EACCES || e == EPERM) {
-          // Android SELinux denies hard links in app data dirs; fall back to copy + atomic rename
-          // for regular files (e.g. dpkg package upgrades) while preserving EEXIST semantics.
-          struct stat dst_st{}, src_st{};
-          if (lstat(hp2, &dst_st) == 0) {
-            e = EEXIST;
-          } else if (lstat(hp, &src_st) == 0 && S_ISLNK(src_st.st_mode)) {
-            char target[path::kMax];
-            ssize_t len = readlink(hp, target, sizeof target - 1);
-            if (len >= 0) {
-              target[len] = '\0';
-              e = symlink(target, hp2) == 0 ? 0 : errno;
-            }
-          } else if (stat(hp, &src_st) == 0 && S_ISREG(src_st.st_mode)) {
-            int sfd = open(hp, O_RDONLY | O_CLOEXEC);
-            if (sfd >= 0) {
-              char tmp[path::kMax + 64];
-              snprintf(tmp, sizeof tmp, "%s.idroid-link.%d.%ld", hp2, getpid(), (long)gettid());
-              int dfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, src_st.st_mode & 0777);
-              if (dfd >= 0) {
-                char buf[32768];
-                bool ok = true;
-                while (true) {
-                  ssize_t nr = read(sfd, buf, sizeof buf);
-                  if (nr == 0) break;
-                  if (nr < 0) { if (errno == EINTR) continue; ok = false; break; }
-                  ssize_t off = 0;
-                  while (off < nr) {
-                    ssize_t nw = write(dfd, buf + off, static_cast<size_t>(nr - off));
-                    if (nw < 0) { if (errno == EINTR) continue; ok = false; break; }
-                    off += nw;
-                  }
-                  if (!ok) break;
-                }
-                close(dfd);
-                if (ok) {
-                  if (lstat(hp2, &dst_st) == 0) {
-                    unlink(tmp);
-                    e = EEXIST;
-                  } else if (rename(tmp, hp2) == 0) {
-                    e = 0;
-                  } else {
-                    e = errno;
-                    unlink(tmp);
-                  }
-                } else {
-                  e = errno;
-                  unlink(tmp);
-                }
-              }
-              close(sfd);
-            }
-          }
-        }
         *out = e ? Sys::fail(d::err(e)) : Sys::ok();
       }
       return true;
@@ -1485,45 +1438,49 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (dirfd, alist, buf, size, options): one packed record per entry, each starting
       // with its u32 length; the directory offset moves past the entries returned.
       int dfd = static_cast<int>(a[0]);
-      char dir_guest[path::kMax];
-      if ((e = fd_guest_path(dfd, dir_guest))) { *out = Sys::fail(e); return true; }
+      struct BulkScratch {
+        alignas(8) uint8_t rec[8192];
+        uint8_t dbuf[4096];
+        char dir_guest[path::kMax];
+        char dir_host[path::kMax];
+        char ch[path::kMax];
+        char cg[path::kMax];
+      };
+      std::unique_ptr<BulkScratch> sc(new BulkScratch);
+      if ((e = fd_guest_path(dfd, sc->dir_guest))) { *out = Sys::fail(e); return true; }
       if (a[4] & 0x40) {  // FSOPT_LIST_SNAPSHOT (fs_snapshot_list): volumes here have none
         *out = Sys::ok(0);
         return true;
       }
-      char dir_host[path::kMax];
-      path::resolve(dir_guest, true, dir_host);
+      path::resolve(sc->dir_guest, true, sc->dir_host);
       uint64_t used = 0, count = 0;
-      uint8_t dbuf[4096];
       while (true) {
         off_t pos = lseek(dfd, 0, SEEK_CUR);
-        long nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
+        long nb = syscall(SYS_getdents64, dfd, sc->dbuf, sizeof sc->dbuf);
         if (nb <= 0) break;
         bool full = false;
         for (long i = 0; i < nb;) {
-          auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
+          auto* de = reinterpret_cast<struct dirent64*>(sc->dbuf + i);
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
-          char ch[path::kMax], cg[path::kMax];
-          snprintf(cg, sizeof cg, "%s/%s", strcmp(dir_guest, "/") ? dir_guest : "", de->d_name);
-          if (!path::to_host(cg, ch)) snprintf(ch, sizeof ch, "%s/%s", dir_host, de->d_name);
+          snprintf(sc->cg, sizeof sc->cg, "%s/%s", strcmp(sc->dir_guest, "/") ? sc->dir_guest : "", de->d_name);
+          if (!path::to_host(sc->cg, sc->ch)) snprintf(sc->ch, sizeof sc->ch, "%s/%s", sc->dir_host, de->d_name);
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
-          alignas(8) uint8_t rec[8192];
-          Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
+          Sys r = do_getattrlist(sc->ch, sc->cg, a[1], reinterpret_cast<uint64_t>(sc->rec), sizeof sc->rec - 8,
                                  1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
           uint32_t len = 0;
-          memcpy(&len, rec, 4);
+          memcpy(&len, sc->rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks
           // them by length).
           uint64_t adv = (len + 7) & ~7ull;
-          if (r.err || len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
+          if (r.err || len < 4 || len > sizeof sc->rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
           if (adv > left) { full = true; break; }
-          memset(rec + len, 0, adv - len);
+          memset(sc->rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);
-          memcpy(rec, &l32, 4);
-          memcpy(gp<uint8_t>(a[2] + used), rec, adv);
+          memcpy(sc->rec, &l32, 4);
+          memcpy(gp<uint8_t>(a[2] + used), sc->rec, adv);
           used += adv;
           ++count;
           pos = de->d_off;

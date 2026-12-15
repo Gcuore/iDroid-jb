@@ -14,6 +14,7 @@
 #include <cstdlib>
 
 #include <cstring>
+#include <memory>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -504,10 +505,12 @@ int copy_jb_link(const char* src, const char* dst) {
     close(in);
     return e;
   }
-  char buf[65536];
+  constexpr size_t kLinkCopyBufSize = 65536;
+  std::unique_ptr<char[]> buf_holder(new char[kLinkCopyBufSize]);
+  char* buf = buf_holder.get();
   int copy_err = 0;
   for (;;) {
-    ssize_t n = read(in, buf, sizeof buf);
+    ssize_t n = read(in, buf, kLinkCopyBufSize);
     if (n < 0) {
       if (errno == EINTR) continue;
       copy_err = errno;

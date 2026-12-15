@@ -97,6 +97,7 @@ int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
 bool cred_of_pid(int32_t, Cred*) { return false; }
+bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
 int32_t host_pid_of(int32_t) { return -1; }
 int task_of_pid(int32_t) { return -1; }
@@ -106,7 +107,6 @@ int task_suspend_resume(int, bool) { return 0; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
-bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 }  // namespace proc
 
 namespace memobj {

@@ -74,10 +74,10 @@ index 4399c6e38b499fcf06924cc6bb3cc6ff45897bda..8a7731a3cf0425a444e1a1160aa731c4
      pub(crate) fn args_unordered(&self) -> bool {
          self.args_unordered
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 582a5f310d325015e21ff5c4a21641baa7e9e2be..42f99096e1ce24f1cb2ea6cf39c75bc729d6183c 100644
+index 83a17e54cca0d92b838a6eaa96a8516f08716d6a..83e9f481369dcd68ec04a628235bcf7c5d387519 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -288,6 +288,9 @@ pub(crate) struct Core {
+@@ -290,6 +290,9 @@ pub(crate) struct Core {
      /// bind, the image of a texture since released; bound again before the draw, it sampled its
      /// texture.
      pub(crate) rebinds_arrays: bool,
@@ -87,7 +87,7 @@ index 582a5f310d325015e21ff5c4a21641baa7e9e2be..42f99096e1ce24f1cb2ea6cf39c75bc7
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -1107,6 +1110,7 @@ impl Device {
+@@ -1111,6 +1114,7 @@ impl Device {
          let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
          let adreno_two_subpasses = qualcomm;
          let rebinds_arrays = qualcomm;
@@ -95,7 +95,7 @@ index 582a5f310d325015e21ff5c4a21641baa7e9e2be..42f99096e1ce24f1cb2ea6cf39c75bc7
          let driver_id = vulkan12.driver_id.as_raw();
          if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
              eprintln!(
-@@ -1167,6 +1171,7 @@ impl Device {
+@@ -1171,6 +1175,7 @@ impl Device {
              unified_memory,
              adreno_two_subpasses,
              rebinds_arrays,
