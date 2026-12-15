@@ -92,6 +92,7 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="dev.idroid.panel.STOP" />
+                <action android:name="dev.idroid.panel.RESPRING" />
             </intent-filter>
         </receiver>
         <!-- IPA files shared to iDroid or opened with it: installed in iOS (Installer).

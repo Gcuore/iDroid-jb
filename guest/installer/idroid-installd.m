@@ -744,9 +744,17 @@ static void scan(void) {
   registerJBApps();
 }
 
+static void pkgRestartSpringBoard(void);
+
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
   if (command == 'D') { checkNetwork(); return; }
+  if (command == 'S') {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      pkgRestartSpringBoard();
+    });
+    return;
+  }
   if (command == 'R' || command == 'r') {
     const char *what = command == 'R' ? "lock" : "unlock";
     dispatch_async(orientationLockQueue(), ^{

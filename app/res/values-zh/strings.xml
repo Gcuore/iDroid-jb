@@ -325,6 +325,7 @@
     <string name="running_notification_channel">iDroid 运行状态</string>
     <string name="running_notification_text">正在运行</string>
     <string name="running_notification_stop">停止</string>
+    <string name="running_notification_respring">注销桌面</string>
     <string name="safemode_channel">安全模式提醒</string>
     <string name="safemode_title">SpringBoard 已进入安全模式</string>
     <string name="safemode_body_culprit">启用插件后 SpringBoard 反复崩溃，已临时禁用插件。\n\n疑似插件：%1$s\n\n请打开 Sileo 卸载该插件，然后注销桌面。</string>

@@ -341,6 +341,12 @@ final class Installer {
         return signal(new File(Device.PHONE.home(c), "quick-actions.fifo"), command);
     }
 
+    static boolean respring(Context c) {
+        Device device = Device.current(c);
+        return device.ios() && device.installed(c)
+                && signal(new File(device.home(c), "quick-actions.fifo"), (byte)'S');
+    }
+
     static boolean checkNetwork(Context c, Device device) {
         return device.ios() && Device.current(c) == device && device.installed(c)
                 && signal(new File(device.home(c), "quick-actions.fifo"), (byte)'D');

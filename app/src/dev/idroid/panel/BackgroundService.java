@@ -44,7 +44,8 @@ public final class BackgroundService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
-        CharSequence title = Device.current(this).words(getString(R.string.running_title));
+        Device device = Device.current(this);
+        CharSequence title = device.words(getString(R.string.running_title));
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, getString(R.string.running_channel),
                 NotificationManager.IMPORTANCE_LOW));  // (MIN makes the system add a louder notice)
@@ -54,12 +55,22 @@ public final class BackgroundService extends Service {
         PendingIntent stop = PendingIntent.getBroadcast(this, 1,
                 new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new Notification.Builder(this, CHANNEL)
+        Notification.Builder nb = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title)
                 .setContentText(getString(R.string.running_text))
                 .setContentIntent(open)
-                .setOngoing(true)
+                .setOngoing(true);
+        if (device.ios()) {
+            PendingIntent respring = PendingIntent.getBroadcast(this, 2,
+                    new Intent(this, StopReceiver.class).setAction(StopReceiver.ACTION_RESPRING),
+                    PendingIntent.FLAG_IMMUTABLE);
+            nb.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
+                    getString(R.string.running_notification_respring),
+                    respring).build());
+        }
+        Notification n = nb
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, R.drawable.ic_launcher_monochrome),
                         getString(R.string.running_notification_stop),

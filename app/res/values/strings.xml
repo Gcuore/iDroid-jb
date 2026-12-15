@@ -303,6 +303,7 @@
     <string name="running_notification_channel">iDroid status</string>
     <string name="running_notification_text">Running</string>
     <string name="running_notification_stop">Stop</string>
+    <string name="running_notification_respring">Respring</string>
 
     <!-- Automatic SpringBoard Safe Mode notice (SafeModeNotice). -->
     <string name="safemode_channel">Safe Mode alerts</string>

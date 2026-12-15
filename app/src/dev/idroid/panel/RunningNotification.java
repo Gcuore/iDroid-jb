@@ -46,13 +46,24 @@ final class RunningNotification {
                 new Intent(app, StopReceiver.class).setAction(StopReceiver.ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE);
 
-        Notification n = new Notification.Builder(app, CHANNEL)
+        Notification.Builder nb = new Notification.Builder(app, CHANNEL)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle("iDroid")
                 .setContentText(app.getString(R.string.running_notification_text))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setContentIntent(open)
+                .setContentIntent(open);
+        if (Device.current(app).ios()) {
+            PendingIntent respring = PendingIntent.getBroadcast(
+                    app, 2,
+                    new Intent(app, StopReceiver.class).setAction(StopReceiver.ACTION_RESPRING),
+                    PendingIntent.FLAG_IMMUTABLE);
+            nb.addAction(new Notification.Action.Builder(
+                    Icon.createWithResource(app, R.drawable.ic_launcher_monochrome),
+                    app.getString(R.string.running_notification_respring),
+                    respring).build());
+        }
+        Notification n = nb
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(app, R.drawable.ic_launcher_monochrome),
                         app.getString(R.string.running_notification_stop),
