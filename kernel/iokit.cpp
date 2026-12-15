@@ -51,6 +51,7 @@ uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
+bool g_hw_keyboard = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -519,6 +520,8 @@ int add_node(const Value& v, int parent) {
   return idx;
 }
 
+bool conforms(const Node& n, const std::string& cls);
+
 void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
@@ -527,6 +530,12 @@ void add_virtual_services() {
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
   auto publish = [&](Node n) {
     n.id = ++top;
     n.planes = 1;
@@ -546,16 +555,70 @@ void add_virtual_services() {
     disk.name = disk.cls = "IOBlockStorageDriver";
     disk.chain = {"IOBlockStorageDriver", "IOService", "IORegistryEntry", "OSObject"};
     publish(std::move(disk));
+  } else if (identity::ios() && g_hw_keyboard) {
+    // Only expose an external USB keyboard HID service when a physical keyboard is
+    // attached (--hw-keyboard); otherwise iOS treats a hardware keyboard as connected
+    // and hides the on-screen software keyboard on phones and standalone iPads.
+    bool has_keyboard = false;
+    for (const auto& nd : g_nodes) {
+      const Value* p = nd.props.get("PrimaryUsagePage");
+      const Value* u = nd.props.get("PrimaryUsage");
+      if (p && u && p->t == Value::kNumber && u->t == Value::kNumber &&
+          p->num == 0x01 && u->num == 0x06 && conforms(nd, "IOHIDEventService")) {
+        has_keyboard = true;
+        break;
+      }
+    }
+    if (!has_keyboard) {
+      auto make_num = [](uint64_t v) {
+        Value x;
+        x.t = Value::kNumber;
+        x.num = v;
+        x.bits = 64;
+        return x;
+      };
+      auto make_bool = [](bool b) {
+        Value x;
+        x.t = Value::kBool;
+        x.b = b;
+        return x;
+      };
+      Value pair;
+      pair.t = Value::kDict;
+      pair.dict = {{"DeviceUsagePage", make_num(0x01)}, {"DeviceUsage", make_num(0x06)}};
+      Value pairs;
+      pairs.t = Value::kArray;
+      pairs.arr.push_back(std::move(pair));
+
+      Node kbd;
+      kbd.name = "keyboard";
+      kbd.cls = "IOHIDEventDriver";
+      kbd.chain = {"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"};
+      kbd.props.dict = {
+          {"IOClass", str("IOHIDEventDriver")},
+          {"IOProviderClass", str("IOHIDInterface")},
+          {"IOUserClientClass", str("IOHIDEventServiceUserClient")},
+          {"HIDServiceSupport", make_bool(true)},
+          {"Built-In", make_bool(false)},
+          {"Transport", str("USB")},
+          {"Product", str("iDroid Keyboard")},
+          {"Manufacturer", str("Apple Inc.")},
+          {"VendorID", make_num(0x05AC)},
+          {"ProductID", make_num(0)},
+          {"LocationID", make_num(0)},
+          {"PrimaryUsagePage", make_num(0x01)},
+          {"PrimaryUsage", make_num(0x06)},
+          {"DeviceUsagePairs", std::move(pairs)},
+          {"ReportInterval", make_num(8333)},
+          {"CountryCode", make_num(0)},
+          {"StandardType", make_num(0)},
+      };
+      publish(std::move(kbd));
+    }
   }
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
-  auto str = [](const char* s) {
-    Value v;
-    v.t = Value::kString;
-    v.s = s;
-    return v;
-  };
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -568,7 +631,6 @@ void add_virtual_services() {
   publish(std::move(n));
 }
 
-bool conforms(const Node& n, const std::string& cls);
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
 // for it before it publishes State:/Plugin/InterfaceNamer; without it, only after its
 // stack timeout (300 s), and SCNetworkInterfaceCopyAll (Settings, ...) waits that long for

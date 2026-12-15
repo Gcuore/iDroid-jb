@@ -60,6 +60,7 @@ static bool g_test_mac = false;
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
+bool ios() { return !g_test_mac; }
 const Identity& get() {
   static Identity i;
   return i;
@@ -822,6 +823,12 @@ int main() {
   expect("from_path IOService:/D27AP", ask(2809, 0, svcArmPathReq, nullptr, mig::Kobj::kIoMain, &ports), 0);
   uint32_t armNode = (!ports.empty() && ports[0] >= 0x4000) ? (ports[0] - 0x4000) : 0;
   expect("IOService:/D27AP found", armNode != 0 ? 1 : 0, 1);
+
+  // Without --hw-keyboard, no virtual USB keyboard service is published on iOS.
+  std::string kbdPathReq;
+  putCStr(kbdPathReq, "IOService:/D27AP/keyboard");
+  expect("no virtual keyboard when --hw-keyboard is off",
+         ask(2809, 0, kbdPathReq, nullptr, mig::Kobj::kIoMain, &ports), kIOReturnNotFound);
 
   checkStr("default IOPlatformSerialNumber XML", propXml(pedNode, "IOPlatformSerialNumber"),
            "<string>F2LXJ0NN0D27</string>");

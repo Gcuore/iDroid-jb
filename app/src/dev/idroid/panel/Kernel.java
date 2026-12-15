@@ -188,6 +188,9 @@ final class Kernel {
             cmd.add("--serial");
             cmd.add(customSerial);
         }
+        if (device.ios() && hasExternalKeyboard()) {
+            cmd.add("--hw-keyboard");
+        }
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
@@ -423,14 +426,27 @@ final class Kernel {
     /** Whether ikernel.args leaves the app's own panel socket enabled. */
     private static boolean panelEnabled(java.util.List<String> extra, String expected) {
         String socket = expected;
-        for (int i = 0; i + 1 < extra.size(); ) {
+        for (int i = 0; i < extra.size(); ) {
             String option = extra.get(i++);
             if (!option.startsWith("-")) break;
-            if ("--no-qos-nice".equals(option)) continue;
+            if (BootStats.optionWidth(option) == 1) continue;
+            if (i >= extra.size()) break;
             String value = extra.get(i++);
             if ("--panel-socket".equals(option)) socket = value;
         }
         return expected.equals(socket);
+    }
+
+    /** True when a real external alphabetic keyboard (e.g. tablet folio or Bluetooth keyboard) is attached. */
+    static boolean hasExternalKeyboard() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
+            if (dev != null && !dev.isVirtual() && dev.isExternal()
+                    && dev.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Finish a requested restart even if its activity goes away while the guest stops. */
@@ -674,7 +690,7 @@ final class Kernel {
                 String v = extra.get(++i);
                 if (v.length() > 63) v = v.substring(0, 63);  // kernel/iokit.cpp g_serial_override[64]
                 effective = v.isEmpty() ? defaultSerial : v;
-            } else if (!"--no-qos-nice".equals(arg) && i + 1 < extra.size()) {
+            } else if (BootStats.optionWidth(arg) != 1 && i + 1 < extra.size()) {
                 i++;  // every other ikernel option takes one value
             }
         }

@@ -56,14 +56,19 @@ public class BootStatsTest {
             throw new AssertionError("GPU host");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--no-qos-nice", "--gpu", "@host")))
             throw new AssertionError("GPU host after a flag without a value");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--hw-keyboard", "--gpu", "@host")))
+            throw new AssertionError("GPU host after --hw-keyboard");
         for (String[] command : new String[][]{
                 {"ikernel", "--no-qos-nice", "--only", "--gpu", "--refresh", "60"},
+                {"ikernel", "--hw-keyboard", "--only", "--gpu", "--refresh", "60"},
                 {"ikernel", "--only", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
                 {"ikernel", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
+                {"ikernel", "--hw-keyboard", "/bin/example", "--gpu", "socket"},
                 {"ikernel", "--root", "dir", "/bin/example", "--gpu", "socket"},
                 {"ikernel", "--only", "--gpu", "--refresh", "60"},
                 {"ikernel", "--gpu-not", "camera", "--gpu-record", "file"},
                 {"ikernel", "--gpu", "@host", "--no-qos-nice", "--gpu", ""},
+                {"ikernel", "--gpu", "@host", "--hw-keyboard", "--gpu", ""},
                 {"ikernel", "--gpu"},
                 {"ikernel", "--gpu", ""}
         }) {
