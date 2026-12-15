@@ -115,6 +115,8 @@ final class SileoBootstrap {
                             extractTar(gz, jb, modes);
                         }
                         Files.deleteIfExists(extracting.toPath());
+                    } else {
+                        repairStrippedSileoBinary(apk, entry, jb, modes);
                     }
                     writeStampIfChanged(stamp, want);
                 } else if (!initialized) {
@@ -502,6 +504,171 @@ final class SileoBootstrap {
         if (!tmp.renameTo(dst)) {
             Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    /**
+     * Repairs a managed rootless {@code Sileo.app/Sileo} binary whose embedded entitlements
+     * (specifically {@code com.apple.private.security.no-sandbox}) were stripped by an earlier
+     * macOS build of {@code scripts/build-sileo.sh}. Only replaces the executable when its
+     * Mach-O {@code LC_UUID} matches the bundled executable, leaving user-upgraded or
+     * independently built Sileo binaries untouched. Container copies are left to guest-side
+     * {@code jb_sync}, which checks JB ownership markers before syncing from the repaired
+     * rootless source and preserves user-installed Sileo IPAs.
+     */
+    private static void repairStrippedSileoBinary(ZipFile apk, ZipEntry entry, File jb,
+            ModeSetter modes) throws IOException {
+        File jbSileoBin = new File(jb, "Applications/Sileo.app/Sileo");
+        if (!jbSileoBin.isFile() || Files.isSymbolicLink(jbSileoBin.toPath())) return;
+        byte[] current = readAll(jbSileoBin);
+        if (hasNoSandboxEntitlement(current)) return;
+        byte[] currentUuid = readMachOUuid(current);
+        if (currentUuid == null) return;
+        byte[] good;
+        try (InputStream raw = apk.getInputStream(entry);
+             GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
+            good = readTarEntry(gz, "Applications/Sileo.app/Sileo");
+        }
+        if (good == null || !hasNoSandboxEntitlement(good)) return;
+        byte[] goodUuid = readMachOUuid(good);
+        if (goodUuid == null || !Arrays.equals(currentUuid, goodUuid)) return;
+        writeWrapper(jbSileoBin, good, modes);
+        jbSileoBin.setLastModified(System.currentTimeMillis());
+    }
+
+    static byte[] readMachOUuid(byte[] data) {
+        if (data == null || data.length < 32) return null;
+        int sliceOff = 0;
+        int sliceLen = data.length;
+        int magicBe = readBe32(data, 0);
+        if (magicBe == 0xcafebabe) { // FAT_MAGIC
+            int nfat = readBe32(data, 4);
+            if (nfat <= 0 || nfat > 32 || 8L + (long) nfat * 20L > data.length) return null;
+            int pickedOff = -1;
+            int pickedSize = 0;
+            for (int i = 0; i < nfat; i++) {
+                int entryOff = 8 + i * 20;
+                int cpuType = readBe32(data, entryOff);
+                int off = readBe32(data, entryOff + 8);
+                int size = readBe32(data, entryOff + 12);
+                if (off < 0 || size < 32 || (long) off + (long) size > data.length) continue;
+                if (cpuType == 0x0100000c) { // CPU_TYPE_ARM64
+                    pickedOff = off;
+                    pickedSize = size;
+                    break;
+                }
+                if (pickedOff < 0) {
+                    pickedOff = off;
+                    pickedSize = size;
+                }
+            }
+            if (pickedOff < 0) return null;
+            sliceOff = pickedOff;
+            sliceLen = pickedSize;
+        }
+        if (sliceLen < 32) return null;
+        int magicLe = readLe32(data, sliceOff);
+        if (magicLe != 0xfeedfacf) return null; // MH_MAGIC_64 (little-endian arm64)
+        int ncmds = readLe32(data, sliceOff + 16);
+        int sizeofcmds = readLe32(data, sliceOff + 20);
+        if (ncmds <= 0 || sizeofcmds <= 0) return null;
+        long cmdsEnd = (long) sliceOff + 32L + (long) sizeofcmds;
+        if (cmdsEnd > (long) sliceOff + (long) sliceLen) return null;
+        long pos = (long) sliceOff + 32L;
+        for (int i = 0; i < ncmds && pos + 8 <= cmdsEnd; i++) {
+            int p = (int) pos;
+            int cmd = readLe32(data, p);
+            int cmdsize = readLe32(data, p + 4);
+            if (cmdsize < 8 || pos + (long) cmdsize > cmdsEnd) return null;
+            if (cmd == 0x0000001b && cmdsize >= 24) { // LC_UUID
+                return Arrays.copyOfRange(data, p + 8, p + 24);
+            }
+            pos += cmdsize;
+        }
+        return null;
+    }
+
+    private static int readLe32(byte[] data, int off) {
+        return (data[off] & 0xff)
+                | ((data[off + 1] & 0xff) << 8)
+                | ((data[off + 2] & 0xff) << 16)
+                | ((data[off + 3] & 0xff) << 24);
+    }
+
+    private static int readBe32(byte[] data, int off) {
+        return ((data[off] & 0xff) << 24)
+                | ((data[off + 1] & 0xff) << 16)
+                | ((data[off + 2] & 0xff) << 8)
+                | (data[off + 3] & 0xff);
+    }
+
+    static boolean hasNoSandboxEntitlement(byte[] data) {
+        if (data == null || data.length == 0) return false;
+        byte[] key = "<key>com.apple.private.security.no-sandbox</key>".getBytes(StandardCharsets.US_ASCII);
+        byte[] trueTag = "<true/>".getBytes(StandardCharsets.US_ASCII);
+        int limit = data.length - key.length;
+        for (int i = 0; i <= limit; i++) {
+            int j = 0;
+            while (j < key.length && data[i + j] == key[j]) j++;
+            if (j != key.length) continue;
+            int p = i + key.length;
+            while (p < data.length) {
+                byte b = data[p];
+                if (b == ' ' || b == '\n' || b == '\r' || b == '\t') p++;
+                else break;
+            }
+            if (p + trueTag.length <= data.length) {
+                int k = 0;
+                while (k < trueTag.length && data[p + k] == trueTag[k]) k++;
+                if (k == trueTag.length) return true;
+            }
+        }
+        return false;
+    }
+
+    private static byte[] readTarEntry(InputStream in, String wantPath) throws IOException {
+        byte[] hdr = new byte[512];
+        byte[] buf = new byte[65536];
+        String nextPath = null;
+        while (readFully(in, hdr)) {
+            if (allZero(hdr)) break;
+            String name = tarString(hdr, 0, 100);
+            String prefix = tarString(hdr, 345, 155);
+            if (!prefix.isEmpty()) name = prefix + "/" + name;
+            long size = tarOctal(hdr, 124, 12);
+            byte type = hdr[156];
+            if (type == 'L') {
+                nextPath = readTarText(in, size);
+                continue;
+            }
+            if (type == 'K') {
+                readTarText(in, size);
+                continue;
+            }
+            if (type == 'x' || type == 'g') {
+                String pax = readTarText(in, size);
+                if (type == 'x') {
+                    String[] parsed = parsePax(pax);
+                    if (parsed[0] != null) nextPath = parsed[0];
+                }
+                continue;
+            }
+            if (nextPath != null) { name = nextPath; nextPath = null; }
+            while (name.startsWith("./")) name = name.substring(2);
+            while (name.startsWith("/")) name = name.substring(1);
+            if ((type == '0' || type == 0) && wantPath.equals(name)) {
+                if (size < 0 || size > 64L * 1024L * 1024L) return null;
+                byte[] out = new byte[(int) size];
+                int off = 0;
+                while (off < out.length) {
+                    int n = in.read(out, off, Math.min(buf.length, out.length - off));
+                    if (n < 0) throw new EOFException("truncated tar entry " + name);
+                    off += n;
+                }
+                return out;
+            }
+            skipTarPayload(in, size);
+        }
+        return null;
     }
 
     static void setPosixMode(File f, int mode, boolean directory) throws IOException {

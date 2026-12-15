@@ -589,11 +589,13 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // such a process does not count as sandboxed (LaunchServices lets it map its database).
   static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
                                              "com.apple.private.sandbox.profile", "seatbelt-profiles"};
-  bool profile = strstr(path_buf, kAppsDir) != nullptr;
   char value[128];
+  const bool no_sandbox = trap::entitlement(path_buf, "com.apple.private.security.no-sandbox", value, sizeof value);
+  bool profile = !no_sandbox && strstr(path_buf, kAppsDir) != nullptr;
   for (const char* key : kProfileKeys)
     if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
-  if (trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
+  if (!no_sandbox && trap::entitlement(path_buf, "com.apple.private.security.container-required", value, sizeof value))
+    profile = true;
   if (profile) set_sandboxed();
   probes_enable(only_matches(path_buf));
   ThreadHost* th = current_thread();

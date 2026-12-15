@@ -280,8 +280,100 @@ public final class SileoBootstrapTest {
                     "EXTRACTING_MARKER removed once extraction completes");
             check(new File(jbInterrupted, "Applications/Sileo.app/Sileo").isFile(),
                     "retry after interrupted cleanup extracts Sileo.app/Sileo");
+
+            // 7. Repair managed rootless Sileo.app/Sileo only when its Mach-O LC_UUID matches
+            //    the bundled executable and its no-sandbox entitlement was stripped. Preserve
+            //    already-entitled binaries, differently built/versioned executables lacking the
+            //    entitlement, and marker-free user-installed Sileo IPAs in app containers.
+            byte[] uuidBundled = new byte[] {
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10
+            };
+            byte[] uuidOther = new byte[] {
+                0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+                0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20
+            };
+            byte[] entitledV1 = makeMachO(uuidBundled,
+                    "<key>com.apple.private.security.no-sandbox</key>\n\t<true/>v1");
+            byte[] entitledUser = makeMachO(uuidOther,
+                    "<key>com.apple.private.security.no-sandbox</key><true/>user");
+            byte[] strippedSameBuild = makeMachO(uuidBundled,
+                    "<key>com.apple.private.security.no-sandbox</key><false/>stripped");
+            byte[] otherBuildNoEnt = makeMachO(uuidOther, "other-build-no-entitlement");
+            byte[] userIpaNoEnt = makeMachO(uuidBundled, "user-ipa-in-container");
+            check(SileoBootstrap.hasNoSandboxEntitlement(entitledV1), "detects true no-sandbox entitlement");
+            check(!SileoBootstrap.hasNoSandboxEntitlement(strippedSameBuild), "rejects false no-sandbox entitlement");
+            check(java.util.Arrays.equals(uuidBundled, SileoBootstrap.readMachOUuid(entitledV1)),
+                    "parses 64-bit Mach-O LC_UUID");
+            check(SileoBootstrap.readMachOUuid("not-macho".getBytes(StandardCharsets.UTF_8)) == null,
+                    "returns null LC_UUID for non-Mach-O input");
+
+            ByteArrayOutputStream entitledTar = new ByteArrayOutputStream();
+            try (GZIPOutputStream gz = new GZIPOutputStream(entitledTar)) {
+                writeTarEntry(gz, "Library/dpkg/status", 0644, (byte) '0', null,
+                        "Package: dpkg\nStatus: install ok installed\nVersion: 1.22.0\n"
+                                .getBytes(StandardCharsets.UTF_8));
+                writeTarEntry(gz, "Applications/Sileo.app/Info.plist", 0644, (byte) '0', null,
+                        "<string>org.coolstar.SileoStore</string>".getBytes(StandardCharsets.UTF_8));
+                writeTarEntry(gz, "Applications/Sileo.app/Sileo", 0755, (byte) '0', null, entitledV1);
+                gz.write(new byte[1024]);
+            }
+            File apkEntitled = tmp.resolve("entitled.apk").toFile();
+            writeApk(apkEntitled, entitledTar.toByteArray());
+
+            File rootRepair = tmp.resolve("root-repair").toFile();
+            SileoBootstrap.installOrRefresh(apk1, rootRepair, true);
+            File repairJbSileo = new File(rootRepair, "private/var/jb/Applications/Sileo.app/Sileo");
+            File userContainerApp = new File(rootRepair,
+                    "private/var/containers/Bundle/Application/USER-IPA-UUID/Sileo.app");
+            check(userContainerApp.mkdirs(), "create marker-free user IPA container Sileo.app");
+            Files.write(new File(userContainerApp, "Info.plist").toPath(),
+                    "<string>org.coolstar.SileoStore</string>".getBytes(StandardCharsets.UTF_8));
+            File userContainerBin = new File(userContainerApp, "Sileo");
+            Files.write(userContainerBin.toPath(), userIpaNoEnt);
+            Files.write(repairJbSileo.toPath(), strippedSameBuild);
+
+            SileoBootstrap.installOrRefresh(apkEntitled, rootRepair, true);
+            check(SileoBootstrap.hasNoSandboxEntitlement(SileoBootstrap.readAll(repairJbSileo)),
+                    "stripped jb Sileo binary with matching LC_UUID repaired from archive");
+            check(java.util.Arrays.equals(userIpaNoEnt, SileoBootstrap.readAll(userContainerBin)),
+                    "marker-free user Sileo IPA in container survives refresh unchanged");
+
+            // A differently built/versioned Sileo lacking the entitlement must remain untouched.
+            Files.write(repairJbSileo.toPath(), otherBuildNoEnt);
+            SileoBootstrap.installOrRefresh(apkEntitled, rootRepair, true);
+            check(java.util.Arrays.equals(otherBuildNoEnt, SileoBootstrap.readAll(repairJbSileo)),
+                    "different-UUID Sileo binary without entitlement is preserved on refresh");
+
+            // User-upgraded Sileo binary that already carries no-sandbox must not be overwritten.
+            Files.write(repairJbSileo.toPath(), entitledUser);
+            SileoBootstrap.installOrRefresh(apkEntitled, rootRepair, true);
+            check(java.util.Arrays.equals(entitledUser, SileoBootstrap.readAll(repairJbSileo)),
+                    "already-entitled Sileo binary is preserved on refresh");
         } finally {
             deleteTree(tmp);
         }
+    }
+
+    private static byte[] makeMachO(byte[] uuid16, String tail) {
+        byte[] suffix = tail.getBytes(StandardCharsets.UTF_8);
+        byte[] out = new byte[32 + 24 + suffix.length];
+        putLe32(out, 0, 0xfeedfacf); // MH_MAGIC_64
+        putLe32(out, 4, 0x0100000c); // CPU_TYPE_ARM64
+        putLe32(out, 12, 2);         // MH_EXECUTE
+        putLe32(out, 16, 1);         // ncmds
+        putLe32(out, 20, 24);        // sizeofcmds
+        putLe32(out, 32, 0x0000001b); // LC_UUID
+        putLe32(out, 36, 24);         // cmdsize
+        System.arraycopy(uuid16, 0, out, 40, 16);
+        System.arraycopy(suffix, 0, out, 56, suffix.length);
+        return out;
+    }
+
+    private static void putLe32(byte[] buf, int off, int v) {
+        buf[off] = (byte) (v & 0xff);
+        buf[off + 1] = (byte) ((v >>> 8) & 0xff);
+        buf[off + 2] = (byte) ((v >>> 16) & 0xff);
+        buf[off + 3] = (byte) ((v >>> 24) & 0xff);
     }
 }
