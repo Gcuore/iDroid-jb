@@ -14,9 +14,13 @@
 #import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <stdlib.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static NSString *const kConfPath = @"/private/var/idroid/anisette.conf";
@@ -1648,12 +1652,177 @@ static NSString *formatErrChain(NSError *err) {
                                     err.localizedDescription];
 }
 
+static NSString *const kAbsintheRelayConfPath = @"/private/var/idroid/absinthe-relay.conf";
+
+static NSString *loadAbsintheRelayURL(void) {
+  static NSString *cachedURL = nil;
+  static time_t cachedMtime = -1;
+  struct stat st;
+  if (stat(kAbsintheRelayConfPath.UTF8String, &st) != 0) {
+    cachedURL = nil;
+    cachedMtime = -1;
+    return nil;
+  }
+  if (st.st_mtime == cachedMtime) return cachedURL;
+  cachedMtime = st.st_mtime;
+  cachedURL = nil;
+  NSString *txt = [NSString stringWithContentsOfFile:kAbsintheRelayConfPath
+                                            encoding:NSUTF8StringEncoding
+                                               error:nil];
+  for (NSString *raw in [txt componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+    NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (line.length == 0 || [line hasPrefix:@"#"]) continue;
+    if ([line hasPrefix:@"url="]) line = [line substringFromIndex:4];
+    line = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([line hasSuffix:@"/"]) line = [line substringToIndex:line.length - 1];
+    if ([line hasPrefix:@"http://"] || [line hasPrefix:@"https://"]) {
+      cachedURL = [line copy];
+      break;
+    }
+  }
+  return cachedURL;
+}
+
+// Plain HTTP/1.1 POST helper for local/LAN http:// Absinthe relays so iOS ATS never blocks
+// non-TLS loopback or private-network endpoints.
+static NSData *httpPostPlain(NSURL *url, NSData *body, NSInteger *statusOut) {
+  if (statusOut) *statusOut = 0;
+  NSString *host = url.host;
+  if (!host.length) return nil;
+  NSInteger port = url.port ? url.port.integerValue : 80;
+  NSString *path = url.path.length ? url.path : @"/";
+  if (url.query.length) path = [path stringByAppendingFormat:@"?%@", url.query];
+
+  struct addrinfo hints = {};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  char portStr[16];
+  snprintf(portStr, sizeof portStr, "%ld", (long)port);
+  struct addrinfo *res = NULL;
+  if (getaddrinfo(host.UTF8String, portStr, &hints, &res) != 0 || !res) return nil;
+
+  int fd = -1;
+  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) continue;
+    struct timeval tv = {.tv_sec = 25, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+    close(fd);
+    fd = -1;
+  }
+  freeaddrinfo(res);
+  if (fd < 0) return nil;
+
+  NSString *reqHdr = [NSString stringWithFormat:
+                                   @"POST %@ HTTP/1.1\r\n"
+                                    "Host: %@:%ld\r\n"
+                                    "Content-Type: application/octet-stream\r\n"
+                                    "Content-Length: %lu\r\n"
+                                    "Connection: close\r\n\r\n",
+                                   path, host, (long)port, (unsigned long)body.length];
+  NSData *hdrData = [reqHdr dataUsingEncoding:NSUTF8StringEncoding];
+  BOOL (^writeAll)(const uint8_t *, size_t) = ^BOOL(const uint8_t *p, size_t n) {
+    while (n > 0) {
+      ssize_t w = write(fd, p, n);
+      if (w <= 0) {
+        if (w < 0 && errno == EINTR) continue;
+        return NO;
+      }
+      p += w;
+      n -= (size_t)w;
+    }
+    return YES;
+  };
+  if (!writeAll(hdrData.bytes, hdrData.length) ||
+      (body.length > 0 && !writeAll(body.bytes, body.length))) {
+    close(fd);
+    return nil;
+  }
+
+  NSMutableData *raw = [NSMutableData dataWithCapacity:1024];
+  uint8_t tmp[4096];
+  while (raw.length < 2 * 1024 * 1024) {
+    ssize_t r = read(fd, tmp, sizeof tmp);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    [raw appendBytes:tmp length:(NSUInteger)r];
+  }
+  close(fd);
+
+  NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding];
+  NSRange r = [raw rangeOfData:sep options:0 range:NSMakeRange(0, raw.length)];
+  if (r.location == NSNotFound) return nil;
+  NSString *head = [[NSString alloc] initWithBytes:raw.bytes length:r.location encoding:NSUTF8StringEncoding];
+  NSArray<NSString *> *parts = [[head componentsSeparatedByString:@"\r\n"].firstObject
+      componentsSeparatedByString:@" "];
+  if (parts.count >= 2 && statusOut) *statusOut = parts[1].integerValue;
+  NSUInteger bodyOff = r.location + 4;
+  return [raw subdataWithRange:NSMakeRange(bodyOff, raw.length - bodyOff)];
+}
+
 static void hooked_absintheSig(id self, SEL _cmd, NSData *data, void (^completion)(NSData *, NSError *)) {
   void (^wrapped)(NSData *, NSError *) = ^(NSData *sig, NSError *err) {
     alog(@"AAAbsintheSigner signatureForData: inLen=%lu sigLen=%lu err=%@",
          (unsigned long)data.length, (unsigned long)sig.length, formatErrChain(err));
     if (completion) completion(sig, err);
   };
+  NSString *relayBase = loadAbsintheRelayURL();
+  if (relayBase.length > 0 && data.length > 0) {
+    NSURL *url = [NSURL URLWithString:[relayBase stringByAppendingString:@"/absinthe/sign"]];
+    if (url && [[url.scheme lowercaseString] isEqualToString:@"http"]) {
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+          NSInteger sc = 0;
+          NSData *rd = httpPostPlain(url, data, &sc);
+          if (sc == 200 && rd.length > 0) {
+            alog(@"AAAbsintheSigner relay OK (%@) inLen=%lu sigLen=%lu",
+                 relayBase, (unsigned long)data.length, (unsigned long)rd.length);
+            if (completion) completion(rd, nil);
+            return;
+          }
+          alog(@"AAAbsintheSigner relay fallback (%@) status=%ld len=%lu",
+               relayBase, (long)sc, (unsigned long)rd.length);
+          ((void (*)(id, SEL, id, id))gOrigAbsintheSig)(self, _cmd, data, wrapped);
+        }
+      });
+      return;
+    }
+    if (url) {
+      NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+      req.HTTPMethod = @"POST";
+      req.timeoutInterval = 25.0;
+      [req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+      req.HTTPBody = data;
+      NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+      cfg.timeoutIntervalForRequest = 25.0;
+      cfg.timeoutIntervalForResource = 30.0;
+      NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+      void (^onResp)(NSData *, NSURLResponse *, NSError *) = ^(NSData *rd, NSURLResponse *resp, NSError *err) {
+        NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]]
+                           ? [(NSHTTPURLResponse *)resp statusCode]
+                           : 0;
+        [sess finishTasksAndInvalidate];
+        if (sc == 200 && rd.length > 0) {
+          alog(@"AAAbsintheSigner relay OK (%@) inLen=%lu sigLen=%lu",
+               relayBase, (unsigned long)data.length, (unsigned long)rd.length);
+          if (completion) completion(rd, nil);
+          return;
+        }
+        alog(@"AAAbsintheSigner relay fallback (%@) status=%ld len=%lu err=%@",
+             relayBase, (long)sc, (unsigned long)rd.length, formatErrChain(err));
+        ((void (*)(id, SEL, id, id))gOrigAbsintheSig)(self, _cmd, data, wrapped);
+      };
+      NSURLSessionDataTask *task = gOrigDataTaskWithReqComp
+                                       ? ((id (*)(id, SEL, id, id))gOrigDataTaskWithReqComp)(
+                                             sess, @selector(dataTaskWithRequest:completionHandler:),
+                                             req, onResp)
+                                       : [sess dataTaskWithRequest:req completionHandler:onResp];
+      [task resume];
+      return;
+    }
+  }
   ((void (*)(id, SEL, id, id))gOrigAbsintheSig)(self, _cmd, data, wrapped);
 }
 
@@ -1674,84 +1843,29 @@ static void runAbsintheProbeIfRequested(void) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
     @autoreleasepool {
       sleep(1);
-      Class ctxCls = NSClassFromString(@"AAAbsintheContext");
-      if (!ctxCls || !gAbsCtxInitSel) {
-        alog(@"absinthe-probe: AAAbsintheContext=%@ initSel=%s", ctxCls,
-             gAbsCtxInitSel ? sel_getName(gAbsCtxInitSel) : "(null)");
+      Class signerCls = NSClassFromString(@"AAAbsintheSigner");
+      if (!signerCls) {
+        alog(@"absinthe-probe: AAAbsintheSigner not found");
         return;
       }
-      NSURL *certURL = [NSURL URLWithString:@"https://setup.icloud.com/setup/qualify/cert?ver=P3.13.0"];
-      NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:certURL];
-      req.timeoutInterval = 15.0;
-      NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(YES);
-      [live enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
-        if (![k isEqualToString:@"ts"]) [req setValue:v forHTTPHeaderField:k];
-      }];
-      NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-      NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
-      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-      __block NSData *certData = nil;
-      __block NSInteger certStatus = 0;
-      __block NSError *httpErr = nil;
-      NSURLSessionDataTask *t = [sess dataTaskWithRequest:req
-                                        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        if ([r isKindOfClass:[NSHTTPURLResponse class]]) certStatus = [(NSHTTPURLResponse *)r statusCode];
-        certData = d;
-        httpErr = e;
-        dispatch_semaphore_signal(sem);
-      }];
-      [t resume];
-      dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
-      alog(@"absinthe-probe: GET cert status=%ld len=%lu err=%@",
-           (long)certStatus, (unsigned long)certData.length, formatErrChain(httpErr));
-      if (certStatus != 200 || certData.length == 0) return;
-
-      id ctx = [[ctxCls alloc] init];
-      NSError *__autoreleasing initErr = nil;
-      id sessReq = ((id (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
-          ctx, gAbsCtxInitSel, certData, &initErr);
-      NSUInteger reqLen = [sessReq isKindOfClass:[NSData class]] ? [(NSData *)sessReq length] : 0;
-      alog(@"absinthe-probe: NACInit(%s) outLen=%lu err=%@",
-           sel_getName(gAbsCtxInitSel), (unsigned long)reqLen, formatErrChain(initErr));
-      if (![sessReq isKindOfClass:[NSData class]] || reqLen == 0) return;
-
-      NSURL *sessURL = [NSURL URLWithString:@"https://setup.icloud.com/setup/qualify/session"];
-      NSMutableURLRequest *sreq = [NSMutableURLRequest requestWithURL:sessURL];
-      sreq.HTTPMethod = @"POST";
-      sreq.timeoutInterval = 15.0;
-      [sreq setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
-      [live enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
-        if (![k isEqualToString:@"ts"]) [sreq setValue:v forHTTPHeaderField:k];
-      }];
-      sreq.HTTPBody = (NSData *)sessReq;
-      __block NSData *sessResp = nil;
-      __block NSInteger sessStatus = 0;
-      __block NSError *sessHttpErr = nil;
-      NSURLSessionDataTask *st = [sess dataTaskWithRequest:sreq
-                                         completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        if ([r isKindOfClass:[NSHTTPURLResponse class]]) sessStatus = [(NSHTTPURLResponse *)r statusCode];
-        sessResp = d;
-        sessHttpErr = e;
-        dispatch_semaphore_signal(sem);
-      }];
-      [st resume];
-      dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
-      alog(@"absinthe-probe: POST qualify/session status=%ld len=%lu err=%@",
-           (long)sessStatus, (unsigned long)sessResp.length, formatErrChain(sessHttpErr));
-      if (sessStatus != 200 || sessResp.length == 0) return;
-
-      NSError *__autoreleasing keyErr = nil;
-      BOOL ok = ((BOOL (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
-          ctx, NSSelectorFromString(@"R6XtwiyjL3q2:error:"), sessResp, &keyErr);
-      alog(@"absinthe-probe: NACKeyEst ok=%d err=%@", (int)ok, formatErrChain(keyErr));
-      if (!ok) return;
-
-      NSError *__autoreleasing signErr = nil;
+      SEL sharedSel = NSSelectorFromString(@"sharedSigner");
+      id signer = [signerCls respondsToSelector:sharedSel]
+                      ? ((id (*)(id, SEL))objc_msgSend)((id)signerCls, sharedSel)
+                      : [[signerCls alloc] init];
       NSData *sample = [@"idroid-absinthe-probe" dataUsingEncoding:NSUTF8StringEncoding];
-      id sig = ((id (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
-          ctx, NSSelectorFromString(@"cao1NI5PNJBn:error:"), sample, &signErr);
-      NSUInteger sigLen = [sig isKindOfClass:[NSData class]] ? [(NSData *)sig length] : 0;
-      alog(@"absinthe-probe: NACSign sigLen=%lu err=%@", (unsigned long)sigLen, formatErrChain(signErr));
+      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+      __block NSUInteger sigLen = 0;
+      __block NSError *sigErr = nil;
+      void (^cb)(NSData *, NSError *) = ^(NSData *sig, NSError *err) {
+        sigLen = sig.length;
+        sigErr = err;
+        dispatch_semaphore_signal(sem);
+      };
+      ((void (*)(id, SEL, id, id))objc_msgSend)(
+          signer, NSSelectorFromString(@"signatureForData:completion:"), sample, cb);
+      dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+      alog(@"absinthe-probe: AAAbsintheSigner done sigLen=%lu err=%@",
+           (unsigned long)sigLen, formatErrChain(sigErr));
     }
   });
 }
