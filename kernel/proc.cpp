@@ -471,6 +471,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     iokit::note_springboard_exec();
   }
   if (strcmp(path_buf, "/usr/sbin/absd") == 0 ||
+      strncmp(path_buf, "/usr/sbin/fairplayd", 19) == 0 ||
       strcmp(path_buf, "/usr/libexec/fairplaydeviceidentityd") == 0 ||
       strcmp(path_buf, "/System/Library/PrivateFrameworks/CoreADI.framework/adid") == 0) {
     logf("ikernel: SEP daemon exec %s (pid %d)", path_buf, self().pid);
