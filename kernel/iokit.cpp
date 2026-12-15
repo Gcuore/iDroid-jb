@@ -1146,8 +1146,12 @@ void size_disk() {
   }
 }
 
-// Disable HDR/EDR headroom on mini-LED / XDR panels (e.g. iPad Pro 12.9" M2) at load time
-// so already-prepared registries also stop dimming SDR content in EDR-aware apps (Camera, Instagram).
+// Disable HDR/EDR headroom on OLED & mini-LED / XDR panels at load time so already-prepared
+// registries also stop dimming SDR content in EDR-aware apps (Camera, Instagram, Photos).
+// Because the Android host panel renders SDR without physical backlight boost, any gap
+// between LmaxProduct (or max-nit-value) and the current/boot brightness nits causes
+// CoreBrightness / libEDR / QuartzCore to report headroom = Lmax / currentNits > 1.0 and
+// divide all SDR pixels by 1/headroom (e.g. 850/80 -> 8x headroom -> 102/255 gray).
 void clamp_backlight_edr() {
   auto read_u32 = [](const Value& v, uint32_t* out) -> bool {
     if (v.t != Value::kData || v.s.size() != 4) return false;
@@ -1164,16 +1168,35 @@ void clamp_backlight_edr() {
   uint32_t user_max = 0;
   for (auto& n : g_nodes) {
     if (n.name != "backlight") continue;
+    uint32_t lmax_cur = 0;
     for (auto& [key, v] : n.props.dict) {
       uint32_t cur = 0;
       if (key == "user-accessible-max-nits" && read_u32(v, &cur) && cur > 0) user_max = cur;
+      else if (key == "LmaxProduct" && read_u32(v, &cur) && cur > 0) lmax_cur = cur;
     }
+    if (user_max == 0) user_max = lmax_cur;
+    const uint32_t user_nits = user_max >> 16;
     for (auto& [key, v] : n.props.dict) {
       uint32_t cur = 0;
-      if ((key == "EDRPotentialHeadroom" || key == "EDRReferenceHeadroom") && read_u32(v, &cur) && cur > 0x10000u)
+      if ((key == "EDRPotentialHeadroom" || key == "EDRReferenceHeadroom") && read_u32(v, &cur)) {
         write_u32(v, 0x10000u);
-      else if (key == "LmaxProduct" && user_max > 0 && read_u32(v, &cur) && cur > user_max)
+      } else if (user_max > 0 &&
+                 (key == "LmaxProduct" || key == "LmidProduct" || key == "LminProduct" ||
+                  key == "override-boot-brightness-nits") &&
+                 read_u32(v, &cur)) {
         write_u32(v, user_max);
+      } else if (user_nits > 0 &&
+                 (key == "max-nit-value" || key == "pre-strobe-nit" ||
+                  key == "aab-constraint-lmax" || key == "aab-constraint-l2" ||
+                  key == "aab-constraint-l0b") &&
+                 read_u32(v, &cur)) {
+        write_u32(v, user_nits);
+      } else if (user_max > 0 && key == "backlight-marketing-table" && v.t == Value::kData &&
+                 v.s.size() >= 4 && (v.s.size() % 4) == 0) {
+        for (size_t off = 0; off < v.s.size(); off += 4) {
+          memcpy(v.s.data() + off, &user_max, 4);
+        }
+      }
     }
     auto& d = n.props.dict;
     d.erase(std::remove_if(d.begin(), d.end(), [](const auto& kv) { return kv.first == "has-2dbl"; }), d.end());
@@ -1195,13 +1218,15 @@ void clamp_backlight_edr() {
         for (auto& [pk, pv] : v.dict) {
           if (pk == "BrightnessMilliNits" && pv.t == Value::kDict) {
             for (auto& [lk, lv] : pv.dict) {
-              if ((lk == "max" || lk == "value") && lv.t == Value::kNumber && lv.num > max_milli) lv.num = max_milli;
+              if ((lk == "min" || lk == "max" || lk == "value") && lv.t == Value::kNumber) lv.num = max_milli;
             }
           }
         }
       } else if (key == "backlight-calibration-parameters" && v.t == Value::kDict) {
         for (auto& [ck, cv] : v.dict) {
-          if ((ck == "lMaxProduct" || ck == "lMaxPanel") && cv.t == Value::kNumber && cv.num > user_max)
+          if ((ck == "lMaxProduct" || ck == "lMidProduct" || ck == "lMinProduct" ||
+               ck == "lMaxPanel" || ck == "lMidPanel" || ck == "lMinPanel") &&
+              cv.t == Value::kNumber)
             cv.num = user_max;
         }
       }

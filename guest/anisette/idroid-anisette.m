@@ -1151,7 +1151,13 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
                                                                      format:fmt
                                                                     options:0
                                                                       error:nil];
-        if (newBody) mreq.HTTPBody = newBody;
+        if (newBody) {
+          mreq.HTTPBody = newBody;
+          if (headerValueCI(mreq.allHTTPHeaderFields, @"Content-Length")) {
+            [mreq setValue:[NSString stringWithFormat:@"%lu", (unsigned long)newBody.length]
+                forHTTPHeaderField:@"Content-Length"];
+          }
+        }
       }
     }
   }
@@ -1166,6 +1172,25 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
       if (authHdr.length > 0) {
         NSRange sp = [authHdr rangeOfString:@" "];
         authScheme = sp.location != NSNotFound ? [authHdr substringToIndex:sp.location] : @"present";
+        if ([authScheme isEqualToString:@"Basic"] && sp.location != NSNotFound) {
+          NSString *b64 = [[authHdr substringFromIndex:sp.location + 1]
+              stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+          NSData *dec = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+          if (dec.length > 0) {
+            NSString *s = [[NSString alloc] initWithData:dec encoding:NSUTF8StringEncoding];
+            NSRange col = s ? [s rangeOfString:@":"] : NSMakeRange(NSNotFound, 0);
+            if (col.location != NSNotFound) {
+              NSString *lhs = [s substringToIndex:col.location];
+              NSString *rhs = [s substringFromIndex:col.location + 1];
+              BOOL lhsNumeric = lhs.length > 0 &&
+                  [lhs rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
+              BOOL rhsHasDash = [rhs containsString:@"-"];
+              authScheme = [NSString stringWithFormat:@"Basic(lhsLen=%lu,num=%d,rhsLen=%lu,dash=%d)",
+                                                      (unsigned long)lhs.length, (int)lhsNumeric,
+                                                      (unsigned long)rhs.length, (int)rhsHasDash];
+            }
+          }
+        }
       }
       NSString *bodyInfo = @"";
       if (mreq.HTTPBody.length > 0) {
@@ -1182,22 +1207,39 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
             [sub appendFormat:@" proto=%@", bd[@"protocolVersion"]];
           }
           if ([bd[@"delegates"] isKindOfClass:[NSDictionary class]]) {
-            NSArray *dk = [[(NSDictionary *)bd[@"delegates"] allKeys] sortedArrayUsingSelector:@selector(compare:)];
+            NSDictionary *dd = (NSDictionary *)bd[@"delegates"];
+            NSArray *dk = [[dd allKeys] sortedArrayUsingSelector:@selector(compare:)];
             [sub appendFormat:@" delegates=[%@]", [dk componentsJoinedByString:@","]];
+            id mm = dd[@"com.apple.mobileme"];
+            if ([mm isKindOfClass:[NSDictionary class]]) {
+              NSArray *mk = [[(NSDictionary *)mm allKeys] sortedArrayUsingSelector:@selector(compare:)];
+              [sub appendFormat:@" mmKeys=[%@]", [mk componentsJoinedByString:@","]];
+            }
           }
           if ([bd[@"userInfo"] isKindOfClass:[NSDictionary class]]) {
-            NSArray *uk = [[(NSDictionary *)bd[@"userInfo"] allKeys] sortedArrayUsingSelector:@selector(compare:)];
+            NSDictionary *ud = (NSDictionary *)bd[@"userInfo"];
+            NSArray *uk = [[ud allKeys] sortedArrayUsingSelector:@selector(compare:)];
             [sub appendFormat:@" userInfoKeys=[%@]", [uk componentsJoinedByString:@","]];
+            id cid = ud[@"client-id"];
+            if ([cid isKindOfClass:[NSString class]]) {
+              NSString *cs = (NSString *)cid;
+              BOOL eqOrig = origDev.length > 0 && [cs caseInsensitiveCompare:origDev] == NSOrderedSame;
+              BOOL eqDev = devID.length > 0 && [cs caseInsensitiveCompare:devID] == NSOrderedSame;
+              [sub appendFormat:@" clientIdLen=%lu(eqOrig=%d,eqDev=%d)",
+                                (unsigned long)cs.length, (int)eqOrig, (int)eqDev];
+            }
           }
           bodyInfo = sub;
         }
       }
-      extra = [NSString stringWithFormat:@" auth=%@ mdLen=%lu/%lu luLen=%lu bodyDevRep=%lu hdrKeys=[%@] bodyLen=%lu%@",
+      extra = [NSString stringWithFormat:@" auth=%@ mdLen=%lu/%lu luLen=%lu bodyDevRep=%lu hasStream=%d clen=%@ hdrKeys=[%@] bodyLen=%lu%@",
                                          authScheme,
                                          (unsigned long)headerValueCI(ah, @"X-Apple-I-MD").length,
                                          (unsigned long)headerValueCI(ah, @"X-Apple-I-MD-M").length,
                                          (unsigned long)headerValueCI(ah, @"X-Apple-I-MD-LU").length,
                                          (unsigned long)bodyDevReplaced,
+                                         (int)(mreq.HTTPBodyStream != nil),
+                                         headerValueCI(ah, @"Content-Length") ?: @"-",
                                          [hkeys componentsJoinedByString:@","],
                                          (unsigned long)mreq.HTTPBody.length, bodyInfo];
     }
@@ -1211,7 +1253,33 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
 static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
   if (!req) return req;
   NSDictionary<NSString *, NSString *> *reqHdrs = req.allHTTPHeaderFields;
-  if (!requestHasAnisetteHeader(reqHdrs) && !isGSAAuthEndpoint(req.URL)) return req;
+  BOOL hasAnisette = requestHasAnisetteHeader(reqHdrs);
+  if (!hasAnisette && !isGSAAuthEndpoint(req.URL)) return req;
+  // CFNetwork re-dispatches already-aligned POST requests internally with delegate=nil after
+  // moving HTTPBody into HTTPBodyStream / attaching Content-Length. Never mutableCopy those
+  // requests, or the underlying body stream / Content-Length pairing can be lost.
+  NSString *curDev = headerValueCI(reqHdrs, @"X-Mme-Device-Id");
+  NSDictionary<NSString *, NSString *> *meta = gIsProvider ? nil : loadPublicMeta();
+  NSString *expectedDev = nil;
+  if (gIsProvider) {
+    [gLock lock];
+    expectedDev = gCachedHeaders[@"X-Mme-Device-Id"];
+    [gLock unlock];
+  } else {
+    expectedDev = meta[@"device_id"];
+  }
+  if (hasAnisette && curDev.length && expectedDev.length &&
+      [curDev caseInsensitiveCompare:expectedDev] == NSOrderedSame &&
+      req.HTTPBody == nil &&
+      (req.HTTPBodyStream != nil || headerValueCI(reqHdrs, @"Content-Length") != nil)) {
+    if (isGSATrackedURL(req.URL)) {
+      alog(@"GSA REQ PASS-THROUGH %@ %@ hasStream=%d clen=%@",
+           req.HTTPMethod ?: @"GET", safeURLString(req.URL),
+           (int)(req.HTTPBodyStream != nil),
+           headerValueCI(reqHdrs, @"Content-Length") ?: @"-");
+    }
+    return req;
+  }
   NSMutableURLRequest *mreq = [req mutableCopy];
   alignMutableURLRequestInPlace(mreq);
   return mreq;
@@ -1531,6 +1599,43 @@ static void replaceMethodIfPresent(Class cls, const char *selName, IMP newImp) {
 
 static IMP gOrigGeneralSpecifiers = NULL;
 static BOOL gLoggedGeneralSpecifiers = NO;
+static IMP gOrigEstablishSigningSession = NULL;
+static IMP gOrigSigningSessionSig = NULL;
+static IMP gOrigAbsintheSig = NULL;
+
+static void hooked_establishSigningSessionVoid(id self, SEL _cmd, NSError **error) {
+  NSError *localErr = nil;
+  ((void (*)(id, SEL, NSError **))gOrigEstablishSigningSession)(self, _cmd, error ? error : &localErr);
+  NSError *e = error ? *error : localErr;
+  alog(@"AASigningSession establishSession(void) done err=%@(%ld) %@",
+       e.domain, (long)e.code, e.localizedDescription);
+}
+
+static BOOL hooked_establishSigningSessionBool(id self, SEL _cmd, NSError **error) {
+  NSError *localErr = nil;
+  BOOL ok = ((BOOL (*)(id, SEL, NSError **))gOrigEstablishSigningSession)(self, _cmd, error ? error : &localErr);
+  NSError *e = error ? *error : localErr;
+  alog(@"AASigningSession establishSession(bool)=%d err=%@(%ld) %@",
+       (int)ok, e.domain, (long)e.code, e.localizedDescription);
+  return ok;
+}
+
+static NSData *hooked_signingSessionSig(id self, SEL _cmd, NSData *data) {
+  NSData *sig = ((NSData *(*)(id, SEL, id))gOrigSigningSessionSig)(self, _cmd, data);
+  alog(@"AASigningSession signatureForData: inLen=%lu sigLen=%lu",
+       (unsigned long)data.length, (unsigned long)sig.length);
+  return sig;
+}
+
+static void hooked_absintheSig(id self, SEL _cmd, NSData *data, void (^completion)(NSData *, NSError *)) {
+  void (^wrapped)(NSData *, NSError *) = ^(NSData *sig, NSError *err) {
+    alog(@"AAAbsintheSigner signatureForData: inLen=%lu sigLen=%lu err=%@(%ld) %@",
+         (unsigned long)data.length, (unsigned long)sig.length,
+         err.domain, (long)err.code, err.localizedDescription);
+    if (completion) completion(sig, err);
+  };
+  ((void (*)(id, SEL, id, id))gOrigAbsintheSig)(self, _cmd, data, wrapped);
+}
 
 static id hooked_generalSpecifiers(id self, SEL _cmd) {
   id res = ((id (*)(id, SEL))gOrigGeneralSpecifiers)(self, _cmd);
@@ -1668,6 +1773,37 @@ static void idroid_anisette_init(void) {
       if (ms) {
         gOrigSignCommonHeaders = method_setImplementation(ms, (IMP)hooked_signCommonHeaders);
         alog(@"hooked -[AKAppleIDServerResourceLoadDelegate signRequestWithCommonHeaders:]");
+      }
+    }
+
+    Class ssCls = NSClassFromString(@"AASigningSession");
+    if (ssCls) {
+      Method me = class_getInstanceMethod(ssCls, NSSelectorFromString(@"establishSessionWithError:"));
+      if (me) {
+        char *retType = method_copyReturnType(me);
+        if (retType && (retType[0] == 'v')) {
+          gOrigEstablishSigningSession = method_setImplementation(me, (IMP)hooked_establishSigningSessionVoid);
+          alog(@"hooked -[AASigningSession establishSessionWithError:] (void)");
+        } else if (retType && (retType[0] == 'B' || retType[0] == 'c')) {
+          gOrigEstablishSigningSession = method_setImplementation(me, (IMP)hooked_establishSigningSessionBool);
+          alog(@"hooked -[AASigningSession establishSessionWithError:] (BOOL)");
+        } else {
+          alog(@"AASigningSession establishSessionWithError: retType=%s (unhooked)", retType ?: "?");
+        }
+        free(retType);
+      }
+      Method msig = class_getInstanceMethod(ssCls, NSSelectorFromString(@"signatureForData:"));
+      if (msig) {
+        gOrigSigningSessionSig = method_setImplementation(msig, (IMP)hooked_signingSessionSig);
+        alog(@"hooked -[AASigningSession signatureForData:]");
+      }
+    }
+    Class abCls = NSClassFromString(@"AAAbsintheSigner");
+    if (abCls) {
+      Method ma = class_getInstanceMethod(abCls, NSSelectorFromString(@"signatureForData:completion:"));
+      if (ma) {
+        gOrigAbsintheSig = method_setImplementation(ma, (IMP)hooked_absintheSig);
+        alog(@"hooked -[AAAbsintheSigner signatureForData:completion:]");
       }
     }
   }

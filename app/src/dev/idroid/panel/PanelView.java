@@ -2059,12 +2059,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     boolean handleMouseEvent(MotionEvent e, int viewW, int viewH) {
         if (watch || link == null || !isMouseEvent(e)) return false;
         final boolean hardwarePointer = e.getDeviceId() >= 0;
-        if (hardwarePointer) mouseSeen = true;
+        InputDevice dev = e.getDevice();
+        final boolean isTouchpadDevice = e.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+                || (dev != null && dev.supportsSource(InputDevice.SOURCE_TOUCHPAD));
+        final boolean captureCandidate = hardwarePointer && !isTouchpadDevice;
+        if (captureCandidate) mouseSeen = true;
         int action = e.getActionMasked();
-        // Only request Android Pointer Capture for real hardware pointer devices (deviceId >= 0):
-        // virtual/injected mice (deviceId == -1, e.g. scrcpy) are never delivered to
-        // onCapturedPointerEvent, and capturing on them would hijack an attached touchpad.
-        if (!mac && pointerCaptureEnabled && hardwarePointer) {
+        // Only request Android Pointer Capture for pure physical mice (deviceId >= 0 and not
+        // a touchpad): virtual/injected mice (deviceId == -1, e.g. scrcpy) are never delivered
+        // to onCapturedPointerEvent, and capturing an external touchpad (such as the OnePlus
+        // Pad 3 keyboard cover) bypasses Android's TouchpadInputMapper orientation/gesture
+        // converter and breaks cursor motion.
+        if (!mac && pointerCaptureEnabled && captureCandidate) {
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS) {
                 pointerCaptureUserReleased = false;
             }
@@ -2255,6 +2261,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
         boolean isTouchpad = e.isFromSource(InputDevice.SOURCE_TOUCHPAD)
                 && !e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE);
+        if (isTouchpad && !mac) {
+            // Release pointer capture if an external touchpad fires while captured (e.g. after
+            // a physical mouse was previously captured) so Android's TouchpadInputMapper
+            // restores proper orientation, acceleration, and two-finger gestures.
+            releaseMouseCapture(false);
+            return true;
+        }
 
         if (ptrLogBudget > 0) {
             ptrLogBudget--;

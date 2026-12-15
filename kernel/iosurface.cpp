@@ -1042,12 +1042,15 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       std::vector<KvEntry> filtered;
       filtered.reserve(updates.size());
       for (auto& u : updates) {
-        if (u.key == "IOSurfaceEDRFactor" || u.key == "IOSurfaceContentHeadroom" ||
+        if (u.key == "IOSurfaceEDRFactor" || u.key == "IOSurfaceEDRHeadroom" ||
+            u.key == "IOSurfaceContentHeadroom" ||
             u.key == "IOSurfaceContentEDRHeadroom" ||
+            u.key == "IOSurfaceContentAverageLightLevel" ||
             u.key == "IOSurfaceHDRImageStatisticsInfoFiltered" ||
             u.key == "IOSurfaceMasteringDisplayColorVolume" ||
             u.key == "IOSurfaceContentLightLevelInfo" ||
             u.key == "IOSurfaceAmbientViewingEnvironment" ||
+            u.key == "CAEDRMetadata" ||
             u.key == "CVImageBufferMasteringDisplayColorVolume" ||
             u.key == "CVImageBufferContentLightLevelInfo") {
           continue;
@@ -1055,10 +1058,18 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         if ((u.key == "IOSurfaceTransferFunction" || u.key == "CVImageBufferTransferFunction") &&
             (blob_contains(u.val, "ITU_R_2100_HLG") || blob_contains(u.val, "SMPTE_ST_2084_PQ"))) {
           u.val = make_oss_string("ITU_R_709_2");
-        } else if (u.key == "IOSurfaceColorSpace" &&
-                   (blob_contains(u.val, "ITUR_2100_HLG") || blob_contains(u.val, "ITUR_2100_PQ") ||
-                    blob_contains(u.val, "DisplayP3_HLG") || blob_contains(u.val, "DisplayP3_PQ"))) {
-          u.val = make_oss_string("kCGColorSpaceDisplayP3");
+        } else if (u.key == "IOSurfaceColorSpace") {
+          if (blob_contains(u.val, "ITUR_2100_HLG") || blob_contains(u.val, "ITUR_2100_PQ") ||
+              blob_contains(u.val, "ITUR_2020_HLG") || blob_contains(u.val, "ITUR_2020_PQ") ||
+              blob_contains(u.val, "DisplayP3_HLG") || blob_contains(u.val, "DisplayP3_PQ") ||
+              blob_contains(u.val, "ExtendedLinearDisplayP3") ||
+              blob_contains(u.val, "ExtendedDisplayP3") ||
+              blob_contains(u.val, "ExtendedITUR_2020")) {
+            u.val = make_oss_string("kCGColorSpaceDisplayP3");
+          } else if (blob_contains(u.val, "ExtendedLinearSRGB") ||
+                     blob_contains(u.val, "ExtendedSRGB")) {
+            u.val = make_oss_string("kCGColorSpaceSRGB");
+          }
         }
         filtered.push_back(std::move(u));
       }
