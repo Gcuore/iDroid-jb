@@ -343,7 +343,7 @@ static void writeLiveHeaders(NSDictionary<NSString *, NSString *> *hdrs) {
   }
 }
 
-static NSDictionary<NSString *, NSString *> *loadFreshLiveHeaders(BOOL allowRefresh) {
+static NSDictionary<NSString *, NSString *> *loadFreshLiveHeaders(BOOL allowRefresh, BOOL forceRefresh) {
   NSDictionary<NSString *, NSString *> *(^readIfFresh)(void) = ^NSDictionary<NSString *, NSString *> *(void) {
     NSData *d = [NSData dataWithContentsOfFile:kLivePath];
     if (!d) return nil;
@@ -354,7 +354,7 @@ static NSDictionary<NSString *, NSString *> *loadFreshLiveHeaders(BOOL allowRefr
                        ? [dict[@"ts"] longLongValue]
                        : 0;
     long long now = (long long)[[NSDate date] timeIntervalSince1970];
-    if (ts == 0 || llabs(now - ts) > 25) return nil;
+    if (ts == 0 || llabs(now - ts) > 3) return nil;
     NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
     [dict enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
       if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
@@ -363,7 +363,7 @@ static NSDictionary<NSString *, NSString *> *loadFreshLiveHeaders(BOOL allowRefr
     }];
     return out[@"X-Apple-I-MD"].length && out[@"X-Apple-I-MD-M"].length ? out : nil;
   };
-  NSDictionary<NSString *, NSString *> *fresh = readIfFresh();
+  NSDictionary<NSString *, NSString *> *fresh = forceRefresh ? nil : readIfFresh();
   if (fresh || !allowRefresh) return fresh;
   // Trigger akd via AuthKit's public XPC client to mint a fresh live header tuple.
   Class ctrlCls = NSClassFromString(@"AKAnisetteProvisioningController");
@@ -637,7 +637,7 @@ static NSDictionary<NSString *, NSString *> *fetchHeadersV1(void) {
 static NSDictionary<NSString *, NSString *> *fetchAnisetteHeaders(BOOL forceFresh) {
   [gLock lock];
   NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-  if (!forceFresh && gCachedHeaders && (now - gCachedAt) < 20.0) {
+  if (!forceFresh && gCachedHeaders && (now - gCachedAt) < 1.0) {
     NSDictionary<NSString *, NSString *> *hit = [gCachedHeaders copy];
     [gLock unlock];
     return hit;
@@ -886,6 +886,14 @@ static BOOL isGSATrackedURL(NSURL *url) {
          [host containsString:@"init.ess.apple.com"];
 }
 
+static NSString *shortHashHex4(NSString *s) {
+  if (!s.length) return @"-";
+  NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+  uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(d.bytes, (CC_LONG)d.length, digest);
+  return [NSString stringWithFormat:@"%02x%02x%02x%02x", digest[0], digest[1], digest[2], digest[3]];
+}
+
 static void logRedactedGSAResponse(NSString *urlStr, NSInteger statusCode, NSData *body, NSError *err) {
   if (err) {
     alog(@"GSA RESP status=%ld url=%@ err=%@(%ld) %@",
@@ -909,8 +917,41 @@ static void logRedactedGSAResponse(NSString *urlStr, NSInteger statusCode, NSDat
     id hs = st[@"hs"];
     id au = st[@"au"];
     id ed = st[@"ed"];
-    alog(@"GSA RESP status=%ld url=%@ len=%lu ec=%@ hs=%@ au=%@ em=%@ ed=%@",
-         (long)statusCode, urlStr, (unsigned long)body.length, ec, hs, au, em, ed);
+    NSMutableString *extra = [NSMutableString string];
+    if (statusCode >= 400 || [urlStr containsString:@"setup.icloud.com"]) {
+      NSArray *pk = [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)];
+      [extra appendFormat:@" plistKeys=[%@]", [pk componentsJoinedByString:@","]];
+      // Non-secret status/error fields only (never log tokens, emails, names, cookies, or IDs).
+      for (NSString *k in @[
+             @"status", @"status-message", @"localizedError", @"error", @"errorCode",
+             @"errorMessage", @"errorTitle", @"code", @"title", @"message", @"reason",
+             @"protocolVersion"
+           ]) {
+        id v = dict[k] ?: (resp != dict ? resp[k] : nil);
+        if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) {
+          NSString *sv = [NSString stringWithFormat:@"%@", v];
+          if (sv.length > 160) sv = [[sv substringToIndex:160] stringByAppendingString:@"..."];
+          [extra appendFormat:@" %@=%@", k, sv];
+        }
+      }
+      if ([dict[@"delegates"] isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dd = (NSDictionary *)dict[@"delegates"];
+        NSMutableArray<NSString *> *dparts = [NSMutableArray array];
+        for (id dk in [[dd allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+          id dv = dd[dk];
+          if ([dv isKindOfClass:[NSDictionary class]]) {
+            id dst = ((NSDictionary *)dv)[@"status"];
+            id dmsg = ((NSDictionary *)dv)[@"status-message"];
+            [dparts addObject:[NSString stringWithFormat:@"%@:(st=%@,msg=%@)", dk, dst, dmsg]];
+          }
+        }
+        if (dparts.count > 0) {
+          [extra appendFormat:@" delStatus=[%@]", [dparts componentsJoinedByString:@";"]];
+        }
+      }
+    }
+    alog(@"GSA RESP status=%ld url=%@ len=%lu ec=%@ hs=%@ au=%@ em=%@ ed=%@%@",
+         (long)statusCode, urlStr, (unsigned long)body.length, ec, hs, au, em, ed, extra);
   } else {
     id json = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
     if ([json isKindOfClass:[NSDictionary class]]) {
@@ -1025,7 +1066,7 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
     BOOL stale = NO;
     [gLock lock];
     NSTimeInterval age = [NSDate timeIntervalSinceReferenceDate] - gCachedAt;
-    if (gCachedHeaders && age < 15.0) {
+    if (gCachedHeaders && age < 1.5) {
       snap = [gCachedHeaders copy];
     } else {
       stale = YES;
@@ -1061,7 +1102,11 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
                            [path containsString:@"/setup/signin/"] ||
                            [path containsString:@"/setup/account/"];
     if (isICloudOrStore || !hasAnisette) {
-      NSDictionary<NSString *, NSString *> *live = loadFreshLiveHeaders(isICloudOrStore);
+      BOOL isSignin = [path containsString:@"/setup/signin/"] || [path containsString:@"/setup/account/"];
+      BOOL alreadyAligned = hasAnisette && origDev.length && devID.length &&
+                            [origDev caseInsensitiveCompare:devID] == NSOrderedSame;
+      NSDictionary<NSString *, NSString *> *live =
+          loadFreshLiveHeaders(isICloudOrStore, isSignin && !alreadyAligned);
       if (live) {
         md = live[@"X-Apple-I-MD"];
         mdm = live[@"X-Apple-I-MD-M"];
@@ -1189,9 +1234,12 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
               BOOL lhsNumeric = lhs.length > 0 &&
                   [lhs rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
               BOOL rhsHasDash = [rhs containsString:@"-"];
-              authScheme = [NSString stringWithFormat:@"Basic(lhsLen=%lu,num=%d,rhsLen=%lu,dash=%d)",
+              BOOL rhsHasColon = [rhs containsString:@":"];
+              BOOL rhsHasEq = [rhs containsString:@"="];
+              authScheme = [NSString stringWithFormat:@"Basic(lhsLen=%lu,num=%d,rhsLen=%lu,dash=%d,col=%d,eq=%d)",
                                                       (unsigned long)lhs.length, (int)lhsNumeric,
-                                                      (unsigned long)rhs.length, (int)rhsHasDash];
+                                                      (unsigned long)rhs.length, (int)rhsHasDash,
+                                                      (int)rhsHasColon, (int)rhsHasEq];
             }
           }
         }
@@ -1236,21 +1284,33 @@ static void alignMutableURLRequestInPlace(NSMutableURLRequest *mreq) {
           bodyInfo = sub;
         }
       }
-      extra = [NSString stringWithFormat:@" auth=%@ mdLen=%lu/%lu luLen=%lu bodyDevRep=%lu hasStream=%d clen=%@ hdrKeys=[%@] bodyLen=%lu%@",
-                                         authScheme,
+      NSString *adsid = headerValueCI(ah, @"X-Apple-ADSID");
+      NSString *adsidDesc = @"none";
+      if (adsid.length > 0) {
+        BOOL adNum = [adsid rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
+        BOOL adDash = [adsid containsString:@"-"];
+        adsidDesc = [NSString stringWithFormat:@"len=%lu,num=%d,dash=%d",
+                                               (unsigned long)adsid.length, (int)adNum, (int)adDash];
+      }
+      extra = [NSString stringWithFormat:@" auth=%@ adsid=(%@) mdHash=%@/%@ mdLen=%lu/%lu luLen=%lu ua=%@ bodyDevRep=%lu hasStream=%d clen=%@ hdrKeys=[%@] bodyLen=%lu%@",
+                                         authScheme, adsidDesc,
+                                         shortHashHex4(headerValueCI(ah, @"X-Apple-I-MD")),
+                                         shortHashHex4(headerValueCI(ah, @"X-Apple-I-MD-M")),
                                          (unsigned long)headerValueCI(ah, @"X-Apple-I-MD").length,
                                          (unsigned long)headerValueCI(ah, @"X-Apple-I-MD-M").length,
                                          (unsigned long)headerValueCI(ah, @"X-Apple-I-MD-LU").length,
+                                         headerValueCI(ah, @"User-Agent") ?: @"-",
                                          (unsigned long)bodyDevReplaced,
                                          (int)(mreq.HTTPBodyStream != nil),
                                          headerValueCI(ah, @"Content-Length") ?: @"-",
                                          [hkeys componentsJoinedByString:@","],
                                          (unsigned long)mreq.HTTPBody.length, bodyInfo];
     }
-    alog(@"GSA REQ %@ %@ rinfo=%@ dev=%@ origDev=%@ hasMD=%d ci=%@ cpd=[%@]%@",
+    alog(@"GSA REQ %@ %@ rinfo=%@ dev=%@ origDev=%@ hasMD=%d md=%@ ci=%@ cpd=[%@]%@",
          mreq.HTTPMethod ?: @"GET", safeURLString(mreq.URL),
          headerValueCI(ah, @"X-Apple-I-MD-RINFO"), headerValueCI(ah, @"X-Mme-Device-Id"), origDev,
-         requestHasAnisetteHeader(ah), headerValueCI(ah, @"X-MMe-Client-Info"), cpdSummary, extra);
+         requestHasAnisetteHeader(ah), shortHashHex4(headerValueCI(ah, @"X-Apple-I-MD")),
+         headerValueCI(ah, @"X-MMe-Client-Info"), cpdSummary, extra);
   }
 }
 
@@ -1277,10 +1337,13 @@ static NSURLRequest *alignAnisetteHeaders(NSURLRequest *req) {
       req.HTTPBody == nil &&
       (req.HTTPBodyStream != nil || headerValueCI(reqHdrs, @"Content-Length") != nil)) {
     if (isGSATrackedURL(req.URL)) {
-      alog(@"GSA REQ PASS-THROUGH %@ %@ hasStream=%d clen=%@",
+      NSArray *ptKeys = [[reqHdrs allKeys] sortedArrayUsingSelector:@selector(compare:)];
+      alog(@"GSA REQ PASS-THROUGH %@ %@ hasStream=%d clen=%@ mdHash=%@ hdrKeys=[%@]",
            req.HTTPMethod ?: @"GET", safeURLString(req.URL),
            (int)(req.HTTPBodyStream != nil),
-           headerValueCI(reqHdrs, @"Content-Length") ?: @"-");
+           headerValueCI(reqHdrs, @"Content-Length") ?: @"-",
+           shortHashHex4(headerValueCI(reqHdrs, @"X-Apple-I-MD")),
+           [ptKeys componentsJoinedByString:@","]);
     }
     return req;
   }
