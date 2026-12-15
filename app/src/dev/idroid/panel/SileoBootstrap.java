@@ -116,7 +116,7 @@ final class SileoBootstrap {
                         }
                         Files.deleteIfExists(extracting.toPath());
                     } else {
-                        repairStrippedSileoBinary(apk, entry, root, jb, modes);
+                        repairStrippedSileoBinary(apk, entry, jb, modes);
                     }
                     writeStampIfChanged(stamp, want);
                 } else if (!initialized) {
@@ -507,45 +507,98 @@ final class SileoBootstrap {
     }
 
     /**
-     * Repairs an existing Sileo.app/Sileo binary whose embedded entitlements (specifically
-     * {@code com.apple.private.security.no-sandbox}) were stripped by an earlier macOS build of
-     * {@code scripts/build-sileo.sh}. Leaves uninstalled Sileo.app deleted and leaves intact or
-     * user-upgraded Sileo binaries untouched.
+     * Repairs a managed rootless {@code Sileo.app/Sileo} binary whose embedded entitlements
+     * (specifically {@code com.apple.private.security.no-sandbox}) were stripped by an earlier
+     * macOS build of {@code scripts/build-sileo.sh}. Only replaces the executable when its
+     * Mach-O {@code LC_UUID} matches the bundled executable, leaving user-upgraded or
+     * independently built Sileo binaries untouched. Container copies are left to guest-side
+     * {@code jb_sync}, which checks JB ownership markers before syncing from the repaired
+     * rootless source and preserves user-installed Sileo IPAs.
      */
-    private static void repairStrippedSileoBinary(ZipFile apk, ZipEntry entry, File root, File jb,
+    private static void repairStrippedSileoBinary(ZipFile apk, ZipEntry entry, File jb,
             ModeSetter modes) throws IOException {
         File jbSileoBin = new File(jb, "Applications/Sileo.app/Sileo");
         if (!jbSileoBin.isFile() || Files.isSymbolicLink(jbSileoBin.toPath())) return;
         byte[] current = readAll(jbSileoBin);
-        byte[] good = null;
-        if (!hasNoSandboxEntitlement(current)) {
-            try (InputStream raw = apk.getInputStream(entry);
-                 GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
-                good = readTarEntry(gz, "Applications/Sileo.app/Sileo");
-            }
-            if (good == null || !hasNoSandboxEntitlement(good)) return;
-            writeWrapper(jbSileoBin, good, modes);
-            jbSileoBin.setLastModified(System.currentTimeMillis());
-        } else {
-            good = current;
+        if (hasNoSandboxEntitlement(current)) return;
+        byte[] currentUuid = readMachOUuid(current);
+        if (currentUuid == null) return;
+        byte[] good;
+        try (InputStream raw = apk.getInputStream(entry);
+             GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
+            good = readTarEntry(gz, "Applications/Sileo.app/Sileo");
         }
-        File appsDir = new File(root, "private/var/containers/Bundle/Application");
-        File[] containers = appsDir.listFiles();
-        if (containers == null) return;
-        for (File cDir : containers) {
-            File sileoApp = new File(cDir, "Sileo.app");
-            if (!sileoApp.isDirectory() || Files.isSymbolicLink(sileoApp.toPath())) continue;
-            File plist = new File(sileoApp, "Info.plist");
-            File bin = new File(sileoApp, "Sileo");
-            if (!plist.isFile() || Files.isSymbolicLink(plist.toPath())
-                    || !bin.isFile() || Files.isSymbolicLink(bin.toPath())) continue;
-            String plistText = new String(readAll(plist), StandardCharsets.ISO_8859_1);
-            if (!plistText.contains("org.coolstar.SileoStore")) continue;
-            if (!hasNoSandboxEntitlement(readAll(bin))) {
-                writeWrapper(bin, good, modes);
-                bin.setLastModified(System.currentTimeMillis());
+        if (good == null || !hasNoSandboxEntitlement(good)) return;
+        byte[] goodUuid = readMachOUuid(good);
+        if (goodUuid == null || !Arrays.equals(currentUuid, goodUuid)) return;
+        writeWrapper(jbSileoBin, good, modes);
+        jbSileoBin.setLastModified(System.currentTimeMillis());
+    }
+
+    static byte[] readMachOUuid(byte[] data) {
+        if (data == null || data.length < 32) return null;
+        int sliceOff = 0;
+        int sliceLen = data.length;
+        int magicBe = readBe32(data, 0);
+        if (magicBe == 0xcafebabe) { // FAT_MAGIC
+            int nfat = readBe32(data, 4);
+            if (nfat <= 0 || nfat > 32 || 8L + (long) nfat * 20L > data.length) return null;
+            int pickedOff = -1;
+            int pickedSize = 0;
+            for (int i = 0; i < nfat; i++) {
+                int entryOff = 8 + i * 20;
+                int cpuType = readBe32(data, entryOff);
+                int off = readBe32(data, entryOff + 8);
+                int size = readBe32(data, entryOff + 12);
+                if (off < 0 || size < 32 || (long) off + (long) size > data.length) continue;
+                if (cpuType == 0x0100000c) { // CPU_TYPE_ARM64
+                    pickedOff = off;
+                    pickedSize = size;
+                    break;
+                }
+                if (pickedOff < 0) {
+                    pickedOff = off;
+                    pickedSize = size;
+                }
             }
+            if (pickedOff < 0) return null;
+            sliceOff = pickedOff;
+            sliceLen = pickedSize;
         }
+        if (sliceLen < 32) return null;
+        int magicLe = readLe32(data, sliceOff);
+        if (magicLe != 0xfeedfacf) return null; // MH_MAGIC_64 (little-endian arm64)
+        int ncmds = readLe32(data, sliceOff + 16);
+        int sizeofcmds = readLe32(data, sliceOff + 20);
+        if (ncmds <= 0 || sizeofcmds <= 0) return null;
+        long cmdsEnd = (long) sliceOff + 32L + (long) sizeofcmds;
+        if (cmdsEnd > (long) sliceOff + (long) sliceLen) return null;
+        long pos = (long) sliceOff + 32L;
+        for (int i = 0; i < ncmds && pos + 8 <= cmdsEnd; i++) {
+            int p = (int) pos;
+            int cmd = readLe32(data, p);
+            int cmdsize = readLe32(data, p + 4);
+            if (cmdsize < 8 || pos + (long) cmdsize > cmdsEnd) return null;
+            if (cmd == 0x0000001b && cmdsize >= 24) { // LC_UUID
+                return Arrays.copyOfRange(data, p + 8, p + 24);
+            }
+            pos += cmdsize;
+        }
+        return null;
+    }
+
+    private static int readLe32(byte[] data, int off) {
+        return (data[off] & 0xff)
+                | ((data[off + 1] & 0xff) << 8)
+                | ((data[off + 2] & 0xff) << 16)
+                | ((data[off + 3] & 0xff) << 24);
+    }
+
+    private static int readBe32(byte[] data, int off) {
+        return ((data[off] & 0xff) << 24)
+                | ((data[off + 1] & 0xff) << 16)
+                | ((data[off + 2] & 0xff) << 8)
+                | (data[off + 3] & 0xff);
     }
 
     static boolean hasNoSandboxEntitlement(byte[] data) {
