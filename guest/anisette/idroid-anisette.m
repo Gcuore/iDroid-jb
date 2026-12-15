@@ -1603,18 +1603,20 @@ static IMP gOrigEstablishSigningSession = NULL;
 static IMP gOrigSigningSessionSig = NULL;
 static IMP gOrigAbsintheSig = NULL;
 
-static void hooked_establishSigningSessionVoid(id self, SEL _cmd, NSError **error) {
-  NSError *localErr = nil;
-  ((void (*)(id, SEL, NSError **))gOrigEstablishSigningSession)(self, _cmd, error ? error : &localErr);
-  NSError *e = error ? *error : localErr;
+static void hooked_establishSigningSessionVoid(id self, SEL _cmd, NSError *__autoreleasing *error) {
+  NSError *__autoreleasing localErr = nil;
+  NSError *__autoreleasing *errPtr = error ? error : &localErr;
+  ((void (*)(id, SEL, NSError *__autoreleasing *))gOrigEstablishSigningSession)(self, _cmd, errPtr);
+  NSError *e = *errPtr;
   alog(@"AASigningSession establishSession(void) done err=%@(%ld) %@",
        e.domain, (long)e.code, e.localizedDescription);
 }
 
-static BOOL hooked_establishSigningSessionBool(id self, SEL _cmd, NSError **error) {
-  NSError *localErr = nil;
-  BOOL ok = ((BOOL (*)(id, SEL, NSError **))gOrigEstablishSigningSession)(self, _cmd, error ? error : &localErr);
-  NSError *e = error ? *error : localErr;
+static BOOL hooked_establishSigningSessionBool(id self, SEL _cmd, NSError *__autoreleasing *error) {
+  NSError *__autoreleasing localErr = nil;
+  NSError *__autoreleasing *errPtr = error ? error : &localErr;
+  BOOL ok = ((BOOL (*)(id, SEL, NSError *__autoreleasing *))gOrigEstablishSigningSession)(self, _cmd, errPtr);
+  NSError *e = *errPtr;
   alog(@"AASigningSession establishSession(bool)=%d err=%@(%ld) %@",
        (int)ok, e.domain, (long)e.code, e.localizedDescription);
   return ok;
