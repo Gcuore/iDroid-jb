@@ -43,6 +43,8 @@
 #include "vm.h"
 #include "wifi.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::iokit {
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
@@ -3715,6 +3717,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       const uint64_t opened = g_conns.add(node, type);
+      if (g_nodes[node].cls == "com_apple_driver_FairPlayIOKit" ||
+          g_nodes[node].cls == "AppleSEPManager") {
+        const char* base = strrchr(g_exe_path, '/');
+        logf("ikernel: SEP open %s type=%u by %s (pid %d)",
+             g_nodes[node].cls.c_str(), type, base ? base + 1 : g_exe_path, proc::self_pid());
+      }
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -4062,14 +4070,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
-      } else if (cls == "com_apple_driver_FairPlayIOKit") {
-        if (log_on(Log::kMissing)) {
+      } else if (cls == "com_apple_driver_FairPlayIOKit" || cls == "AppleSEPManager" ||
+                 cls == "AppleKeyStore") {
+        // Trace SEP / FairPlayIOKit / unhandled AppleKeyStore calls (bounded per process) so
+        // software virtual-SEP emulation can implement exact selectors and payload formats.
+        static std::atomic<uint32_t> sep_trace_count{0};
+        if (log_on(Log::kMissing) || sep_trace_count.fetch_add(1, std::memory_order_relaxed) < 64) {
           char hex[145] = {};
           size_t n = inband.size() < 48 ? inband.size() : 48;
           for (size_t i = 0; i < n; ++i)
             snprintf(hex + i * 3, 4, "%02x ", static_cast<unsigned char>(inband[i]));
-          logf("ikernel: FairPlayIOKit type=%u sel=%u sc_in=%zu in=%zu sc_out=%u out=%u ool_out=%llu hex=[%s]",
-               cn.type, selector, scalars.size(), inband.size(), scalar_out, inband_out,
+          const char* base = strrchr(g_exe_path, '/');
+          uint64_t s0 = scalars.size() > 0 ? scalars[0] : 0;
+          uint64_t s1 = scalars.size() > 1 ? scalars[1] : 0;
+          logf("ikernel: SEP %s(%s pid %d) type=%u sel=%u sc_in=%zu(0x%llx,0x%llx) in=%zu sc_out=%u out=%u ool_out=%llu hex=[%s]",
+               cls.c_str(), base ? base + 1 : g_exe_path, proc::self_pid(),
+               cn.type, selector, scalars.size(),
+               static_cast<unsigned long long>(s0), static_cast<unsigned long long>(s1),
+               inband.size(), scalar_out, inband_out,
                static_cast<unsigned long long>(ool_out), hex);
         }
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {

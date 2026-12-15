@@ -470,6 +470,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   if (strcmp(path_buf, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0) {
     iokit::note_springboard_exec();
   }
+  if (strcmp(path_buf, "/usr/sbin/absd") == 0 ||
+      strcmp(path_buf, "/usr/libexec/fairplaydeviceidentityd") == 0 ||
+      strcmp(path_buf, "/System/Library/PrivateFrameworks/CoreADI.framework/adid") == 0) {
+    logf("ikernel: SEP daemon exec %s (pid %d)", path_buf, self().pid);
+  }
   apply_managed_tweaks(path_buf, &envp, &nenv);
   {
     self().anisette_injected = false;
