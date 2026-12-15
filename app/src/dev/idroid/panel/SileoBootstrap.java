@@ -115,6 +115,8 @@ final class SileoBootstrap {
                             extractTar(gz, jb, modes);
                         }
                         Files.deleteIfExists(extracting.toPath());
+                    } else {
+                        repairStrippedSileoBinary(apk, entry, root, jb, modes);
                     }
                     writeStampIfChanged(stamp, want);
                 } else if (!initialized) {
@@ -502,6 +504,118 @@ final class SileoBootstrap {
         if (!tmp.renameTo(dst)) {
             Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    /**
+     * Repairs an existing Sileo.app/Sileo binary whose embedded entitlements (specifically
+     * {@code com.apple.private.security.no-sandbox}) were stripped by an earlier macOS build of
+     * {@code scripts/build-sileo.sh}. Leaves uninstalled Sileo.app deleted and leaves intact or
+     * user-upgraded Sileo binaries untouched.
+     */
+    private static void repairStrippedSileoBinary(ZipFile apk, ZipEntry entry, File root, File jb,
+            ModeSetter modes) throws IOException {
+        File jbSileoBin = new File(jb, "Applications/Sileo.app/Sileo");
+        if (!jbSileoBin.isFile() || Files.isSymbolicLink(jbSileoBin.toPath())) return;
+        byte[] current = readAll(jbSileoBin);
+        byte[] good = null;
+        if (!hasNoSandboxEntitlement(current)) {
+            try (InputStream raw = apk.getInputStream(entry);
+                 GZIPInputStream gz = new GZIPInputStream(new BufferedInputStream(raw, 65536))) {
+                good = readTarEntry(gz, "Applications/Sileo.app/Sileo");
+            }
+            if (good == null || !hasNoSandboxEntitlement(good)) return;
+            writeWrapper(jbSileoBin, good, modes);
+            jbSileoBin.setLastModified(System.currentTimeMillis());
+        } else {
+            good = current;
+        }
+        File appsDir = new File(root, "private/var/containers/Bundle/Application");
+        File[] containers = appsDir.listFiles();
+        if (containers == null) return;
+        for (File cDir : containers) {
+            File sileoApp = new File(cDir, "Sileo.app");
+            if (!sileoApp.isDirectory() || Files.isSymbolicLink(sileoApp.toPath())) continue;
+            File plist = new File(sileoApp, "Info.plist");
+            File bin = new File(sileoApp, "Sileo");
+            if (!plist.isFile() || Files.isSymbolicLink(plist.toPath())
+                    || !bin.isFile() || Files.isSymbolicLink(bin.toPath())) continue;
+            String plistText = new String(readAll(plist), StandardCharsets.ISO_8859_1);
+            if (!plistText.contains("org.coolstar.SileoStore")) continue;
+            if (!hasNoSandboxEntitlement(readAll(bin))) {
+                writeWrapper(bin, good, modes);
+                bin.setLastModified(System.currentTimeMillis());
+            }
+        }
+    }
+
+    static boolean hasNoSandboxEntitlement(byte[] data) {
+        if (data == null || data.length == 0) return false;
+        byte[] key = "<key>com.apple.private.security.no-sandbox</key>".getBytes(StandardCharsets.US_ASCII);
+        byte[] trueTag = "<true/>".getBytes(StandardCharsets.US_ASCII);
+        int limit = data.length - key.length;
+        for (int i = 0; i <= limit; i++) {
+            int j = 0;
+            while (j < key.length && data[i + j] == key[j]) j++;
+            if (j != key.length) continue;
+            int p = i + key.length;
+            while (p < data.length) {
+                byte b = data[p];
+                if (b == ' ' || b == '\n' || b == '\r' || b == '\t') p++;
+                else break;
+            }
+            if (p + trueTag.length <= data.length) {
+                int k = 0;
+                while (k < trueTag.length && data[p + k] == trueTag[k]) k++;
+                if (k == trueTag.length) return true;
+            }
+        }
+        return false;
+    }
+
+    private static byte[] readTarEntry(InputStream in, String wantPath) throws IOException {
+        byte[] hdr = new byte[512];
+        byte[] buf = new byte[65536];
+        String nextPath = null;
+        while (readFully(in, hdr)) {
+            if (allZero(hdr)) break;
+            String name = tarString(hdr, 0, 100);
+            String prefix = tarString(hdr, 345, 155);
+            if (!prefix.isEmpty()) name = prefix + "/" + name;
+            long size = tarOctal(hdr, 124, 12);
+            byte type = hdr[156];
+            if (type == 'L') {
+                nextPath = readTarText(in, size);
+                continue;
+            }
+            if (type == 'K') {
+                readTarText(in, size);
+                continue;
+            }
+            if (type == 'x' || type == 'g') {
+                String pax = readTarText(in, size);
+                if (type == 'x') {
+                    String[] parsed = parsePax(pax);
+                    if (parsed[0] != null) nextPath = parsed[0];
+                }
+                continue;
+            }
+            if (nextPath != null) { name = nextPath; nextPath = null; }
+            while (name.startsWith("./")) name = name.substring(2);
+            while (name.startsWith("/")) name = name.substring(1);
+            if ((type == '0' || type == 0) && wantPath.equals(name)) {
+                if (size < 0 || size > 64L * 1024L * 1024L) return null;
+                byte[] out = new byte[(int) size];
+                int off = 0;
+                while (off < out.length) {
+                    int n = in.read(out, off, Math.min(buf.length, out.length - off));
+                    if (n < 0) throw new EOFException("truncated tar entry " + name);
+                    off += n;
+                }
+                return out;
+            }
+            skipTarPayload(in, size);
+        }
+        return null;
     }
 
     static void setPosixMode(File f, int mode, boolean directory) throws IOException {

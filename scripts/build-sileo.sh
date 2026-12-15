@@ -236,11 +236,14 @@ touch "$JB/.installed_dopamine"
 chmod 0644 "$JB/.installed_dopamine" 2>/dev/null || true
 chmod 0644 "$APT_SOURCES_D"/*.sources 2>/dev/null || true
 
-# 6. On macOS, ensure Sileo's main binary carries ad-hoc XML+DER signature if unsigned.
+# 6. On macOS, ensure Sileo's main binary carries an ad-hoc XML+DER signature only if it is
+#    unsigned. Sileo's release .deb already embeds its signature and entitlements (including
+#    com.apple.private.security.no-sandbox); forcing codesign without --entitlements strips them
+#    and causes ikernel's may_fork() to reject posix_spawn with EPERM.
 if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
     SILEO_BIN="$JB/Applications/Sileo.app/Sileo"
-    if [ -f "$SILEO_BIN" ]; then
-        codesign --force --sign - --generate-entitlement-der "$SILEO_BIN" 2>/dev/null || true
+    if [ -f "$SILEO_BIN" ] && ! codesign -dv "$SILEO_BIN" >/dev/null 2>&1; then
+        codesign --sign - --generate-entitlement-der "$SILEO_BIN" 2>/dev/null || true
     fi
 fi
 

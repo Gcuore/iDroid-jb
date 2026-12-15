@@ -280,6 +280,54 @@ public final class SileoBootstrapTest {
                     "EXTRACTING_MARKER removed once extraction completes");
             check(new File(jbInterrupted, "Applications/Sileo.app/Sileo").isFile(),
                     "retry after interrupted cleanup extracts Sileo.app/Sileo");
+
+            // 7. Repair Sileo.app/Sileo if an earlier macOS build stripped its entitlements,
+            //    while preserving already-entitled (e.g. user-upgraded) Sileo binaries.
+            byte[] entitledV1 = ("macho-hdr<key>com.apple.private.security.no-sandbox</key>\n\t<true/>v1")
+                    .getBytes(StandardCharsets.UTF_8);
+            byte[] entitledUser = ("macho-hdr<key>com.apple.private.security.no-sandbox</key><true/>user")
+                    .getBytes(StandardCharsets.UTF_8);
+            byte[] stripped = ("macho-hdr<key>com.apple.private.security.no-sandbox</key><false/>")
+                    .getBytes(StandardCharsets.UTF_8);
+            check(SileoBootstrap.hasNoSandboxEntitlement(entitledV1), "detects true no-sandbox entitlement");
+            check(!SileoBootstrap.hasNoSandboxEntitlement(stripped), "rejects false no-sandbox entitlement");
+
+            ByteArrayOutputStream entitledTar = new ByteArrayOutputStream();
+            try (GZIPOutputStream gz = new GZIPOutputStream(entitledTar)) {
+                writeTarEntry(gz, "Library/dpkg/status", 0644, (byte) '0', null,
+                        "Package: dpkg\nStatus: install ok installed\nVersion: 1.22.0\n"
+                                .getBytes(StandardCharsets.UTF_8));
+                writeTarEntry(gz, "Applications/Sileo.app/Info.plist", 0644, (byte) '0', null,
+                        "<string>org.coolstar.SileoStore</string>".getBytes(StandardCharsets.UTF_8));
+                writeTarEntry(gz, "Applications/Sileo.app/Sileo", 0755, (byte) '0', null, entitledV1);
+                gz.write(new byte[1024]);
+            }
+            File apkEntitled = tmp.resolve("entitled.apk").toFile();
+            writeApk(apkEntitled, entitledTar.toByteArray());
+
+            File rootRepair = tmp.resolve("root-repair").toFile();
+            SileoBootstrap.installOrRefresh(apk1, rootRepair, true);
+            File repairJbSileo = new File(rootRepair, "private/var/jb/Applications/Sileo.app/Sileo");
+            File repairContainerApp = new File(rootRepair,
+                    "private/var/containers/Bundle/Application/TEST-UUID/Sileo.app");
+            check(repairContainerApp.mkdirs(), "create container Sileo.app");
+            Files.write(new File(repairContainerApp, "Info.plist").toPath(),
+                    "<string>org.coolstar.SileoStore</string>".getBytes(StandardCharsets.UTF_8));
+            File repairContainerBin = new File(repairContainerApp, "Sileo");
+            Files.write(repairContainerBin.toPath(), stripped);
+            Files.write(repairJbSileo.toPath(), stripped);
+
+            SileoBootstrap.installOrRefresh(apkEntitled, rootRepair, true);
+            check(SileoBootstrap.hasNoSandboxEntitlement(SileoBootstrap.readAll(repairJbSileo)),
+                    "stripped jb Sileo binary repaired from archive");
+            check(SileoBootstrap.hasNoSandboxEntitlement(SileoBootstrap.readAll(repairContainerBin)),
+                    "stripped container Sileo binary repaired from archive");
+
+            // User-upgraded Sileo binary that already carries no-sandbox must not be overwritten.
+            Files.write(repairJbSileo.toPath(), entitledUser);
+            SileoBootstrap.installOrRefresh(apkEntitled, rootRepair, true);
+            check(new String(SileoBootstrap.readAll(repairJbSileo), StandardCharsets.UTF_8).endsWith("user"),
+                    "already-entitled Sileo binary is preserved on refresh");
         } finally {
             deleteTree(tmp);
         }
