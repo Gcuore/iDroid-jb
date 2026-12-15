@@ -1602,6 +1602,9 @@ static BOOL gLoggedGeneralSpecifiers = NO;
 static IMP gOrigEstablishSigningSession = NULL;
 static IMP gOrigSigningSessionSig = NULL;
 static IMP gOrigAbsintheSig = NULL;
+static IMP gOrigAbsCtxInit = NULL;
+static IMP gOrigAbsCtxKeyEst = NULL;
+static IMP gOrigAbsCtxSign = NULL;
 
 static void hooked_establishSigningSessionVoid(id self, SEL _cmd, NSError *__autoreleasing *error) {
   NSError *__autoreleasing localErr = nil;
@@ -1629,14 +1632,54 @@ static NSData *hooked_signingSessionSig(id self, SEL _cmd, NSData *data) {
   return sig;
 }
 
+static NSString *formatErrChain(NSError *err) {
+  if (!err) return @"(null)";
+  NSError *under = err.userInfo[NSUnderlyingErrorKey];
+  if ([under isKindOfClass:[NSError class]]) {
+    return [NSString stringWithFormat:@"%@(%ld) under=%@(%ld) %@",
+                                      err.domain, (long)err.code,
+                                      under.domain, (long)under.code,
+                                      under.localizedDescription];
+  }
+  return [NSString stringWithFormat:@"%@(%ld) %@", err.domain, (long)err.code, err.localizedDescription];
+}
+
 static void hooked_absintheSig(id self, SEL _cmd, NSData *data, void (^completion)(NSData *, NSError *)) {
   void (^wrapped)(NSData *, NSError *) = ^(NSData *sig, NSError *err) {
-    alog(@"AAAbsintheSigner signatureForData: inLen=%lu sigLen=%lu err=%@(%ld) %@",
-         (unsigned long)data.length, (unsigned long)sig.length,
-         err.domain, (long)err.code, err.localizedDescription);
+    alog(@"AAAbsintheSigner signatureForData: inLen=%lu sigLen=%lu err=%@",
+         (unsigned long)data.length, (unsigned long)sig.length, formatErrChain(err));
     if (completion) completion(sig, err);
   };
   ((void (*)(id, SEL, id, id))gOrigAbsintheSig)(self, _cmd, data, wrapped);
+}
+
+static id hooked_absCtxInit(id self, SEL _cmd, NSData *cert, NSError *__autoreleasing *error) {
+  NSError *__autoreleasing localErr = nil;
+  NSError *__autoreleasing *ep = error ? error : &localErr;
+  id res = ((id (*)(id, SEL, id, NSError *__autoreleasing *))gOrigAbsCtxInit)(self, _cmd, cert, ep);
+  NSUInteger outLen = [res isKindOfClass:[NSData class]] ? [(NSData *)res length] : 0;
+  alog(@"AAAbsintheContext NACInit(Tg5w) certLen=%lu outLen=%lu err=%@",
+       (unsigned long)cert.length, (unsigned long)outLen, formatErrChain(*ep));
+  return res;
+}
+
+static BOOL hooked_absCtxKeyEst(id self, SEL _cmd, NSData *sessInfo, NSError *__autoreleasing *error) {
+  NSError *__autoreleasing localErr = nil;
+  NSError *__autoreleasing *ep = error ? error : &localErr;
+  BOOL ok = ((BOOL (*)(id, SEL, id, NSError *__autoreleasing *))gOrigAbsCtxKeyEst)(self, _cmd, sessInfo, ep);
+  alog(@"AAAbsintheContext NACKeyEst(R6Xt) infoLen=%lu ok=%d err=%@",
+       (unsigned long)sessInfo.length, (int)ok, formatErrChain(*ep));
+  return ok;
+}
+
+static id hooked_absCtxSign(id self, SEL _cmd, NSData *data, NSError *__autoreleasing *error) {
+  NSError *__autoreleasing localErr = nil;
+  NSError *__autoreleasing *ep = error ? error : &localErr;
+  id res = ((id (*)(id, SEL, id, NSError *__autoreleasing *))gOrigAbsCtxSign)(self, _cmd, data, ep);
+  NSUInteger outLen = [res isKindOfClass:[NSData class]] ? [(NSData *)res length] : 0;
+  alog(@"AAAbsintheContext NACSign(cao1) inLen=%lu sigLen=%lu err=%@",
+       (unsigned long)data.length, (unsigned long)outLen, formatErrChain(*ep));
+  return res;
 }
 
 static id hooked_generalSpecifiers(id self, SEL _cmd) {
@@ -1806,6 +1849,36 @@ static void idroid_anisette_init(void) {
       if (ma) {
         gOrigAbsintheSig = method_setImplementation(ma, (IMP)hooked_absintheSig);
         alog(@"hooked -[AAAbsintheSigner signatureForData:completion:]");
+      }
+    }
+    Class ctxCls = NSClassFromString(@"AAAbsintheContext");
+    if (ctxCls) {
+      Method mInit = class_getInstanceMethod(ctxCls, NSSelectorFromString(@"Tg5wWIqSGfpBGYGo:error:"));
+      if (mInit) {
+        char *rt = method_copyReturnType(mInit);
+        if (rt && rt[0] == '@') {
+          gOrigAbsCtxInit = method_setImplementation(mInit, (IMP)hooked_absCtxInit);
+          alog(@"hooked -[AAAbsintheContext Tg5wWIqSGfpBGYGo:error:]");
+        }
+        free(rt);
+      }
+      Method mKey = class_getInstanceMethod(ctxCls, NSSelectorFromString(@"R6XtwiyjL3q2:error:"));
+      if (mKey) {
+        char *rt = method_copyReturnType(mKey);
+        if (rt && (rt[0] == 'B' || rt[0] == 'c')) {
+          gOrigAbsCtxKeyEst = method_setImplementation(mKey, (IMP)hooked_absCtxKeyEst);
+          alog(@"hooked -[AAAbsintheContext R6XtwiyjL3q2:error:]");
+        }
+        free(rt);
+      }
+      Method mSign = class_getInstanceMethod(ctxCls, NSSelectorFromString(@"cao1NI5PNJBn:error:"));
+      if (mSign) {
+        char *rt = method_copyReturnType(mSign);
+        if (rt && rt[0] == '@') {
+          gOrigAbsCtxSign = method_setImplementation(mSign, (IMP)hooked_absCtxSign);
+          alog(@"hooked -[AAAbsintheContext cao1NI5PNJBn:error:]");
+        }
+        free(rt);
       }
     }
   }

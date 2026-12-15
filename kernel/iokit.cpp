@@ -652,18 +652,19 @@ void add_virtual_services() {
   hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
   publish(std::move(hid));
 
-  // Publish com_apple_driver_FairPlayIOKit so adid can open its user client and we can
-  // service/observe its device-identity requests.
-  bool have_fp = false;
-  for (const auto& nd : g_nodes) {
-    if (nd.cls == "com_apple_driver_FairPlayIOKit") { have_fp = true; break; }
-  }
-  if (!have_fp) {
-    Node fp;
-    fp.name = fp.cls = "com_apple_driver_FairPlayIOKit";
-    fp.chain = {"com_apple_driver_FairPlayIOKit", "IOService", "IORegistryEntry", "OSObject"};
-    publish(std::move(fp));
-  }
+  // Publish com_apple_driver_FairPlayIOKit and AvpFairPlay so FairPlay/Absinthe daemons
+  // (adid, absd, fairplayd) can open their user clients against our virtual SEP layer.
+  auto ensure_service = [&](const char* name) {
+    for (const auto& nd : g_nodes) {
+      if (nd.cls == name) return;
+    }
+    Node svc;
+    svc.name = svc.cls = name;
+    svc.chain = {name, "IOService", "IORegistryEntry", "OSObject"};
+    publish(std::move(svc));
+  };
+  ensure_service("com_apple_driver_FairPlayIOKit");
+  ensure_service("AvpFairPlay");
 
   if (identity::mac()) {
     Node disk;
@@ -3185,7 +3186,7 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
          cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
-         cls == "IOHIDSystem" || cls == "com_apple_driver_FairPlayIOKit";
+         cls == "IOHIDSystem" || cls == "com_apple_driver_FairPlayIOKit" || cls == "AvpFairPlay";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -3340,6 +3341,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<int> found = match_all(m);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
+      {
+        const char* base = strrchr(g_exe_path, '/');
+        const char* prog = base ? base + 1 : g_exe_path;
+        if (!strcmp(prog, "absd") || !strcmp(prog, "adid") ||
+            !strncmp(prog, "fairplay", 8) || !strcmp(prog, "mobileactivationd")) {
+          logf("ikernel: SEP match(%s pid %d) %s -> %zu",
+               prog, proc::self_pid(), describe(m).c_str(), found.size());
+        }
+      }
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
       else out.ports.push_back(iterator_port(found));
       return true;
@@ -3718,6 +3728,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const uint64_t opened = g_conns.add(node, type);
       if (g_nodes[node].cls == "com_apple_driver_FairPlayIOKit" ||
+          g_nodes[node].cls == "AvpFairPlay" ||
           g_nodes[node].cls == "AppleSEPManager") {
         const char* base = strrchr(g_exe_path, '/');
         logf("ikernel: SEP open %s type=%u by %s (pid %d)",
@@ -4058,6 +4069,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         inband_out = static_cast<uint32_t>(inband.size() - 8);
         obytes.assign(inband.begin() + 8, inband.end());
+      } else if (cls == "AppleKeyStore" && selector == 0) {
+        // AppleKeyStoreUserClient::open — trivial no-op, keep out of SEP trace budget.
       } else if (cls == "AppleKeyStore" && selector == 17) {
         // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
         // MobileKeyBag reads the integer "sls" as the device lock state. On a device
@@ -4070,8 +4083,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
-      } else if (cls == "com_apple_driver_FairPlayIOKit" || cls == "AppleSEPManager" ||
-                 cls == "AppleKeyStore") {
+      } else if (cls == "AppleKeyStore" && selector == 35 && scalars.size() == 1 &&
+                 inband.empty() && scalar_out == 0 && inband_out > 0) {
+        // aks_get_extended_device_state(handle) returns a DER SET describing the virtual SEP's
+        // unlocked, no-passcode state: {"sls": 3 (disabled), "lks": 6 (no-passcode | unlocked)}.
+        constexpr uint8_t ext_state[] = {
+            0x31, 20,
+            0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3,
+            0x30, 8, 0x0c, 3, 'l', 'k', 's', 0x02, 1, 6,
+        };
+        if (inband_out < sizeof ext_state) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = sizeof ext_state;
+        memcpy(obytes.data(), ext_state, sizeof ext_state);
+      } else if (cls == "com_apple_driver_FairPlayIOKit" || cls == "AvpFairPlay" ||
+                 cls == "AppleSEPManager" || cls == "AppleKeyStore") {
         // Trace SEP / FairPlayIOKit / unhandled AppleKeyStore calls (bounded per process) so
         // software virtual-SEP emulation can implement exact selectors and payload formats.
         static std::atomic<uint32_t> sep_trace_count{0};
