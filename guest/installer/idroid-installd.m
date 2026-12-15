@@ -594,6 +594,7 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
       NSLog(@"Cannot register the Android folder group with ContainerManager.");
   }
   unlink([app stringByAppendingPathComponent:kJBSyncMarker].fileSystemRepresentation);
+  unlink([app stringByAppendingPathComponent:kJBCommitMarker].fileSystemRepresentation);
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   pthread_mutex_lock(&g_install_lock);
   NSString* failure = replaceInstall(entry, bundle.path, bundleID, apps[0], [ws applicationIsInstalled:bundleID],

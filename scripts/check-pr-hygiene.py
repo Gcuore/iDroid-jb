@@ -349,12 +349,16 @@ def parse_patch_new_files(patch_text: str) -> list[tuple[str, list[str]]]:
     return results
 
 
-def check_dco(repo: Path, base: str, head: str) -> tuple[int, list[str]]:
+def check_dco(
+    repo: Path, base: str, head: str, *, first_parent: bool = False
+) -> tuple[int, list[str]]:
+    log_args = ["log", "--no-show-signature"]
+    if first_parent:
+        log_args.append("--first-parent")
     raw = run_git(
         repo,
-        [
-            "log",
-            "--no-show-signature",
+        log_args
+        + [
             "--format=%H%x1f%s%x1f%(trailers:key=Signed-off-by,only=true)%x1e",
             f"{base}..{head}",
             "--",
@@ -613,6 +617,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="skip repo-wide gpu/patches/ tree check",
     )
+    parser.add_argument(
+        "--first-parent",
+        action="store_true",
+        help="check DCO only along --first-parent (for downstream fork-sync merges)",
+    )
     args = parser.parse_args(argv)
     if args.commit_range is not None:
         if "..." in args.commit_range or args.commit_range.count("..") != 1:
@@ -649,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if not args.patches_only and args.base is not None:
-            commit_count, dco_errors = check_dco(repo, args.base, args.head)
+            commit_count, dco_errors = check_dco(repo, args.base, args.head, first_parent=args.first_parent)
             if not dco_errors:
                 print(f"DCO: ok ({commit_count} commit(s) in {args.base}..{args.head})")
 

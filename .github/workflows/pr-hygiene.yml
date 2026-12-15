@@ -59,7 +59,11 @@ jobs:
               echo "::error::could not determine PR base/head refs" >&2
               exit 1
             fi
-            python3 scripts/check-pr-hygiene.py --base "$BASE" --head "$HEAD_REF"
+            EXTRA_FLAGS=""
+            if [ "${{ github.repository }}" != "tiann/iDroid" ]; then
+              EXTRA_FLAGS="--first-parent"
+            fi
+            python3 scripts/check-pr-hygiene.py --base "$BASE" --head "$HEAD_REF" $EXTRA_FLAGS
           else
             python3 scripts/check-pr-hygiene.py --patches-only
           fi
