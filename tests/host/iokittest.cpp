@@ -47,9 +47,9 @@ int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void
 
 namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
-  static uint32_t queues[2][0x10000 / sizeof(uint32_t)];
+  static uint32_t queues[3][0x10000 / sizeof(uint32_t)];
   static unsigned used;
-  if (size != sizeof queues[0] || used == 2) return 1;
+  if (size != sizeof queues[0] || used == 3) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
 }
@@ -393,6 +393,8 @@ static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
   return reinterpret_cast<uint32_t*>(addr);
 }
 
+static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data = {});
+
 static void test_touch_startup() {
   using Input = hostlink::Input;
   uint64_t pointer_conn, touch_conn;
@@ -460,10 +462,193 @@ static void test_touch_startup() {
            commpage::time_reads, trace ? 4 : 3);
   }
   g_log_mask = saved;
+
+  // ---- Phased trackpad scroll (type 6) and pinch scale (type 7) on pointer queue ----
+  struct TestHidHeader {
+    uint64_t timestamp, sender;
+    uint32_t options, attribute_length, event_count;
+  } __attribute__((packed));
+  static_assert(sizeof(TestHidHeader) == 28);
+  struct TestHidAxisData {
+    uint32_t size, type, options;
+    uint8_t depth, reserved[3];
+    int32_t x, y, z;
+  } __attribute__((packed));
+  static_assert(sizeof(TestHidAxisData) == 28);
+  struct TestHidDigitizerData {
+    uint32_t size, type, options;
+    uint8_t depth, reserved[3];
+    double x, y, z;
+    uint32_t transducer_index, transducer_type, identity, event_mask, child_event_mask, button_mask;
+    double tip_pressure, barrel_pressure, twist;
+    uint32_t orientation_type, pad;
+    double quality, density, irregularity, major_radius, minor_radius, accuracy;
+    uint32_t generation, will_update_mask, did_update_mask, pad2;
+  };
+  static_assert(sizeof(TestHidDigitizerData) == 160);
+  struct TestHidDigitizerElement {
+    TestHidHeader h;
+    TestHidDigitizerData e;
+  } __attribute__((packed));
+  static_assert(sizeof(TestHidDigitizerElement) == 188);
+
+  const uint8_t* ptr_bytes = reinterpret_cast<const uint8_t*>(pointer + 3);
+  auto read_axis = [&](uint32_t off, TestHidHeader* hdr, TestHidAxisData* ax) -> uint32_t {
+    uint32_t sz = 0;
+    memcpy(&sz, ptr_bytes + off, 4);
+    if (sz != sizeof(TestHidHeader) + sizeof(TestHidAxisData)) return 0;
+    memcpy(hdr, ptr_bytes + off + 4, sizeof(*hdr));
+    memcpy(ax, ptr_bytes + off + 4 + sizeof(*hdr), sizeof(*ax));
+    return off + 4 + sz;
+  };
+
+  uint32_t p_off = pointer[2];
+  // Orphan Changed before Began is ignored.
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 2, .b = 0, .x = 0.5f, .y = 1.0f});
+  expect("orphan phased scroll changed ignored", pointer[2], p_off);
+
+  // Phased scroll Began -> foreign source ignored -> Changed -> Ended -> post-Ended Changed ignored.
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 1, .b = 0, .x = -0.25f, .y = 1.5f});
+  TestHidHeader sh{};
+  TestHidAxisData sa{};
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scroll began queued", p_off != 0 && p_off == pointer[2], 1);
+  expect("phased scroll type 6", static_cast<int32_t>(sa.type), 6);
+  expect("phased scroll began phase", static_cast<int32_t>(sa.options >> 24), 1);
+  expect("phased scroll fixed x", sa.x, -16384);
+  expect("phased scroll fixed y", sa.y, 98304);
+
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 99, .a = 2, .b = 0, .x = 1.0f, .y = 1.0f});
+  expect("foreign source phased scroll ignored", pointer[2], p_off);
+
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 2, .b = 0, .x = 0.5f, .y = -0.5f});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scroll changed phase", static_cast<int32_t>(sa.options >> 24), 2);
+  expect("phased scroll changed x", sa.x, 32768);
+
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 4, .b = 0, .x = 0.f, .y = 0.f});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scroll ended phase", static_cast<int32_t>(sa.options >> 24), 4);
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 11, .a = 2, .b = 0, .x = 1.f, .y = 1.f});
+  expect("phased scroll post-end changed ignored", pointer[2], p_off);
+
+  // Phased pinch scale (type 7, field 0x70002 ScaleZ at +0x18) + disconnect cancel cleanup.
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 12, .a = 1, .b = 1, .y = 0.f});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scale began type 7", static_cast<int32_t>(sa.type), 7);
+  expect("phased scale began phase", static_cast<int32_t>(sa.options >> 24), 1);
+
+  hostlink::deliver_input({.kind = Input::kWheel, .source = 12, .a = 2, .b = 1, .y = 0.125f});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("phased scale changed phase", static_cast<int32_t>(sa.options >> 24), 2);
+  expect("phased scale ScaleZ fixed delta", sa.z, 8192);
+
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 12});
+  p_off = read_axis(p_off, &sh, &sa);
+  expect("disconnect cancels active scale with phase 8",
+         sa.type == 7 && (sa.options >> 24) == 8 && p_off == pointer[2], 1);
+
+  // ---- Multi-finger atomic MOVE_BATCH (4) + MOVE (1) and aggregate hand mask ----
+  const uint8_t* tch_bytes = reinterpret_cast<const uint8_t*>(touch + 3);
+  auto read_touch = [&](uint32_t off, std::vector<TestHidDigitizerElement>* elems) -> uint32_t {
+    uint32_t sz = 0;
+    memcpy(&sz, tch_bytes + off, 4);
+    if (sz == 0 || sz % sizeof(TestHidDigitizerElement) != 0) return 0;
+    const size_t n = sz / sizeof(TestHidDigitizerElement);
+    elems->resize(n);
+    memcpy(elems->data(), tch_bytes + off + 4, sz);
+    return off + 4 + sz;
+  };
+  auto near = [](double a, double b) { return a - b < 1e-5 && b - a < 1e-5; };
+
+  uint32_t t_off = touch[2];
+  std::vector<TestHidDigitizerElement> te;
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 0, .x = 0.2f, .y = 0.3f});
+  t_off = read_touch(t_off, &te);
+  expect("finger 0 down sets hand kRange|kTouch",
+         te.size() == 2 && te[0].e.event_mask == 3u && te[1].e.event_mask == 3u, 1);
+
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 1, .b = 0, .x = 0.6f, .y = 0.7f});
+  t_off = read_touch(t_off, &te);
+  expect("finger 1 down avoids spurious hand kRange|kTouch and computes centroid",
+         te.size() == 3 && te[0].e.event_mask == 4u && te[1].e.event_mask == 0u &&
+             te[2].e.event_mask == 3u && near(te[0].e.x, 0.4) && near(te[0].e.y, 0.5),
+         1);
+
+  // Stage finger 0 via MOVE_BATCH (phase 4), then flush both atomically on finger 1 MOVE (phase 1).
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 4, .x = 0.3f, .y = 0.4f});
+  expect("MOVE_BATCH stages without enqueuing partial single-finger report", touch[2], t_off);
+
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 1, .b = 1, .x = 0.7f, .y = 0.8f});
+  t_off = read_touch(t_off, &te);
+  expect("final MOVE flushes both moved fingers in one atomic PathCollection",
+         t_off == touch[2] && te.size() == 3 && te[0].e.event_mask == 4u &&
+             te[1].e.event_mask == 4u && te[2].e.event_mask == 4u &&
+             near(te[1].e.x, 0.3) && near(te[2].e.x, 0.7) &&
+             near(te[0].e.x, 0.5) && near(te[0].e.y, 0.6),
+         1);
+
+  // Cancelling one finger while another remains down must NOT set kCancel (0x80) on parent hand.
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 1, .b = 3, .x = 0.7f, .y = 0.8f});
+  t_off = read_touch(t_off, &te);
+  expect("single-finger cancel omits parent hand kCancel while finger 0 stays down",
+         te.size() == 3 && (te[0].e.event_mask & 0x80u) == 0 && (te[2].e.event_mask & 0x80u) != 0, 1);
+
+  hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 3, .x = 0.3f, .y = 0.4f});
+  t_off = read_touch(t_off, &te);
+  expect("last-finger cancel sets parent hand kCancel and clears range",
+         te.size() == 2 && te[0].e.event_mask == (1u | 2u | 0x80u) && t_off == touch[2], 1);
+
+  // ---- Stylus hover range-out & suppression during direct finger touch (GoodNotes 2-finger fix) ----
+  std::string matchStylus;
+  putCStr(matchStylus, "<dict><key>PrimaryUsagePage</key><integer>13</integer><key>PrimaryUsage</key><integer>32</integer></dict>");
+  const uint64_t siter = ask_port(2804, mig::Kobj::kIoObject, 0, matchStylus);
+  const uint64_t snode = ask_port(2802, mig::Kobj::kIoIterator, siter);
+  uint64_t stylus_conn = 0;
+  const auto* stylus = snode != ~0ull ? open_hid_queue(snode, stylus_conn) : nullptr;
+  expect("open and arm stylus queue",
+         stylus != nullptr && hid_request(2818, mig::Kobj::kIoConnect, stylus_conn).ret == 0, 1);
+  if (stylus) {
+    const uint8_t* sty_bytes = reinterpret_cast<const uint8_t*>(stylus + 3);
+    auto read_stylus = [&](uint32_t off, std::vector<TestHidDigitizerElement>* elems) -> uint32_t {
+      uint32_t sz = 0;
+      memcpy(&sz, sty_bytes + off, 4);
+      if (sz != 2 * sizeof(TestHidDigitizerElement)) return 0;
+      elems->resize(2);
+      memcpy(elems->data(), sty_bytes + off + 4, sz);
+      return off + 4 + sz;
+    };
+    uint32_t s_off = stylus[2];
+    std::vector<TestHidDigitizerElement> se;
+    hostlink::deliver_input({.kind = Input::kStylus, .source = 1, .a = 0, .b = 1, .x = 0.5f, .y = 0.5f});
+    s_off = read_stylus(s_off, &se);
+    expect("stylus hover enter sets kOptRange without kOptTouch",
+           s_off == stylus[2] && (se[0].h.options & (1u << 16)) != 0 && (se[0].h.options & (1u << 17)) == 0, 1);
+
+    // Finger touch down must automatically exit hover-only stylus range.
+    hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 0, .x = 0.4f, .y = 0.4f});
+    s_off = read_stylus(s_off, &se);
+    expect("finger touch down exits stylus hover range",
+           s_off != 0 && s_off == stylus[2] && (se[0].h.options & (1u << 16)) == 0 &&
+               (se[1].e.event_mask & 1u) != 0,
+           1);
+
+    // Subsequent stylus hover moves while finger is down are suppressed.
+    hostlink::deliver_input({.kind = Input::kStylus, .source = 1, .a = 1, .b = 1, .x = 0.52f, .y = 0.52f});
+    expect("stylus hover suppressed while finger is down", stylus[2], s_off);
+
+    // Once finger lifts, stylus hover resumes normally.
+    hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 2, .x = 0.4f, .y = 0.4f});
+    hostlink::deliver_input({.kind = Input::kStylus, .source = 1, .a = 0, .b = 1, .x = 0.55f, .y = 0.55f});
+    s_off = read_stylus(s_off, &se);
+    expect("stylus hover resumes after finger lifts",
+           s_off == stylus[2] && (se[0].h.options & (1u << 16)) != 0, 1);
+    hostlink::deliver_input({.kind = Input::kStylus, .source = 1, .a = 2, .b = 0, .x = 0.55f, .y = 0.55f});
+  }
 }
 
 // A request that answers with one port: what it names.
-static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data = {}) {
+static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const std::string& data) {
   mig::Request rq{};
   rq.id = id;
   rq.kobj_data = kobj_data;
@@ -582,7 +767,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, hid_node("stylus", 10, 0xD, 0x20)})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);

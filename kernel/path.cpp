@@ -458,16 +458,27 @@ int publish_blob(int fd, const char* src, const char* dst) {
 
 }  // namespace
 
-bool jb_rootless_path(const char* p) {
-  if (!g_root_len || strncmp(p, g_root, g_root_len) || p[g_root_len] != '/') return false;
-  const char* rel = p + g_root_len;
-  return strncmp(rel, "/private/var/jb", 15) == 0 && (rel[15] == 0 || rel[15] == '/');
+bool has_guest_prefix(const char* rel, const char* prefix) {
+  const size_t n = strlen(prefix);
+  return strncmp(rel, prefix, n) == 0 && (rel[n] == '\0' || rel[n] == '/');
 }
 
-// Android SELinux denies file:link on app_data_file (EACCES), which breaks dpkg's status-old and
+bool guest_writable_link_path(const char* p) {
+  if (!g_root_len || strncmp(p, g_root, g_root_len) || p[g_root_len] != '/') return false;
+  const char* rel = p + g_root_len;
+  // WebKit/NetworkCache Blobs <-> Records hard links use refcounted .idroid symlinks above;
+  // keep cross-cache link attempts from falling through to plain file copies.
+  if (webkit_cache_dir(rel) && (strstr(rel, "/Blobs/") || strstr(rel, "/Records/"))) return false;
+  return has_guest_prefix(rel, "/private/var") || has_guest_prefix(rel, "/var") ||
+         has_guest_prefix(rel, "/private/tmp") || has_guest_prefix(rel, "/tmp") ||
+         has_guest_prefix(rel, "/Users");
+}
+
+// Android SELinux denies file:link on app_data_file (EACCES), which breaks both iOS app container
+// hard links (e.g. LoiLoNote School linking <UUID>.lnfragment into files/) and dpkg's status-old /
 // .dpkg-tmp backup hard links under /private/var/jb. Materialize an atomic sibling copy with
 // preserved guest owner/mode and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
-int copy_jb_link(const char* src, const char* dst) {
+int copy_guest_link(const char* src, const char* dst) {
   struct stat dst_st;
   if (lstat(dst, &dst_st) == 0) return EEXIST;
   struct stat st;
@@ -559,8 +570,8 @@ int link_fallback(const char* src, const char* dst, int error) {
     close(fd);
     return error;
   }
-  if (jb_rootless_path(src) && jb_rootless_path(dst)) {
-    return copy_jb_link(src, dst);
+  if (guest_writable_link_path(src) && guest_writable_link_path(dst)) {
+    return copy_guest_link(src, dst);
   }
   return error;
 }

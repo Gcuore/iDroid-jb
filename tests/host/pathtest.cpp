@@ -428,6 +428,46 @@ int main() {
     }
     unlink(jbsym2); unlink(jbsym); unlink(jb2); unlink(jb1);
     at("/private/var/jb", jb1); rmdir(jb1);
+
+    // iOS app data container SELinux hardlink fallback (e.g. LoiLoNote School .lnfragment -> files/).
+    char app_dir[path::kMax], files_dir[path::kMax], frag_src[path::kMax], frag_dst[path::kMax];
+    at("/private/var/mobile", app_dir); mkdir(app_dir, 0755);
+    at("/private/var/mobile/Containers", app_dir); mkdir(app_dir, 0755);
+    at("/private/var/mobile/Containers/Data", app_dir); mkdir(app_dir, 0755);
+    at("/private/var/mobile/Containers/Data/Application", app_dir); mkdir(app_dir, 0755);
+    at("/private/var/mobile/Containers/Data/Application/835F4947", app_dir); mkdir(app_dir, 0755);
+    at("/private/var/mobile/Containers/Data/Application/835F4947/files", files_dir); mkdir(files_dir, 0755);
+    at("/private/var/mobile/Containers/Data/Application/835F4947/9794898E.lnfragment", frag_src);
+    at("/private/var/mobile/Containers/Data/Application/835F4947/files/9794898E.lnfragment", frag_dst);
+    int ffd = open(frag_src, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (ffd >= 0) {
+      (void)write(ffd, "loilonote-fragment", 18);
+      close(ffd);
+    }
+    (void)darwin::set_guest_mode(frag_src, -1, 0644);
+    (void)darwin::set_owner(frag_src, -1, 501, 501);
+    int ra = path::link_fallback(frag_src, frag_dst, EACCES);
+    int ra_dup = path::link_fallback(frag_src, frag_dst, EACCES);
+    struct stat fst{};
+    bool ok_app = (ra == 0 && ra_dup == EEXIST && stat(frag_dst, &fst) == 0);
+    if (ok_app) {
+      darwin::apply_guest_mode(fst, frag_dst, -1);
+      ok_app = ((fst.st_mode & 07777) == 0644 && fst.st_uid == 501 && fst.st_gid == 501 && fst.st_size == 18);
+    }
+    if (!ok_app) {
+      fprintf(stderr, "FAIL app container link_fallback (ra=%d ra_dup=%d)\n", ra, ra_dup);
+      ++failures;
+    } else {
+      printf("ok app container link_fallback\n");
+    }
+    unlink(frag_dst); unlink(frag_src);
+    rmdir(files_dir);
+    rmdir(app_dir);
+    at("/private/var/mobile/Containers/Data/Application", app_dir); rmdir(app_dir);
+    at("/private/var/mobile/Containers/Data", app_dir); rmdir(app_dir);
+    at("/private/var/mobile/Containers", app_dir); rmdir(app_dir);
+    at("/private/var/mobile", app_dir); rmdir(app_dir);
+
     at("/private/var", jb1); rmdir(jb1);
     at("/private", jb1); rmdir(jb1);
   }

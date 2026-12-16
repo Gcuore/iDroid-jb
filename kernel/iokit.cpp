@@ -2350,8 +2350,9 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct { bool down, from_edge, pending_move; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
+struct { bool scroll_active, scale_active; int scroll_source, scale_source; } g_phased_pointer;
 struct {
   bool down[2];
   bool moved, two_finger, dragging;
@@ -2516,12 +2517,23 @@ constexpr uint32_t kHidOptAbsolute = 1;
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
-  if (finger >= 5 || phase > 3) return;
+  if (finger >= 5 || phase > 4) return;
   auto& f = g_fingers[finger];
+  if (phase == 4) {  // staged move: flushed atomically with the frame's final moved finger
+    if (!f.down) return;
+    f.x = x < 0 ? 0 : x > 1 ? 1 : x;
+    f.y = y < 0 ? 0 : y > 1 ? 1 : y;
+    f.pending_move = true;
+    return;
+  }
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
+  bool was_active = false;
+  for (const auto& g : g_fingers)
+    if (g.down) was_active = true;
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
   f.down = phase < 2;
+  f.pending_move = false;
   enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kCancel = 1u << 7, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
   constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
   constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
@@ -2559,20 +2571,19 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // event format without kOptCollection on the hand record.
   constexpr uint32_t kOptCollection = 1u << 1;
   hand.transducer_type = kHand;
-  hand.event_mask = change & ~kFromEdgeTip;
   unsigned active = 0;
   double sum_x = 0, sum_y = 0;
   uint32_t n = 1;
   for (uint32_t k = 0; k < 5; ++k) {
     auto& g = g_fingers[k];
     bool changed = k == finger;
+    bool batch_moved = !changed && g.down && g.pending_move;
+    g.pending_move = false;
     if (!g.down && !changed) continue;
     if (g.down) {
       ++active;
-      if (mac) {
-        sum_x += g.x;
-        sum_y += g.y;
-      }
+      sum_x += g.x;
+      sum_y += g.y;
     }
     HidDigitizerEventData e{};
     e.size = sizeof e;
@@ -2584,7 +2595,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     e.transducer_index = k + 1;
     e.transducer_type = kFinger;
     e.identity = k + 2;
-    e.event_mask = changed ? change : 0;
+    uint32_t child_mask = changed ? change : (batch_moved ? (static_cast<uint32_t>(kPosition) | (g.from_edge ? static_cast<uint32_t>(kFromEdgeTip) : 0u)) : 0u);
+    e.event_mask = child_mask;
     e.orientation_type = 2;  // quality: the values the firmware gives a finger event
     e.quality = e.density = e.irregularity = 1.0;
     e.major_radius = e.minor_radius = 5.0;
@@ -2593,10 +2605,18 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
     q[n].h.options = e.options;
     q[n++].e = e;
   }
-  head.options = kHidOptAbsolute | (active ? kOptRange | kOptTouch : 0);
+  const bool now_active = active > 0;
+  uint32_t hand_mask = 0;
+  if (was_active != now_active) hand_mask |= kRange | kTouch;
+  if (now_active && (phase == 1 || was_active)) hand_mask |= kPosition;
+  // BackBoardHIDTouchEventProcessor cancels every live contact when bit 7 (kCancel) is set
+  // on the parent hand event_mask; only set it on the hand when no contacts remain active.
+  if (phase == 3 && !now_active) hand_mask |= kCancel;
+  hand.event_mask = hand_mask;
+  head.options = kHidOptAbsolute | (now_active ? kOptRange | kOptTouch : 0);
   hand.options = head.options | kOptDisplayIntegrated | (mac ? kOptCollection : 0);
-  hand.x = mac && active ? sum_x / active : f.x;
-  hand.y = mac && active ? sum_y / active : f.y;
+  hand.x = now_active ? sum_x / active : f.x;
+  hand.y = now_active ? sum_y / active : f.y;
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
@@ -2737,19 +2757,47 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void wheel_from_host(HidService& d, float dy, float dx = 0.f) {
+void wheel_from_host(HidService& d, float dy, float dx = 0.f, uint32_t phase = 0, uint64_t time_ns = 0) {
   if (!(dy > -4096.f && dy < 4096.f) || !(dx > -4096.f && dx < 4096.f)) return;
   struct {
     HidEventHeader h;
     HidScrollEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(d.input_time, 0);
+  const uint32_t opts = (phase & 0xffu) << 24;  // _IOHIDEventGetPhase reads options[31:24]
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
+  q.h.options = opts;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
-  q.e.type = 6;  // scroll
+  q.e.type = 6;  // kIOHIDEventTypeScroll
+  q.e.options = opts;
   q.e.x = static_cast<int32_t>(dx * 65536.f);
   q.e.y = static_cast<int32_t>(dy * 65536.f);
+  hid_enqueue(d, &q, sizeof q);
+}
+
+// Trackpad two-finger pinch zoom: IOHIDEventCreateScaleEvent (type 7, 28 bytes).
+// Disassembly of -[BKMouseEventAccumulator addScaleEvent:fromSender:] in iPadOS 27.2.1 (24B156)
+// verifies that BackBoard reads field 0x70002 (ScaleZ, +0x18) as a 16.16 incremental delta and
+// tracks gesture lifecycle via PhasedEventTracker<7> (phase 1 Began -> 2 Changed -> 4 Ended / 8 Cancelled).
+void scale_from_host(HidService& d, float scale_delta, uint32_t phase, uint64_t time_ns = 0) {
+  if (!(scale_delta > -64.f && scale_delta < 64.f)) return;
+  struct {
+    HidEventHeader h;
+    HidScrollEventData e;
+  } __attribute__((packed)) q{};
+  const uint32_t opts = (phase & 0xffu) << 24;
+  const int32_t fixed = static_cast<int32_t>(scale_delta * 65536.f);
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = opts;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 7;  // kIOHIDEventTypeScale
+  q.e.options = opts;
+  q.e.x = fixed;
+  q.e.y = fixed;
+  q.e.z = fixed;
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -3043,7 +3091,14 @@ void input_from_host(const hostlink::Input& in) {
   if (in.kind == hostlink::Input::kStylus) {
     HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
     if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-    if (!s) return;
+    if (!s || !s->queue || !s->notify_port) return;
+    // Suppress hover-only Pencil reports while direct finger touches are down so iPadOS
+    // Pencil Hover palm rejection does not cancel two-finger undo/zoom gestures in GoodNotes.
+    if (in.a <= 1) {
+      for (const auto& f : g_fingers) {
+        if (f.down) return;
+      }
+    }
     if (in.a == 3) {  // STYLUS_DOWN
       if (g_stylus.touching || (g_stylus.in_range && g_stylus.source != in.source)) {
         stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
@@ -3073,13 +3128,23 @@ void input_from_host(const hostlink::Input& in) {
     if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source == in.source) {
       HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
       if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-      if (s) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
+      if (s && s->queue && s->notify_port) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
       else g_stylus = {};
     }
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       for (uint32_t i = 0; i < 5; ++i) {
         auto& f = g_fingers[i];
         if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+      }
+    }
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
+      if (g_phased_pointer.scroll_active && g_phased_pointer.scroll_source == in.source) {
+        g_phased_pointer.scroll_active = false;
+        wheel_from_host(*p, 0.f, 0.f, 8 /*kIOHIDEventPhaseCancelled*/, 0);
+      }
+      if (g_phased_pointer.scale_active && g_phased_pointer.scale_source == in.source) {
+        g_phased_pointer.scale_active = false;
+        scale_from_host(*p, 0.f, 8 /*kIOHIDEventPhaseCancelled*/, 0);
       }
     }
     bool release = false;
@@ -3093,26 +3158,6 @@ void input_from_host(const hostlink::Input& in) {
     }
     return;
   }
-  if (in.kind == hostlink::Input::kStylus) {
-    HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
-    if (!s) s = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-    if (!s || !s->queue || !s->notify_port) return;
-    if (in.a == 3) {  // STYLUS_DOWN
-      if (g_stylus.touching || (g_stylus.in_range && g_stylus.source != in.source)) {
-        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
-      }
-      g_stylus.source = in.source;
-    } else if (in.a == 0) {  // STYLUS_HOVER_ENTER
-      if ((g_stylus.in_range || g_stylus.touching) && g_stylus.source != in.source) {
-        stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
-      }
-      g_stylus.source = in.source;
-    } else if (g_stylus.source != in.source) {
-      return;
-    }
-    stylus_from_host(*s, in.a, in.b, in.x, in.y, in.pressure, in.altitude, in.azimuth, in.time_ns);
-    return;
-  }
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kTrackpad) {
     HidService* d = in.kind == hostlink::Input::kTouch
                         ? hid_service_for(kUsagePageDigitizer, kUsageTouchScreen) : nullptr;
@@ -3120,6 +3165,16 @@ void input_from_host(const hostlink::Input& in) {
       if (!d->queue || !d->notify_port || in.a >= 5) return;
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
+        // Exit hover-only stylus proximity before direct finger contact begins so iPadOS
+        // Pencil Hover palm rejection never swallows two-finger undo or pinch gestures.
+        if (g_stylus.in_range && !g_stylus.touching) {
+          HidService* s = hid_service_for(kUsagePageDigitizer, kUsageStylus);
+          if (!s) s = d;
+          if (s->queue && s->notify_port)
+            stylus_from_host(*s, 2 /*HOVER_EXIT*/, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, in.time_ns);
+          else
+            g_stylus.in_range = false;
+        }
         // A new panel may already be taking input while the old connection is closing.
         if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
         f.source = in.source;
@@ -3256,9 +3311,38 @@ void input_from_host(const hostlink::Input& in) {
       pointer_from_host(*p, in.x, in.y, in.time_ns, (in.b & 1) != 0);
     }
   } else if (in.kind == hostlink::Input::kWheel) {
+    if (in.b == 1) {  // phased trackpad pinch scale
+      HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+      if (!p) return;
+      const uint32_t phase = in.a & 0xffu;
+      if (phase & 0x81u) {  // Began or MayBegin
+        if (g_phased_pointer.scale_active && g_phased_pointer.scale_source != in.source)
+          scale_from_host(*p, 0.f, 8 /*Cancelled*/, in.time_ns);
+        g_phased_pointer.scale_active = true;
+        g_phased_pointer.scale_source = in.source;
+      } else if (!g_phased_pointer.scale_active || g_phased_pointer.scale_source != in.source) {
+        return;
+      }
+      if (phase & 0x0cu) g_phased_pointer.scale_active = false;  // Ended or Cancelled
+      scale_from_host(*p, in.y, phase, in.time_ns);
+      return;
+    }
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (d) wheel_from_host(*d, in.y, in.x);
+    if (!d) return;
+    const uint32_t phase = in.a & 0xffu;
+    if (phase != 0) {
+      if (phase & 0x81u) {
+        if (g_phased_pointer.scroll_active && g_phased_pointer.scroll_source != in.source)
+          wheel_from_host(*d, 0.f, 0.f, 8 /*Cancelled*/, in.time_ns);
+        g_phased_pointer.scroll_active = true;
+        g_phased_pointer.scroll_source = in.source;
+      } else if (!g_phased_pointer.scroll_active || g_phased_pointer.scroll_source != in.source) {
+        return;
+      }
+      if (phase & 0x0cu) g_phased_pointer.scroll_active = false;
+    }
+    wheel_from_host(*d, in.y, in.x, phase, in.time_ns);
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;

@@ -25,8 +25,9 @@
 //     u32 (w_u16 | h_u16 << 16), u32 ((visible ? 0x80000000 : 0) | panel_w | (panel_h << 16))
 //     in framebuffer pixels (sent immediately without the CPU scanout frame rate cap).
 // Client to server, 20 bytes each but 'IDDM':
-//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
-//     f32 y (0..1 across the panel, origin top left);
+//   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel,
+//     4 move_batch staged until the frame's final move), f32 x, f32 y (0..1 across the panel,
+//     origin top left);
 //   a relative trackpad contact: 'IDTP', same fields as 'IDTC', normalized across the trackpad;
 //   when the touch changes and sensor samples that follow happened: u32 'IDTM', u64
 //     nanoseconds of the host's monotonic clock (CLOCK_MONOTONIC, which Android's input
@@ -41,8 +42,9 @@
 //     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the panel);
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle), u32 flags (bit 0:
 //     absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
-//   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
-//     zeros;
+//   a wheel's turn or phased trackpad scroll/pinch: u32 'IDCR', f32 dy (or scale delta when
+//     kind == 1), f32 dx, u32 phase (0 discrete wheel, 1 began, 2 changed, 4 ended,
+//     8 cancelled), u32 kind (0 scroll, 1 pinch scale);
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -113,7 +115,7 @@ inline constexpr int kSensors = 5;
 struct Input {
   enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; pointer: buttons, flags
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; wheel: phase, kind; sensor: Sensor; pointer: buttons, flags
   float x, y, z;  // touch / stylus: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float pressure;  // stylus tip pressure (0..1)
   float altitude;  // stylus tilt from vertical in radians (0..pi/2, 0 = perpendicular)

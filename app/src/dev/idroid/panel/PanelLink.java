@@ -34,7 +34,10 @@ final class PanelLink {
     private static final int STYLUS_ATTR = 0x41504449;    // 'IDPA'
     private static final int STYLUS = 0x4E504449;         // 'IDPN'
 
-    static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, MOVE_BATCH = 4;
+    static final int PHASE_NONE = 0, PHASE_BEGAN = 1, PHASE_CHANGED = 2,
+            PHASE_ENDED = 4, PHASE_CANCELLED = 8;
+    private static final int WHEEL_SCROLL = 0, WHEEL_SCALE = 1;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
             STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
     static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
@@ -241,7 +244,17 @@ final class PanelLink {
     }
 
     void wheel(float dy, float dx) {
-        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0));
+        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(PHASE_NONE).putInt(WHEEL_SCROLL));
+    }
+
+    /** Phased two-finger trackpad scroll (IOHIDEventTypeScroll, phase in options[31:24]). */
+    void scroll(long nanos, int phase, float dy, float dx) {
+        sendInput(true, nanos, packet(WHEEL).putFloat(dy).putFloat(dx).putInt(phase).putInt(WHEEL_SCROLL));
+    }
+
+    /** Phased two-finger trackpad pinch zoom (IOHIDEventTypeScale, incremental ScaleZ delta). */
+    void pinch(long nanos, int phase, float scaleDelta) {
+        sendInput(true, nanos, packet(WHEEL).putFloat(scaleDelta).putFloat(0f).putInt(phase).putInt(WHEEL_SCALE));
     }
 
     private static ByteBuffer packet(int magic) {

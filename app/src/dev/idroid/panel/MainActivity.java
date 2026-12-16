@@ -261,7 +261,7 @@ public final class MainActivity extends Activity {
             content = withMacControls(panel);
             macControls.reloadPrefs();
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
-        } else if (device.ipad()) content = panel.withZoomButton();
+        } else if (device.ipad()) content = Build.VERSION.SDK_INT >= 30 ? withPadSafeArea(panel.withZoomButton()) : panel.withZoomButton();
         else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
         root.addView(content, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
@@ -371,17 +371,23 @@ public final class MainActivity extends Activity {
                 new OnBackAnimationCallback() {
                     private boolean following;  // a gesture under way, which iOS takes
                     private boolean fromLeft;   // a gesture under way from the left edge, taken or not
+                    private final int[] panelOrigin = new int[2];
 
                     @Override
                     public void onBackStarted(BackEvent e) {
                         // The left edge alone is iOS's; macOS uses Android back directly.
                         fromLeft = !mac && e.getSwipeEdge() == BackEvent.EDGE_LEFT;
-                        following = fromLeft && panel.backStart(e.getTouchX(), e.getTouchY());
+                        panel.getLocationInWindow(panelOrigin);
+                        following = fromLeft && panel.backStart(
+                                e.getTouchX() - panelOrigin[0], e.getTouchY() - panelOrigin[1]);
                     }
 
                     @Override
                     public void onBackProgressed(BackEvent e) {
-                        if (following) panel.backMove(e.getTouchX(), e.getTouchY());
+                        if (following) {
+                            panel.getLocationInWindow(panelOrigin);
+                            panel.backMove(e.getTouchX() - panelOrigin[0], e.getTouchY() - panelOrigin[1]);
+                        }
                     }
 
                     @Override
@@ -510,6 +516,39 @@ public final class MainActivity extends Activity {
     private boolean keepsNavigationBar() {
         return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(NAV_BAR, false);
+    }
+
+    /**
+     * Pads the iPad panel container by top/bottom system-bar & mandatory-gesture safe areas
+     * (plus any camera cutout or side navigation bar) so iPadOS content and top/bottom edge
+     * swipes stay clear of Android's status bar, Quick Settings pull-down, and gesture pill.
+     */
+    @android.annotation.TargetApi(30)
+    private View withPadSafeArea(View padContent) {
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        root.setBackgroundColor(0xff000000);
+        root.addView(padContent, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int bars = WindowInsets.Type.systemBars();
+            android.graphics.Insets sys = isInMultiWindowMode()
+                    ? insets.getInsets(bars)
+                    : insets.getInsetsIgnoringVisibility(bars);
+            android.graphics.Insets mand = insets.getInsets(WindowInsets.Type.mandatorySystemGestures());
+            android.graphics.Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
+            SafeAreaInsets.Padding p = SafeAreaInsets.compute(
+                    isInPictureInPictureMode(),
+                    sys.left, sys.top, sys.right, sys.bottom,
+                    mand.top, mand.bottom,
+                    cut.left, cut.top, cut.right, cut.bottom);
+            if (v.getPaddingLeft() != p.left || v.getPaddingTop() != p.top
+                    || v.getPaddingRight() != p.right || v.getPaddingBottom() != p.bottom) {
+                v.setPadding(p.left, p.top, p.right, p.bottom);
+            }
+            return insets;
+        });
+        return root;
     }
 
     /** The panel in a container padded by the navigation bar while it is kept shown. */
@@ -704,6 +743,19 @@ public final class MainActivity extends Activity {
                 updatePip();
                 syncPerformanceOverlay(false);
             }
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            View decor = getWindow().peekDecorView();
+            if (decor != null) decor.requestApplyInsets();
+        }
+    }
+
+    @Override
+    public void onMultiWindowModeChanged(boolean inMultiWindow, android.content.res.Configuration config) {
+        super.onMultiWindowModeChanged(inMultiWindow, config);
+        if (Build.VERSION.SDK_INT >= 30) {
+            View decor = getWindow().peekDecorView();
+            if (decor != null) decor.requestApplyInsets();
         }
     }
 
