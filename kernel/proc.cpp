@@ -139,6 +139,7 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
+  std::atomic<int64_t> recent_kill_ns;     // steady_clock ns of last guest kill(SIGKILL)
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -1027,6 +1028,11 @@ bool is_protected_daemon(const char* path) {
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
       "idroid-dns",           "idroid-locationd",    "cameracaptured",
+      // iOS/iPadOS wallpaper, compositor, Metal shader, media, pasteboard, and network daemons.
+      "PosterBoard",          "CARenderServer",      "MTLCompilerService", "IOMFB_bics_daemon",
+      "mediaserverd",         "mediaremoted",        "pasteboardd",      "nsurlsessiond",
+      "symptomsd",            "chronod",             "assertiond",       "frontboardd",
+      "pointeruid",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -1044,6 +1050,13 @@ bool is_webkit_helper(std::string_view gp) {
   return gp.find("com.apple.WebKit.WebContent") != std::string_view::npos ||
          gp.find("com.apple.WebKit.Networking") != std::string_view::npos ||
          gp.find("com.apple.WebKit.GPU") != std::string_view::npos;
+}
+
+bool is_wallpaper_extension(std::string_view gp) {
+  return gp.find("Poster") != std::string_view::npos ||
+         gp.find("poster") != std::string_view::npos ||
+         gp.find("Wallpaper") != std::string_view::npos ||
+         gp.find("wallpaper") != std::string_view::npos;
 }
 
 void shed_under_pressure() {
@@ -1072,8 +1085,10 @@ void shed_under_pressure() {
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
   g->mem_level = static_cast<int32_t>(pct);
-  if (pct >= 12) return;
-  const bool severe = pct < 6;
+  // Require both low percentage and genuinely tight free RAM before shedding so 12-16 GB
+  // Android hosts do not SIGKILL extensions with 1.5-2.0 GB still available.
+  if (pct >= 12 || avail_kb >= 768 * 1024L) return;
+  const bool severe = pct < 6 && avail_kb < 448 * 1024L;
 
   struct Victim {
     int32_t pid;
@@ -1090,7 +1105,9 @@ void shed_under_pressure() {
       const std::string_view gp(p.path);
       int tier;
       if (gp.find(".appex/") != std::string_view::npos) {
-        if (is_webkit_helper(gp)) {
+        if (is_wallpaper_extension(gp)) {
+          continue;  // PosterBoard wallpaper extensions render the live Lock/Home Screen backdrop
+        } else if (is_webkit_helper(gp)) {
           if (!severe) continue;
           tier = 1;  // active WebKit helper: only shed under severe memory pressure
         } else {
@@ -2355,20 +2372,37 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) {
-    // Its parent looks for dead children when the process events change: tell it once
-    // the process is gone (a moment; not waited for longer).
-    for (int i = 0; i < 50; ++i) {
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    g->recent_kill_ns.store(now_ns, std::memory_order_release);
+    // Wait up to 1.5 s for large multi-hundred-MB app address spaces (e.g. Instagram) to finish
+    // kernel exit teardown into 'Z'/'X' before returning to runningboardd/SpringBoard, and
+    // destroy the victim's Mach task ports immediately so FrontBoard/BackBoard see dead-name
+    // notifications before launching a replacement scene on rapid reopen.
+    bool dead = false;
+    for (int i = 0; i < 750; ++i) {
       char path[40], buf[128];
       snprintf(path, sizeof path, "/proc/%d/stat", hpid);
       int fd = open(path, O_RDONLY | O_CLOEXEC);
-      if (fd < 0) break;
+      if (fd < 0) { dead = true; break; }
       ssize_t n = read(fd, buf, sizeof buf - 1);
       close(fd);
-      if (n <= 0) break;
+      if (n <= 0) { dead = true; break; }
       buf[n] = 0;
       const char* paren = strrchr(buf, ')');
-      if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
+      if (paren && (paren[2] == 'Z' || paren[2] == 'X')) { dead = true; break; }
       usleep(2000);
+    }
+    if (dead && gpid != self().pid) {
+      int victim_task = -1;
+      {
+        shm::Hold h(g->lock);
+        if (Proc* vp = by_pid(gpid); vp && vp->host_pid == hpid) {
+          victim_task = take_task(*vp);
+        }
+      }
+      if (victim_task >= 0) ipc::task_destroy(victim_task, gpid);
     }
     shm::wake_all(&g->events);
   }
@@ -2391,6 +2425,16 @@ bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out) {
   *out = p->image;
   out->host_pid = p->host_pid;  // a fork's child holds the descriptor its parent did
   return true;
+}
+
+bool has_recent_kill() {
+  if (!g) return false;
+  const int64_t at = g->recent_kill_ns.load(std::memory_order_acquire);
+  if (at <= 0) return false;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  return now >= at && (now - at) < 2000000000LL;
 }
 
 bool is_image_fd(int fd) { return fd >= 0 && fd == g_image_fd; }

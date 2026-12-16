@@ -49,4 +49,8 @@ void note_springboard_exec();
 // reported by IOKit. Empty or null keeps the registry's default.
 void set_serial(const char* serial);
 
+// Dynamically attach or detach the external USB keyboard HID service (0x01/0x06) at runtime,
+// firing live IOKit matching (attach) or kIOMessageServiceIsTerminated (detach) notifications.
+void set_hardware_keyboard(bool attached);
+
 }  // namespace idroid::iokit

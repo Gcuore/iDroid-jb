@@ -359,6 +359,16 @@ public final class SettingsActivity extends Activity {
                             prefs.edit().putBoolean(PanelView.PAD_ZOOM, checked).apply();
                             button.post(this::render);
                         });
+                if (Build.VERSION.SDK_INT >= 30) {
+                    boolean borderOn = MainActivity.isScreenBorderEnabled(this);
+                    ui.switchRow(g, getString(R.string.settings_screen_border),
+                            getString(borderOn ? R.string.settings_screen_border_on : R.string.settings_screen_border_off),
+                            borderOn,
+                            (button, checked) -> {
+                                prefs.edit().putBoolean(MainActivity.SCREEN_BORDER, checked).apply();
+                                button.post(this::render);
+                            });
+                }
             }
             {
                 android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);

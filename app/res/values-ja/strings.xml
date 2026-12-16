@@ -219,6 +219,9 @@
     <string name="settings_pad_zoom">iPad 画面拡大ボタン</string>
     <string name="settings_pad_zoom_on">左下に拡大切替ボタンを表示します（ピンチ操作はデフォルトで iPadOS 側へ届きます）</string>
     <string name="settings_pad_zoom_off">ボタンを非表示にし、画面拡大機能を完全にオフにします</string>
+    <string name="settings_screen_border">画面のボーダー</string>
+    <string name="settings_screen_border_on">オン（Android のシステムバーやジェスチャと重ならないよう上下に細い余白を確保します）</string>
+    <string name="settings_screen_border_off">オフ（上下の余白をなくし、画面いっぱいに表示します）</string>
     <string name="settings_pointer_capture">マウスポインタをキャプチャ</string>
     <string name="settings_pointer_capture_on">物理マウス操作時にポインタを捕捉し、画面端の張り付きやジェスチャ競合を防ぎます（指タッチまたは Esc 長押しで解除）</string>
     <string name="settings_pointer_capture_off">無効（Android 標準のポインタイベントを使用）</string>

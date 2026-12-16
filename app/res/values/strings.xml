@@ -226,6 +226,9 @@
     <string name="settings_pad_zoom">iPad screen zoom button</string>
     <string name="settings_pad_zoom_on">Shown in the bottom-left corner; tap it to zoom the iPad panel</string>
     <string name="settings_pad_zoom_off">Hidden; two-finger pinch gestures always go directly to iPadOS</string>
+    <string name="settings_screen_border">Screen border</string>
+    <string name="settings_screen_border_on">Enabled; keeps a slim top and bottom safe margin clear of Android system gestures</string>
+    <string name="settings_screen_border_off">Disabled; expands the iPad display edge-to-edge vertically</string>
     <string name="settings_pointer_capture">Mouse pointer capture</string>
     <string name="settings_pointer_capture_on">Captures physical mice inside iOS/iPadOS to prevent edge clamping (release with finger touch or long-press Esc)</string>
     <string name="settings_pointer_capture_off">Disabled; uses Android’s standard pointer events</string>

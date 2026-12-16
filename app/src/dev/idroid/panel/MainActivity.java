@@ -91,6 +91,22 @@ public final class MainActivity extends Activity {
     private boolean watch;
     private boolean mac;
     private android.widget.FrameLayout macRoot;
+    private android.widget.FrameLayout padSafeAreaRoot;
+    private android.hardware.input.InputManager inputManager;
+    private boolean lastHwKeyboardAttached;
+    private boolean lastHwKeyboardInitialized;
+    private final android.hardware.input.InputManager.InputDeviceListener inputDeviceListener =
+            new android.hardware.input.InputManager.InputDeviceListener() {
+                @Override public void onInputDeviceAdded(int deviceId) {
+                    syncHardwareKeyboard(getResources().getConfiguration());
+                }
+                @Override public void onInputDeviceRemoved(int deviceId) {
+                    syncHardwareKeyboard(getResources().getConfiguration());
+                }
+                @Override public void onInputDeviceChanged(int deviceId) {
+                    syncHardwareKeyboard(getResources().getConfiguration());
+                }
+            };
     private int lastDensityDpi;
     private MacControls macControls;
     private MacExternalDisplay macExternal;
@@ -507,6 +523,23 @@ public final class MainActivity extends Activity {
     }
 
     static final String NAV_BAR = "navigation-bar";
+    static final String SCREEN_BORDER = "screen-border";
+
+    static boolean isScreenBorderEnabled(android.content.Context c) {
+        return c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(SCREEN_BORDER, true);
+    }
+
+    private void syncHardwareKeyboard(Configuration cfg) {
+        if (watch || mac || link == null) return;
+        boolean attached = Kernel.hasActiveHardwareKeyboard(cfg);
+        if (lastHwKeyboardInitialized && lastHwKeyboardAttached && !attached) {
+            returnKey.cancel();
+            iosKeyboard.releaseAll();
+        }
+        lastHwKeyboardInitialized = true;
+        lastHwKeyboardAttached = attached;
+        link.hardwareKeyboard(attached);
+    }
 
     /**
      * Whether Android's navigation bar stays shown (a phone's setting, off by default): with
@@ -526,6 +559,7 @@ public final class MainActivity extends Activity {
     @android.annotation.TargetApi(30)
     private View withPadSafeArea(View padContent) {
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        padSafeAreaRoot = root;
         root.setBackgroundColor(0xff000000);
         root.addView(padContent, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
@@ -538,7 +572,9 @@ public final class MainActivity extends Activity {
             android.graphics.Insets mand = insets.getInsets(WindowInsets.Type.mandatorySystemGestures());
             android.graphics.Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
             SafeAreaInsets.Padding p = SafeAreaInsets.compute(
+                    isScreenBorderEnabled(this),
                     isInPictureInPictureMode(),
+                    getResources().getDisplayMetrics().density,
                     sys.left, sys.top, sys.right, sys.bottom,
                     mand.top, mand.bottom,
                     cut.left, cut.top, cut.right, cut.bottom);
@@ -773,6 +809,7 @@ public final class MainActivity extends Activity {
             if (mac && macRoot != null && macControls != null) rebuildMacControls();
         }
         if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
+        syncHardwareKeyboard(newConfig);
         if (panel != null && !mac && !watch) panel.syncRotation();
     }
 
@@ -792,6 +829,10 @@ public final class MainActivity extends Activity {
         if (!mac && !watch && panel != null) {
             panel.reloadPadZoomPref();
             panel.reloadPointerCapturePref();
+            syncHardwareKeyboard(getResources().getConfiguration());
+            if (padSafeAreaRoot != null && Build.VERSION.SDK_INT >= 30) {
+                padSafeAreaRoot.requestApplyInsets();
+            }
         }
         if (mac && macControls != null) {
             macControls.reloadPrefs();
@@ -881,6 +922,14 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         if (displayManager != null && !mac && !watch) displayManager.registerDisplayListener(displayListener, volumeHandler);
+        if (!mac && !watch) {
+            if (inputManager == null) {
+                inputManager = (android.hardware.input.InputManager) getSystemService(INPUT_SERVICE);
+            }
+            if (inputManager != null) {
+                inputManager.registerInputDeviceListener(inputDeviceListener, volumeHandler);
+            }
+        }
         if (orientationLock != null) orientationLock.start();
         if (panel != null && !mac && !watch) panel.syncRotation();
         final android.content.Context app = getApplicationContext();
@@ -889,6 +938,12 @@ public final class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        if (!mac && !watch) {
+            boolean kbAttached = Kernel.hasActiveHardwareKeyboard(getResources().getConfiguration());
+            lastHwKeyboardInitialized = true;
+            lastHwKeyboardAttached = kbAttached;
+            startLink.hardwareKeyboard(kbAttached);
+        }
         final AudioLink startSound = new AudioLink();
         sound = startSound;
         syncMacDisplay();
@@ -1139,6 +1194,7 @@ public final class MainActivity extends Activity {
         if (motionLink != null) { motionLink.release(); motionLink = null; }
         LocationLink.stop(this);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
+        if (inputManager != null) inputManager.unregisterInputDeviceListener(inputDeviceListener);
         if (orientationLock != null) orientationLock.stop();
         if (camera != null) camera.pause();
         if (haptics != null) { haptics.close(); haptics = null; }

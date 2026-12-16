@@ -58,6 +58,7 @@ bool poll_children() {
   ++g_child_scans;
   return false;
 }
+bool has_recent_kill() { return false; }
 }  // namespace proc
 
 namespace threads {

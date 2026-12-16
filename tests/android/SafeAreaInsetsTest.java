@@ -10,45 +10,58 @@ public final class SafeAreaInsetsTest {
     }
 
     public static void main(String[] args) {
-        // 1. OnePlus Pad 3 (3392x2400 landscape, immersive fullscreen):
-        // statusBars=[0,105,0,0], navigationBars=[0,0,0,42], mandatorySystemGestures=[0,105,0,42].
-        SafeAreaInsets.Padding pad3 = SafeAreaInsets.compute(
-                false,
+        final float pad3Density = 2.225f;
+
+        // 1. OnePlus Pad 3 (3392x2400 landscape, density=2.225) with Screen border ON:
+        // caps raw 105 px top / 42 px bottom to a slim 16dp (36 px) / 12dp (27 px) safe margin
+        // so the 4:3 iPad panel doesn't shrink horizontally by 196 px.
+        SafeAreaInsets.Padding pad3On = SafeAreaInsets.compute(
+                true, false, pad3Density,
                 0, 105, 0, 42,
                 105, 42,
                 0, 0, 0, 0);
-        checkEq(pad3.left, 0, "Pad 3 left");
-        checkEq(pad3.top, 105, "Pad 3 top safe area clears status bar & Quick Settings zone");
-        checkEq(pad3.right, 0, "Pad 3 right");
-        checkEq(pad3.bottom, 42, "Pad 3 bottom safe area clears gesture bar zone");
+        checkEq(pad3On.left, 0, "Pad 3 left");
+        checkEq(pad3On.top, 36, "Pad 3 top capped to 16dp (36 px)");
+        checkEq(pad3On.right, 0, "Pad 3 right");
+        checkEq(pad3On.bottom, 27, "Pad 3 bottom capped to 12dp (27 px)");
 
-        // 2. Even if visible systemBars report 0 in multi-window / immersive, mandatory top/bottom
-        // system gestures remain protected.
+        // 2. Screen border OFF in Settings: full edge-to-edge (0, 0, 0, 0).
+        SafeAreaInsets.Padding pad3Off = SafeAreaInsets.compute(
+                false, false, pad3Density,
+                0, 105, 0, 42,
+                105, 42,
+                72, 88, 0, 0);
+        checkEq(pad3Off.left, 0, "border OFF left 0");
+        checkEq(pad3Off.top, 0, "border OFF top 0");
+        checkEq(pad3Off.right, 0, "border OFF right 0");
+        checkEq(pad3Off.bottom, 0, "border OFF bottom 0");
+
+        // 3. Mandatory gestures preserved up to the slim 16dp/12dp cap even when systemBars report 0.
         SafeAreaInsets.Padding mandOnly = SafeAreaInsets.compute(
-                false,
+                true, false, 2.0f,
                 0, 0, 0, 0,
                 96, 48,
                 0, 0, 0, 0);
-        checkEq(mandOnly.top, 96, "mandatory top gesture preserved");
-        checkEq(mandOnly.bottom, 48, "mandatory bottom gesture preserved");
+        checkEq(mandOnly.top, 32, "mandatory top capped at 16dp * 2.0 = 32 px");
+        checkEq(mandOnly.bottom, 24, "mandatory bottom capped at 12dp * 2.0 = 24 px");
 
-        // 3. Display cutout on left edge + 3-button bottom navigation bar.
-        SafeAreaInsets.Padding cutoutAnd3Btn = SafeAreaInsets.compute(
-                false,
-                0, 80, 0, 126,
+        // 4. Physical camera cutout still cleared when border is ON.
+        SafeAreaInsets.Padding cutout = SafeAreaInsets.compute(
+                true, false, 2.0f,
+                64, 80, 0, 126,
                 80, 60,
                 72, 88, 0, 0);
-        checkEq(cutoutAnd3Btn.left, 72, "left camera cutout padded");
-        checkEq(cutoutAnd3Btn.top, 88, "top max(statusBar, cutout)");
-        checkEq(cutoutAnd3Btn.right, 0, "right clear");
-        checkEq(cutoutAnd3Btn.bottom, 126, "bottom 3-button nav bar padded");
+        checkEq(cutout.left, 72, "left camera cutout padded");
+        checkEq(cutout.top, 88, "top physical camera cutout cleared");
+        checkEq(cutout.right, 0, "right clear");
+        checkEq(cutout.bottom, 24, "bottom capped to 12dp");
 
-        // 4. Picture-in-Picture mode disables outer safe-area padding.
+        // 5. Picture-in-Picture mode disables outer safe-area padding regardless of setting.
         SafeAreaInsets.Padding pip = SafeAreaInsets.compute(
-                true,
+                true, true, pad3Density,
                 0, 105, 0, 42,
                 105, 42,
-                72, 0, 0, 0);
+                72, 88, 0, 0);
         checkEq(pip.left, 0, "PiP left 0");
         checkEq(pip.top, 0, "PiP top 0");
         checkEq(pip.right, 0, "PiP right 0");

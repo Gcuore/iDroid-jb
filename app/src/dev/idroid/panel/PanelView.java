@@ -247,6 +247,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean capturedPadScrollActive;
     private boolean capturedPadScrollBegan;
     private float capturedPadScrollX, capturedPadScrollY;
+    private static final int PINCH_SYNTHETIC_0 = -3;
+    private static final int PINCH_SYNTHETIC_1 = -4;
+    private int pinchFinger0 = -1, pinchFinger1 = -1;
+    private float pinchCenterU = 0.5f, pinchCenterV = 0.5f;
+    private boolean pinchZoomOutStart;
+    private final float[] pinchPairScratch = new float[4];
+
     private final TouchpadGestures touchpadGestures = new TouchpadGestures();
     private final TouchpadGestures.Sink gestureSink = new TouchpadGestures.Sink() {
         @Override
@@ -255,8 +262,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
 
         @Override
-        public void onPinch(long nanos, int phase, float scaleDelta) {
-            if (link != null) link.pinch(nanos, phase, scaleDelta);
+        public void onPinch(long nanos, int phase, float scaleDelta, float cumulativeScale) {
+            if (link == null) return;
+            if (mac) {
+                link.pinch(nanos, phase, scaleDelta);
+            } else {
+                handleIosTrackpadPinch(nanos, phase, cumulativeScale);
+            }
         }
     };
     private long padTapDownMs;
@@ -948,6 +960,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     void cancelTouches() {
         long now = SystemClock.uptimeMillis() * 1000000L;
+        touchpadGestures.cancelActive(now, gestureSink);
+        pinchFinger0 = pinchFinger1 = -1;
         cancelContacts(now);
         if (link == null) return;
         mouseHasLast = false;
@@ -1889,7 +1903,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return true;
     }
 
-    private void sendBackTouch(int finger, int phase, float u, float v) {
+    private void sendScreenTouch(long nanos, int finger, int phase, float u, float v) {
         int q;
         synchronized (lock) { q = quarterTurns; }
         float px, py;
@@ -1899,7 +1913,98 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             case 3:  px = v;      py = 1f - u; break;
             default: px = u;      py = v;      break;
         }
-        link.touch(0, finger, phase, px, py, false);
+        fingerX[finger] = px;
+        fingerY[finger] = py;
+        link.touch(nanos, finger, phase, px, py, false);
+    }
+
+    private void sendBackTouch(int finger, int phase, float u, float v) {
+        sendScreenTouch(0, finger, phase, u, v);
+    }
+
+    private int reserveHighFinger(int syntheticId) {
+        for (int f = MAX_FINGERS - 1; f >= 0; --f) {
+            if (pointerOfFinger[f] == syntheticId) return f;
+        }
+        for (int f = MAX_FINGERS - 1; f >= 0; --f) {
+            if (pointerOfFinger[f] < 0) {
+                pointerOfFinger[f] = syntheticId;
+                return f;
+            }
+        }
+        return -1;
+    }
+
+    private void releaseIosTrackpadPinch(long nanos, boolean canceled) {
+        int f0 = pinchFinger0, f1 = pinchFinger1;
+        pinchFinger0 = pinchFinger1 = -1;
+        int endPhase = canceled ? PanelLink.CANCEL : PanelLink.UP;
+        if (f0 >= 0 && pointerOfFinger[f0] == PINCH_SYNTHETIC_0) {
+            if (link != null) link.touch(nanos, f0, endPhase, fingerX[f0], fingerY[f0], false);
+            pointerOfFinger[f0] = -1;
+        }
+        if (f1 >= 0 && pointerOfFinger[f1] == PINCH_SYNTHETIC_1) {
+            if (link != null) link.touch(nanos, f1, endPhase, fingerX[f1], fingerY[f1], false);
+            pointerOfFinger[f1] = -1;
+        }
+    }
+
+    /**
+     * Synthesizes a 2-finger direct digitizer pinch centered at the live iPadOS pointer cursor.
+     * UIKitCore's __UIGestureRecognizerShouldEnableTransformEventTouchCompatibility gates
+     * UITransformEvent (IOHIDEventTypeScale) to Mapbox ("MGL"/"MBX") views only, so GoodNotes
+     * and standard UIPinchGestureRecognizer / UIScrollView views require 2 direct finger touches.
+     */
+    private void handleIosTrackpadPinch(long nanos, int phase, float cumulativeScale) {
+        if (!showsIos()) {
+            releaseIosTrackpadPinch(nanos, true);
+            return;
+        }
+        float sw, sh;
+        synchronized (lock) {
+            sw = screen.width() > 0f ? screen.width() : getWidth();
+            sh = screen.height() > 0f ? screen.height() : getHeight();
+        }
+        if (phase == TouchpadGestures.PHASE_BEGAN) {
+            releaseIosTrackpadPinch(nanos, true);
+            int f0 = reserveHighFinger(PINCH_SYNTHETIC_0);
+            int f1 = reserveHighFinger(PINCH_SYNTHETIC_1);
+            if (f0 < 0 || f1 < 0) {
+                if (f0 >= 0) pointerOfFinger[f0] = -1;
+                if (f1 >= 0) pointerOfFinger[f1] = -1;
+                return;
+            }
+            pinchFinger0 = f0;
+            pinchFinger1 = f1;
+            pinchCenterU = mouseHasLast ? mouseLastX : 0.5f;
+            pinchCenterV = mouseHasLast ? mouseLastY : 0.5f;
+            pinchZoomOutStart = cumulativeScale < 1.0f;
+            endFling();
+            if (stylusHovering && stylusPointerId < 0) {
+                stylusHovering = false;
+                link.stylus(nanos, PanelLink.STYLUS_HOVER_EXIT, 0, stylusHoverX, stylusHoverY, 0f, 0f, 0f);
+            }
+            TouchpadGestures.computePinchFingerPair(
+                    pinchCenterU, pinchCenterV, sw, sh, 1.0f, pinchZoomOutStart, pinchPairScratch);
+            sendScreenTouch(nanos, f0, PanelLink.DOWN, pinchPairScratch[0], pinchPairScratch[1]);
+            sendScreenTouch(nanos, f1, PanelLink.DOWN, pinchPairScratch[2], pinchPairScratch[3]);
+            return;
+        }
+        if (phase == TouchpadGestures.PHASE_CHANGED) {
+            if (pinchFinger0 < 0 || pinchFinger1 < 0
+                    || pointerOfFinger[pinchFinger0] != PINCH_SYNTHETIC_0
+                    || pointerOfFinger[pinchFinger1] != PINCH_SYNTHETIC_1) {
+                return;
+            }
+            TouchpadGestures.computePinchFingerPair(
+                    pinchCenterU, pinchCenterV, sw, sh, cumulativeScale, pinchZoomOutStart, pinchPairScratch);
+            sendScreenTouch(nanos, pinchFinger0, PanelLink.MOVE_BATCH, pinchPairScratch[0], pinchPairScratch[1]);
+            sendScreenTouch(nanos, pinchFinger1, PanelLink.MOVE, pinchPairScratch[2], pinchPairScratch[3]);
+            return;
+        }
+        if (phase == TouchpadGestures.PHASE_ENDED || phase == TouchpadGestures.PHASE_CANCELLED) {
+            releaseIosTrackpadPinch(nanos, phase == TouchpadGestures.PHASE_CANCELLED);
+        }
     }
 
     /** The finger moved: as far from the panel's left edge as it is from the edge it came in at. */
@@ -2271,7 +2376,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         if (action == MotionEvent.ACTION_HOVER_EXIT) {
-            mouseHasLast = false;
+            // Preserve mouseHasLast / (mouseLastX, mouseLastY): Android emits ACTION_HOVER_EXIT
+            // immediately before every TouchpadInputMapper 2-finger swipe or pinch stream, and
+            // clearing mouseHasLast caused wakePointerAt() to teleport the cursor to fake-finger
+            // gesture coordinates on continuous scrolls and pinches.
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
@@ -2312,7 +2420,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
                     touchpadGestures.onSwipeEnd(timeOf(e), action == MotionEvent.ACTION_CANCEL, gestureSink);
-                    mouseHasLast = false;
                     return true;
                 default:
                     return true;
@@ -2361,7 +2468,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
                     touchpadGestures.onPinchEnd(timeOf(e), action == MotionEvent.ACTION_CANCEL, gestureSink);
-                    mouseHasLast = false;
                     return true;
                 default:
                     return true;
@@ -2381,7 +2487,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
         if (action == MotionEvent.ACTION_CANCEL) {
             touchpadGestures.cancelActive(timeOf(e), gestureSink);
-            mouseHasLast = false;
             if (mouseButtons != 0) {
                 mouseButtons = 0;
                 link.pointer(timeOf(e), 0, 0, 0f, 0f);
@@ -2398,9 +2503,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             buttons &= ~actionButtonMask(e.getActionButton());
         }
         if (TouchpadGestures.shouldSynthesizePrimaryButton(
-                action, classification, e.getPointerCount(), buttons)) {
+                action, classification, e.getPointerCount(), buttons, isTouchpadDevice)) {
             buttons = 1;
         }
+        if (isTouchpadDevice && buttons == 0 && mouseButtons == 0
+                && classification == TouchpadGestures.CLASSIFICATION_NONE) {
+            if (action == MotionEvent.ACTION_DOWN) {
+                // Record potential 2-finger swipe anchor without moving the guest cursor or
+                // synthesizing a click if TouchpadInputMapper promotes the next MOVE to a swipe.
+                touchpadGestures.onPendingSwipeOrigin(x, y);
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP) {
+                touchpadGestures.clearPendingSwipeOrigin();
+                return true;
+            }
+        }
+        touchpadGestures.clearPendingSwipeOrigin();
         // Map uncaptured pointer/touchpad coordinates (both macOS and iOS/iPadOS) directly to
         // normalized [0, 1] absolute coordinates inside the guest display rect. Sending relative
         // deltas from Android's clamped cursor position caused the hidden Android pointer to hit

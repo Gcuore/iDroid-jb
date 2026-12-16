@@ -95,6 +95,8 @@ bool is_protected_daemon(const char* path);
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
+// True within 2 seconds of a guest SIGKILL so parents reap dead children at 20 ms latency.
+bool has_recent_kill();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;

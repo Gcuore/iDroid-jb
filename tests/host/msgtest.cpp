@@ -518,6 +518,84 @@ int main() {
     ipc::mk_timer_destroy(t2);
   }
 
+  // io_match_create + io_match_notify: non-complex 96-byte (24 + 72) msgh_id=53 message
+  // delivered only after the MIG registration reply transfers the kIoIterator send right.
+  {
+    uint32_t wake = ipc::port_allocate(1 /*RECEIVE*/);
+    uint32_t reg_reply = ipc::port_allocate(1 /*RECEIVE*/);
+    check(wake != 0 && reg_reply != 0, "allocate wake & reg_reply ports for io_match");
+    check(ipc::port_insert_right(reg_reply, reg_reply, 21 /*MAKE_SEND_ONCE*/) == 0,
+          "make send-once on reg_reply");
+
+    uint64_t key = ipc::io_match_create(wake, 0x77);
+    check(key != 0, "io_match_create succeeds");
+
+    struct {
+      uint32_t size;
+      uint32_t type;
+      uint64_t refs[8];
+    } hdr{};
+    hdr.size = 0;
+    hdr.type = 101;
+    hdr.refs[0] = 0x1122334455667788ull;
+    hdr.refs[1] = 0x99aabbccddeeff00ull;
+
+    check(ipc::io_match_notify(key, 53, &hdr, sizeof hdr), "io_match_notify pending before reply");
+    uint32_t peek_sz = 0;
+    check(!ipc::peek(wake, &peek_sz), "io_match callback held until registration reply copied out");
+
+    uint8_t reply_msg[24 + 4 + 16 + 8] = {};
+    uint32_t rbits = 0x80000000u | 18u /*MOVE_SEND_ONCE*/;
+    uint32_t rsize = sizeof reply_msg;
+    uint32_t rid = 2984;
+    uint32_t ndesc = 1;
+    memcpy(reply_msg, &rbits, 4);
+    memcpy(reply_msg + 4, &rsize, 4);
+    memcpy(reply_msg + 8, &reg_reply, 4);
+    memcpy(reply_msg + 20, &rid, 4);
+    memcpy(reply_msg + 24, &ndesc, 4);
+    reply_msg[28 + 10] = 17;  // MOVE_SEND
+    reply_msg[28 + 11] = 0;   // port descriptor
+    check(ipc::kernel_send(reg_reply, 18 /*MOVE_SEND_ONCE*/, reply_msg, sizeof reply_msg, key) == 0,
+          "kernel_send registration reply with io_match notifier");
+
+    uint8_t rbuf[128] = {};
+    uint32_t out_sz = 0;
+    check(ipc::receive_into(reg_reply, 2, reinterpret_cast<uint64_t>(rbuf), sizeof rbuf, &out_sz) == 0,
+          "receive registration reply");
+    uint32_t iter_name = 0;
+    memcpy(&iter_name, rbuf + 28, 4);
+    uint64_t iter_data = 0;
+    check(iter_name != 0 && ipc::kobject_of(iter_name, &iter_data) == mig::Kobj::kIoIterator &&
+              iter_data == 0x77,
+          "copied-out notifier is kIoIterator with iter_data 0x77");
+
+    check(ipc::peek(wake, &peek_sz) && peek_sz == 24 + sizeof hdr,
+          "io_match callback activated onto wake port (96 bytes)");
+    uint8_t nbuf[160] = {};
+    check(ipc::receive_into(wake, 2, reinterpret_cast<uint64_t>(nbuf), sizeof nbuf, &out_sz) == 0,
+          "receive io_match callback");
+    uint32_t nbits = 0, nsz = 0, nremote = 0, nid = 0, ntype = 0;
+    uint64_t nref0 = 0;
+    memcpy(&nbits, nbuf, 4);
+    memcpy(&nsz, nbuf + 4, 4);
+    memcpy(&nremote, nbuf + 8, 4);
+    memcpy(&nid, nbuf + 20, 4);
+    memcpy(&ntype, nbuf + 28, 4);
+    memcpy(&nref0, nbuf + 32, 8);
+    check((nbits & 0x80000000u) == 0 && nsz == 96 && nremote == iter_name && nid == 53 &&
+              ntype == 101 && nref0 == 0x1122334455667788ull,
+          "io_match callback wire header matches _IODispatchCalloutFromCFMessage ABI");
+
+    // Release both send rights (from reply + from callback header) and verify io_match_notify stops.
+    ipc::port_deallocate(iter_name);
+    ipc::port_deallocate(iter_name);
+    check(!ipc::io_match_notify(key, 53, &hdr, sizeof hdr),
+          "io_match_notify returns false after iterator port released");
+    ipc::port_destruct(wake, 0, 0);
+    ipc::port_destruct(reg_reply, 0, 0);
+  }
+
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
     return 1;

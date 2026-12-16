@@ -204,6 +204,16 @@ bool knows(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
 
+struct RecordedNotify {
+  bool match;
+  uint64_t key;
+  uint32_t msg_id;
+  std::vector<uint8_t> body;
+};
+static std::vector<RecordedNotify> g_recorded_notifies;
+static uint64_t g_next_notifier_key = 0x50000;
+static std::vector<std::pair<uint64_t, uint64_t>> g_match_iter_by_key;
+
 namespace ipc {
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x4000) {
@@ -215,6 +225,26 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
 uint32_t kobject_port(mig::Kobj, uint64_t data) { return 0x4000 + static_cast<uint32_t>(data); }
 uint32_t io_object_port(uint32_t node) { return 0x4000 + node; }
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
+uint64_t io_interest_create(uint32_t wake_port, uint64_t) {
+  return wake_port ? ++g_next_notifier_key : 0;
+}
+void io_interest_cancel(uint64_t) {}
+bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
+  const auto* b = static_cast<const uint8_t*>(body);
+  g_recorded_notifies.push_back({false, key, msg_id, std::vector<uint8_t>(b, b + size)});
+  return true;
+}
+uint64_t io_match_create(uint32_t wake_port, uint64_t iter_data) {
+  if (!wake_port) return 0;
+  const uint64_t k = ++g_next_notifier_key;
+  g_match_iter_by_key.emplace_back(k, iter_data);
+  return k;
+}
+bool io_match_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
+  const auto* b = static_cast<const uint8_t*>(body);
+  g_recorded_notifies.push_back({true, key, msg_id, std::vector<uint8_t>(b, b + size)});
+  return true;
+}
 }  // namespace ipc
 
 }  // namespace idroid
@@ -1067,6 +1097,128 @@ int main() {
   iokit::set_serial("");
   checkStr("restored default IOPlatformSerialNumber",
            propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0D27</string>");
+
+  // Dynamic hardware keyboard hotplug (detached -> attach -> detach -> reattach with new entry ID).
+  {
+    std::string matchKbXml;
+    putCStr(matchKbXml,
+            "<dict><key>IOProviderClass</key><string>IOHIDEventService</string>"
+            "<key>PrimaryUsagePage</key><integer>1</integer>"
+            "<key>PrimaryUsage</key><integer>6</integer></dict>");
+    const uint64_t initIter = ask_port(2804, mig::Kobj::kIoMain, 0, matchKbXml);
+    expect("keyboard hidden at boot when --hw-keyboard off",
+           ask_port(2802, mig::Kobj::kIoIterator, initIter) == ~0ull ? 1 : 0, 1);
+
+    std::string notifReq;
+    putCStr(notifReq, "IOServiceFirstMatch");
+    putCStr(notifReq,
+            "<dict><key>IOProviderClass</key><string>IOHIDEventService</string>"
+            "<key>PrimaryUsagePage</key><integer>1</integer>"
+            "<key>PrimaryUsage</key><integer>6</integer></dict>");
+    put32(notifReq, 2);  // refCnt = 2
+    put64(notifReq, 0xCAFEBABE11223344ull);
+    put64(notifReq, 0x5566778899AABBCCull);
+
+    mig::Request mrq{};
+    mrq.id = 2868;
+    mrq.nports = 1;
+    mrq.ports[0] = 0x222;
+    mrq.data = reinterpret_cast<const uint8_t*>(notifReq.data());
+    mrq.data_size = static_cast<uint32_t>(notifReq.size());
+    mig::ReplySpec mout;
+    expect("register keyboard IOServiceFirstMatch (2868)",
+           (iokit::serve(mig::Kobj::kIoMain, mrq, mout) && mout.ret == 0 && mout.reply_notifier != 0) ? 1 : 0,
+           1);
+    uint64_t matchIterId = ~0ull;
+    for (const auto& kv : g_match_iter_by_key)
+      if (kv.first == mout.reply_notifier) matchIterId = kv.second;
+    expect("initial matching iterator empty while detached",
+           (matchIterId != ~0ull && ask_port(2802, mig::Kobj::kIoIterator, matchIterId) == ~0ull) ? 1 : 0, 1);
+
+    g_recorded_notifies.clear();
+    hostlink::Input kbOn{};
+    kbOn.kind = hostlink::Input::kHardwareKeyboard;
+    kbOn.a = 1;
+    hostlink::deliver_input(kbOn);
+
+    expect("attach fires 1 matching notification (msgh_id=53, 72-byte body)",
+           (g_recorded_notifies.size() == 1 && g_recorded_notifies[0].match &&
+            g_recorded_notifies[0].key == mout.reply_notifier &&
+            g_recorded_notifies[0].msg_id == 53 &&
+            g_recorded_notifies[0].body.size() == 72) ? 1 : 0,
+           1);
+    uint32_t ntype = 0;
+    uint64_t nref0 = 0;
+    if (!g_recorded_notifies.empty() && g_recorded_notifies[0].body.size() >= 16) {
+      memcpy(&ntype, g_recorded_notifies[0].body.data() + 4, 4);
+      memcpy(&nref0, g_recorded_notifies[0].body.data() + 8, 8);
+    }
+    expect("matching notification type=101 (kIOServiceMatchedNotificationType)", static_cast<int32_t>(ntype), 101);
+    expect("matching notification preserves asyncRef[0]", nref0 == 0xCAFEBABE11223344ull ? 1 : 0, 1);
+
+    const uint64_t kbNode = ask_port(2802, mig::Kobj::kIoIterator, matchIterId);
+    expect("matching iterator yields keyboard node after attach", kbNode != ~0ull ? 1 : 0, 1);
+    std::string idPl1;
+    expect("read keyboard IORegistryEntryID #1", ask(2871, static_cast<uint32_t>(kbNode), "", &idPl1), 0);
+    uint64_t entryId1 = 0;
+    if (idPl1.size() >= 8) memcpy(&entryId1, idPl1.data(), 8);
+
+    std::string kbInterest;
+    putCStr(kbInterest, "IOGeneralInterest");
+    put32(kbInterest, 1);
+    put64(kbInterest, 0xDEADBEEF42424242ull);
+    mig::Request irq{};
+    irq.id = 2869;
+    irq.kobj_data = kbNode;
+    irq.nports = 1;
+    irq.ports[0] = 0x333;
+    irq.data = reinterpret_cast<const uint8_t*>(kbInterest.data());
+    irq.data_size = static_cast<uint32_t>(kbInterest.size());
+    mig::ReplySpec iout;
+    expect("register keyboard IOGeneralInterest (2869)",
+           (iokit::serve(mig::Kobj::kIoObject, irq, iout) && iout.ret == 0 && iout.reply_notifier != 0) ? 1 : 0,
+           1);
+
+    g_recorded_notifies.clear();
+    hostlink::Input kbOff{};
+    kbOff.kind = hostlink::Input::kHardwareKeyboard;
+    kbOff.a = 0;
+    hostlink::deliver_input(kbOff);
+
+    expect("detach fires kIOMessageServiceIsTerminated (msgh_id=53, 88-byte body)",
+           (g_recorded_notifies.size() == 1 && !g_recorded_notifies[0].match &&
+            g_recorded_notifies[0].key == iout.reply_notifier &&
+            g_recorded_notifies[0].msg_id == 53 &&
+            g_recorded_notifies[0].body.size() == 88) ? 1 : 0,
+           1);
+    uint32_t itype = 0, imsg = 0;
+    if (!g_recorded_notifies.empty() && g_recorded_notifies[0].body.size() >= 80) {
+      memcpy(&itype, g_recorded_notifies[0].body.data() + 4, 4);
+      memcpy(&imsg, g_recorded_notifies[0].body.data() + 72, 4);
+    }
+    expect("termination type=160 (kIOServiceMessageNotificationType)", static_cast<int32_t>(itype), 160);
+    expect("termination msg=0xe0000010 (kIOMessageServiceIsTerminated)",
+           imsg == 0xe0000010u ? 1 : 0, 1);
+
+    const uint64_t detIter = ask_port(2804, mig::Kobj::kIoMain, 0, matchKbXml);
+    expect("keyboard invisible after detach",
+           ask_port(2802, mig::Kobj::kIoIterator, detIter) == ~0ull ? 1 : 0, 1);
+    auto openDet = hid_request(2862, mig::Kobj::kIoObject, kbNode, 0x65737563);
+    expect("IOServiceOpen rejected while detached", openDet.ret, static_cast<int32_t>(0xe00002d9));
+
+    g_recorded_notifies.clear();
+    iokit::set_hardware_keyboard(true);
+    expect("reattach fires matching notification again",
+           (g_recorded_notifies.size() == 1 && g_recorded_notifies[0].match) ? 1 : 0, 1);
+    expect("reattach appends keyboard node to iterator",
+           ask_port(2802, mig::Kobj::kIoIterator, matchIterId) == kbNode ? 1 : 0, 1);
+    std::string idPl2;
+    expect("read keyboard IORegistryEntryID #2", ask(2871, static_cast<uint32_t>(kbNode), "", &idPl2), 0);
+    uint64_t entryId2 = 0;
+    if (idPl2.size() >= 8) memcpy(&entryId2, idPl2.data(), 8);
+    expect("reattach assigns fresh IORegistryEntryID", (entryId2 > entryId1) ? 1 : 0, 1);
+    iokit::set_hardware_keyboard(false);
+  }
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

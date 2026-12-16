@@ -802,7 +802,8 @@ void* proc_main(void*) {
       for (int i = 0; i < g_knote_end; ++i)
         if (g_knotes[i].used && g_knotes[i].kev.filter == EVFILT_PROC) proc_check(i);
     }
-    shm::wait(w, seq, children ? 1000000000ll : -1);
+    const int64_t wait_ns = !children ? -1 : (proc::has_recent_kill() ? 20000000ll : 1000000000ll);
+    shm::wait(w, seq, wait_ns);
   }
   return nullptr;
 }

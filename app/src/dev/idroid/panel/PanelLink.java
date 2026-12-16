@@ -33,6 +33,7 @@ final class PanelLink {
     private static final int CURSOR_POS = 0x50434449;     // 'IDCP'
     private static final int STYLUS_ATTR = 0x41504449;    // 'IDPA'
     private static final int STYLUS = 0x4E504449;         // 'IDPN'
+    private static final int HW_KEYBOARD = 0x424B4449;    // 'IDKB'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, MOVE_BATCH = 4;
     static final int PHASE_NONE = 0, PHASE_BEGAN = 1, PHASE_CHANGED = 2,
@@ -78,6 +79,8 @@ final class PanelLink {
     private boolean firstTouch;
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
+    private volatile boolean hwKeyboard;     // whether an external hardware keyboard is attached
+    private volatile boolean hwKeyboardSet;
     private Thread reader, writer;
 
     PanelLink(Listener listener, android.content.Context context) {
@@ -238,6 +241,18 @@ final class PanelLink {
         send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
     }
 
+    /** Dynamically attaches or detaches the guest's external USB keyboard HID service. */
+    void hardwareKeyboard(boolean attached) {
+        if (hwKeyboardSet && hwKeyboard == attached) return;
+        hwKeyboard = attached;
+        hwKeyboardSet = true;
+        sendHardwareKeyboard();
+    }
+
+    private void sendHardwareKeyboard() {
+        send(packet(HW_KEYBOARD).putInt(hwKeyboard ? 1 : 0).putInt(0).putInt(0).putInt(0));
+    }
+
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
     void wheel(float turn) {
         wheel(turn, 0f);
@@ -325,6 +340,7 @@ final class PanelLink {
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 send(packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0));
                 sendRinger();
+                if (hwKeyboardSet) sendHardwareKeyboard();
                 sensors.seedHostOrientation();
                 listener.onConnection(this, true);
                 notified = true;

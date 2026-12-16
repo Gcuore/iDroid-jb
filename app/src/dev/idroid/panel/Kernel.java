@@ -200,7 +200,7 @@ final class Kernel {
                 cmd.add(ext.getPath());
             }
         }
-        if (device.ios() && hasExternalKeyboard()) {
+        if (device.ios() && hasActiveHardwareKeyboard(c.getResources().getConfiguration())) {
             cmd.add("--hw-keyboard");
         }
         if (customSerial != null) {
@@ -471,6 +471,17 @@ final class Kernel {
             }
         }
         return false;
+    }
+
+    /** True when an external alphabetic keyboard is attached and not folded/hidden away. */
+    static boolean hasActiveHardwareKeyboard(android.content.res.Configuration cfg) {
+        if (cfg != null && cfg.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
+            return false;
+        }
+        if (hasExternalKeyboard()) return true;
+        return cfg != null
+                && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
+                && cfg.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_NO;
     }
 
     /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */

@@ -30,8 +30,8 @@ public final class TouchpadGesturesTest {
         }
 
         @Override
-        public void onPinch(long nanos, int phase, float scaleDelta) {
-            events.add(new Recorded(true, nanos, phase, scaleDelta, 0f));
+        public void onPinch(long nanos, int phase, float scaleDelta, float cumulativeScale) {
+            events.add(new Recorded(true, nanos, phase, scaleDelta, cumulativeScale));
         }
     }
 
@@ -46,10 +46,16 @@ public final class TouchpadGesturesTest {
     }
 
     public static void main(String[] args) {
-        // 1. Button synthesis guard: multi-finger classifications must never synthesize left click.
+        // 1. Button synthesis guard: multi-finger classifications AND touchpad devices never synthesize clicks.
         check(TouchpadGestures.shouldSynthesizePrimaryButton(
-                TouchpadGestures.ACTION_DOWN, TouchpadGestures.CLASSIFICATION_NONE, 1, 0),
+                TouchpadGestures.ACTION_DOWN, TouchpadGestures.CLASSIFICATION_NONE, 1, 0, false),
                 "single-pointer NONE synthesizes primary click for virtual mice");
+        check(!TouchpadGestures.shouldSynthesizePrimaryButton(
+                TouchpadGestures.ACTION_DOWN, TouchpadGestures.CLASSIFICATION_NONE, 1, 0, true),
+                "external touchpad device never synthesizes primary button on unclassified ACTION_DOWN");
+        check(!TouchpadGestures.shouldSynthesizePrimaryButton(
+                TouchpadGestures.ACTION_MOVE, TouchpadGestures.CLASSIFICATION_NONE, 1, 0, true),
+                "external touchpad device never synthesizes primary button on unclassified ACTION_MOVE");
         check(!TouchpadGestures.shouldSynthesizePrimaryButton(
                 TouchpadGestures.ACTION_DOWN, TouchpadGestures.CLASSIFICATION_TWO_FINGER_SWIPE, 1, 0),
                 "TWO_FINGER_SWIPE must not synthesize primary button");
@@ -66,12 +72,13 @@ public final class TouchpadGesturesTest {
                 TouchpadGestures.ACTION_MOVE, TouchpadGestures.CLASSIFICATION_NONE, 2, 0),
                 "2+ pointers must not synthesize primary button");
 
-        // 2. Two-finger swipe trace from OnePlus Pad 3 pogo_touchpad + post-fling 0 ms DOWN/CANCEL.
+        // 2. Continuous two-finger swipe trace + unclassified ACTION_DOWN(NONE) promoted to swipe.
         TouchpadGestures g = new TouchpadGestures();
         RecordingSink sink = new RecordingSink();
         final float density = 2.225f;
         final float step = density * 12f;
 
+        // Stroke 1: standard TWO_FINGER_SWIPE DOWN -> MOVE -> MOVE -> UP.
         g.onSwipeDown(1_000_000L, 3158.4443f, 290.70898f, sink);
         check(g.isSwipeActive(), "swipe tracking active after DOWN");
         check(sink.events.isEmpty(), "PHASE_BEGAN deferred until first non-zero move");
@@ -81,7 +88,7 @@ public final class TouchpadGesturesTest {
         check(!sink.events.get(0).pinch && sink.events.get(0).phase == TouchpadGestures.PHASE_BEGAN,
                 "scroll PHASE_BEGAN");
         checkNear(sink.events.get(0).a, 100f / step, 1e-4f, "natural vertical scroll dy > 0");
-        checkNear(sink.events.get(0).b, 12f / step, 1e-4f, "natural horizontal scroll dx > 0 (not inverted)");
+        checkNear(sink.events.get(0).b, 12f / step, 1e-4f, "natural horizontal scroll dx > 0");
 
         g.onSwipeMove(17_000_000L, 3157.0498f, 555.75586f, density, true, sink);
         check(sink.events.size() == 2 && sink.events.get(1).phase == TouchpadGestures.PHASE_CHANGED,
@@ -97,6 +104,16 @@ public final class TouchpadGesturesTest {
         g.onSwipeEnd(255_000_000L, true, sink);
         check(sink.events.size() == 3, "0 ms post-fling DOWN+CANCEL emits zero HID scroll events");
 
+        // Stroke 2 (continuous scroll): 1-frame unclassified ACTION_DOWN(NONE) promoted directly to MOVE(SWIPE).
+        g.onPendingSwipeOrigin(1800f, 1200f);
+        g.onSwipeMove(270_000_000L, 1800f, 1280.1f, density, true, sink);
+        check(sink.events.size() == 4 && sink.events.get(3).phase == TouchpadGestures.PHASE_BEGAN,
+                "pending origin promoted to swipe emits PHASE_BEGAN on first move");
+        checkNear(sink.events.get(3).a, 80.1f / step, 1e-4f, "initial delta from pending ACTION_DOWN preserved");
+        g.onSwipeEnd(278_000_000L, false, sink);
+        check(sink.events.size() == 5 && sink.events.get(4).phase == TouchpadGestures.PHASE_ENDED,
+                "continuous stroke 2 ends cleanly");
+
         // Non-natural scrolling flips signs.
         sink.events.clear();
         g.onSwipeDown(300_000_000L, 100f, 100f, sink);
@@ -106,37 +123,55 @@ public final class TouchpadGesturesTest {
         g.onSwipeEnd(316_000_000L, true, sink);
         check(sink.events.get(1).phase == TouchpadGestures.PHASE_CANCELLED, "mid-swipe CANCEL emits PHASE_CANCELLED");
 
-        // 3. Two-finger pinch trace from OnePlus Pad 3 pogo_touchpad (L7649..7812, GoodNotes zoom).
+        // 3. Two-finger pinch trace from OnePlus Pad 3 pogo_touchpad (GoodNotes zoom).
         sink.events.clear();
         g.onPinchDown(500_000_000L, sink);
         check(g.isPinchActive() && sink.events.isEmpty(), "PINCH ACTION_DOWN consumed without events");
 
-        // Fake-finger initial span = 400 px centered at (2129.8652, 1878.5742).
+        // Fake-finger initial span = 400 px: PHASE_BEGAN deferred until first non-zero move so zoom
+        // direction (zoom-in vs zoom-out) is known and 0-delta taps emit nothing.
         g.onPinchPointerDown(500_200_000L, 2129.8652f, 2078.5742f, 2129.8652f, 1678.5742f, sink);
-        check(sink.events.size() == 1 && sink.events.get(0).pinch
-                && sink.events.get(0).phase == TouchpadGestures.PHASE_BEGAN,
-                "ACTION_POINTER_DOWN emits scale PHASE_BEGAN");
-        checkNear(sink.events.get(0).a, 0f, 1e-6f, "initial PHASE_BEGAN delta is 0");
+        check(sink.events.isEmpty(), "PINCH ACTION_POINTER_DOWN defers PHASE_BEGAN until move");
 
-        // Expand span 400 -> 500 (+0.25) -> 754.4883 (+0.5089766).
+        // Expand span 400 -> 500 (cumulative 1.25, delta +0.25) -> 754.4883 (cumulative 1.88622, delta +0.5089766).
         g.onPinchMove(508_000_000L, 2129.8652f, 2128.5742f, 2129.8652f, 1628.5742f, sink);
-        g.onPinchMove(516_000_000L, 2129.8652f, 2255.8184f, 2129.8652f, 1501.3301f, sink);
-        check(sink.events.size() == 3, "two pinch moves recorded");
-        check(sink.events.get(1).phase == TouchpadGestures.PHASE_CHANGED, "pinch move 1 PHASE_CHANGED");
+        check(sink.events.size() == 2, "first non-zero pinch move emits PHASE_BEGAN + PHASE_CHANGED");
+        check(sink.events.get(0).pinch && sink.events.get(0).phase == TouchpadGestures.PHASE_BEGAN,
+                "first pinch event is PHASE_BEGAN");
+        checkNear(sink.events.get(0).b, 1.25f, 1e-4f, "PHASE_BEGAN carries direction-revealing cumulativeScale");
+        check(sink.events.get(1).phase == TouchpadGestures.PHASE_CHANGED, "second event is PHASE_CHANGED");
         checkNear(sink.events.get(1).a, 0.25f, 1e-4f, "400 -> 500 incremental delta +0.25");
-        checkNear(sink.events.get(2).a, (754.4883f - 500f) / 500f, 1e-4f, "500 -> 754.49 incremental delta");
+        checkNear(sink.events.get(1).b, 1.25f, 1e-4f, "400 -> 500 cumulative scale 1.25");
 
-        // ACTION_POINTER_UP ends the scale phase, while pinchTracking stays true through trailing ACTION_UP.
+        g.onPinchMove(516_000_000L, 2129.8652f, 2255.8184f, 2129.8652f, 1501.3301f, sink);
+        check(sink.events.size() == 3 && sink.events.get(2).phase == TouchpadGestures.PHASE_CHANGED,
+                "second pinch move PHASE_CHANGED");
+        checkNear(sink.events.get(2).a, (754.4883f - 500f) / 500f, 1e-4f, "500 -> 754.49 incremental delta");
+        checkNear(sink.events.get(2).b, 754.4883f / 400f, 1e-4f, "400 -> 754.49 cumulative scale");
+
         g.onPinchPointerUp(524_000_000L, sink);
         check(sink.events.size() == 4 && sink.events.get(3).phase == TouchpadGestures.PHASE_ENDED,
-                "ACTION_POINTER_UP emits scale PHASE_ENDED");
+                "ACTION_POINTER_UP emits PHASE_ENDED");
         check(g.isPinchActive(), "pinch stays active to swallow trailing single-pointer ACTION_UP");
 
         g.onPinchEnd(525_000_000L, false, sink);
         check(!g.isPinchActive(), "pinch inactive after trailing ACTION_UP");
         check(sink.events.size() == 4, "trailing ACTION_UP does not emit duplicate PHASE_ENDED");
 
-        // 4. Ambiguous gesture promoted to two-finger swipe preserves initial anchor.
+        // 4. GoodNotes Stage Manager window geometry check: cursor at (0.7863, 0.6257) inside
+        // window x=[0.15..0.83] keeps BOTH synthetic pinch fingers inside the GoodNotes window
+        // and clear of the 2 mm bezel edge rim [0.025..0.975].
+        float[] pair = new float[4];
+        TouchpadGestures.computePinchFingerPair(0.7863f, 0.6257f, 3005f, 2253f, 1.0f, true, pair);
+        check(pair[0] > 0.15f && pair[2] < 0.83f, "zoom-out initial fingers stay inside GoodNotes Stage Manager window");
+        check(pair[0] >= 0.025f && pair[1] >= 0.025f && pair[2] <= 0.975f && pair[3] <= 0.975f,
+                "synthetic pinch fingers stay clear of bezel edge-swipe rim");
+        float span1 = (float) Math.hypot((pair[2] - pair[0]) * 1366f, (pair[3] - pair[1]) * 1024f);
+        TouchpadGestures.computePinchFingerPair(0.7863f, 0.6257f, 3005f, 2253f, 0.5f, true, pair);
+        float spanHalf = (float) Math.hypot((pair[2] - pair[0]) * 1366f, (pair[3] - pair[1]) * 1024f);
+        checkNear(spanHalf / span1, 0.5f, 1e-3f, "isotropic pt span scales 1:1 with cumulativeScale");
+
+        // 5. Ambiguous gesture promoted to two-finger swipe preserves initial anchor.
         sink.events.clear();
         g.onAmbiguous(TouchpadGestures.ACTION_DOWN, 500f, 600f, 600_000_000L, sink);
         g.onSwipeMove(608_000_000L, 500f, 636f, 3.0f, true, sink);

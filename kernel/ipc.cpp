@@ -95,6 +95,7 @@ struct Port {
   Kind kind;
   mig::Kobj kobj;
   uint64_t kobj_data;
+  uint64_t interest_wake;     // retained wake port_key for kIoInterest / matching kIoIterator
   uint32_t interest_service;  // retained provider port for kIoInterest
   bool interest_active;       // the registration reply has been received
   Msg* interest_pending;      // latest change waiting for that reply
@@ -705,9 +706,11 @@ void drop_send(uint32_t id) {
       // A shared event's port of the GPU's: its name goes with it.
       if (p.kobj == mig::Kobj::kIoConnect && p.alive && (p.kobj_data & gpu::kEventPortTag))
         gpu::event_port_gone(p.kobj_data & ~gpu::kEventPortTag);
-      if (p.kobj == mig::Kobj::kIoInterest && p.alive) {
+      if ((p.kobj == mig::Kobj::kIoInterest ||
+           (p.kobj == mig::Kobj::kIoIterator && p.interest_wake)) &&
+          p.alive) {
         destroy_msg(p.interest_pending);
-        const uint32_t wake = port_for_key(p.kobj_data);
+        const uint32_t wake = port_for_key(p.interest_wake);
         drop_io_callbacks(wake, port_key(id));
         drop_send(wake);
         drop_send(p.interest_service);
@@ -1224,7 +1227,7 @@ void activate_io_interest(uint64_t key) {
   notifier.interest_active = true;
   if (Msg* pending = notifier.interest_pending) {
     notifier.interest_pending = nullptr;
-    if (const uint32_t wake = port_for_key(notifier.kobj_data)) {
+    if (const uint32_t wake = port_for_key(notifier.interest_wake)) {
       notifier.interest_queued = true;
       enqueue(wake, pending);
     } else {
@@ -2744,6 +2747,7 @@ uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node) {
   Port& notifier = g->ports[id];
   notifier.kobj = mig::Kobj::kIoInterest;
   notifier.kobj_data = port_key(wake->port);
+  notifier.interest_wake = notifier.kobj_data;
   notifier.interest_service = service;
   notifier.srights = 1;
   return port_key(id);
@@ -2759,7 +2763,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   const uint32_t id = port_for_key(key);
   if (!id) return false;
   Port& notifier = g->ports[id];
-  const uint32_t dest = port_for_key(notifier.kobj_data);
+  const uint32_t dest = port_for_key(notifier.interest_wake);
   if (!dest) return false;
   // Every callback says the same (the gauge changed: read it), so one unread is enough,
   // even while its receiver is suspended.
@@ -2776,6 +2780,49 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   m->descs[0].type = 0;
   m->descs[0].port = service;
   m->descs[0].right = R_SEND;
+  m->body_len = size;
+  m->body = static_cast<uint8_t*>(shm::alloc_raw(size));
+  memcpy(m->body, body, size);
+  if (notifier.interest_active) {
+    notifier.interest_queued = true;
+    enqueue(dest, m);
+  } else {
+    destroy_msg(notifier.interest_pending);
+    notifier.interest_pending = m;
+  }
+  return true;
+}
+
+uint64_t io_match_create(uint32_t wake_port, uint64_t iter_data) {
+  IpcHold h;
+  Entry* wake = entry(wake_port);
+  if (!wake || wake->dead_urefs || (!wake->recv && !wake->send_urefs) ||
+      g->ports[wake->port].kind != Kind::kNormal) return 0;
+  g->ports[wake->port].srights++;
+  const uint32_t id = alloc_port(Kind::kKobj);
+  Port& notifier = g->ports[id];
+  notifier.kobj = mig::Kobj::kIoIterator;
+  notifier.kobj_data = iter_data;
+  notifier.interest_wake = port_key(wake->port);
+  notifier.srights = 1;
+  return port_key(id);
+}
+
+bool io_match_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  if (!id) return false;
+  Port& notifier = g->ports[id];
+  const uint32_t dest = port_for_key(notifier.interest_wake);
+  if (!dest) return false;
+  if (notifier.interest_queued) return true;
+  Msg* m = shm::make<Msg>();
+  m->id = msg_id;
+  m->bits = 0;
+  m->dest_right = R_SEND;
+  m->io_notifier = key;
+  m->ndesc = 0;
+  m->descs = nullptr;
   m->body_len = size;
   m->body = static_cast<uint8_t*>(shm::alloc_raw(size));
   memcpy(m->body, body, size);

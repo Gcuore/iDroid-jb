@@ -164,6 +164,8 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node);
 void io_interest_cancel(uint64_t key);
 bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);
+uint64_t io_match_create(uint32_t wake_port, uint64_t iter_data);
+bool io_match_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);

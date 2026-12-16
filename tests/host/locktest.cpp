@@ -299,6 +299,11 @@ int main() {
       "/usr/libexec/xpcproxy",
       "/usr/sbin/coreaudiod",
       "/usr/libexec/idroid-dns",
+      "/Applications/PosterBoard.app/PosterBoard",
+      "/System/Library/Frameworks/QuartzCore.framework/CARenderServer",
+      "/System/Library/Frameworks/Metal.framework/XPCServices/MTLCompilerService.xpc/MTLCompilerService",
+      "/System/Library/Frameworks/MobileCoreServices.framework/Support/pasteboardd",
+      "/usr/libexec/nsurlsessiond",
   };
   for (const char* p : must_protect) {
     if (!proc::is_protected_daemon(p)) {
