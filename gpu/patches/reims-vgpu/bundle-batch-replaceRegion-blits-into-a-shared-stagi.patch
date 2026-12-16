@@ -11,8 +11,8 @@ Signed-off-by: tqmane <nomu78@iwink.jp>
 ---
  guest/bundle/src/RgfxCommandObjects.mm |   5 +
  guest/bundle/src/RgfxTexture.h         |   4 +
- guest/bundle/src/RgfxTexture.mm        | 276 +++++++++++++++++++++++--
- 3 files changed, 273 insertions(+), 12 deletions(-)
+ guest/bundle/src/RgfxTexture.mm        | 277 +++++++++++++++++++++++--
+ 3 files changed, 274 insertions(+), 12 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
 index 36980e9ad506a09b0cb7f2da92f61b3f9c509153..5528be3d9478890c76204c01a6d7d81b89cb9f8d 100644
@@ -53,10 +53,18 @@ index c9bcb89d0720ef1e52a243ece1fb4c912f132d8a..f2d8a8471256cb9a46d59a0c400b956e
  /// buffer was refused (RgfxCopyReserve, RgfxUploads.h): RgfxMetalDevice.
  @protocol RgfxCopyReserving <NSObject>
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
-index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..0bbea57a194793f13c5c53748487cba84a9c4e1a 100644
+index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..45592004d0c27942511dc64c93c4401668339bad 100644
 --- a/guest/bundle/src/RgfxTexture.mm
 +++ b/guest/bundle/src/RgfxTexture.mm
-@@ -516,6 +516,104 @@ id<MTLCommandQueue> rgfxCopyQueue(id<MTLDevice> device)
+@@ -10,6 +10,7 @@
+ #import "RgfxBuffer.h"
+ #import "RgfxCommandObjects.h"
+ #import "RgfxHeap.h"
++#import "RgfxIOSurface.h"
+ #import "RgfxMetalError.h"
+ #import "RgfxMetalPrivate.h"
+ #import "RgfxUnsupported.h"
+@@ -516,6 +517,104 @@ id<MTLCommandQueue> rgfxCopyQueue(id<MTLDevice> device)
  
  namespace {
  
@@ -161,7 +169,7 @@ index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..0bbea57a194793f13c5c53748487cba8
  // --- views ---------------------------------------------------------------------
  
  // MTLTextureSwizzleChannelsDefault, one byte a channel, red lowest.
-@@ -2924,17 +3022,159 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+@@ -2924,17 +3023,159 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
  	};
  	id<MTLDevice> device = self.device;
  	id<MTLCommandQueue> queue = rgfxCopyQueue(device);
@@ -325,7 +333,7 @@ index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..0bbea57a194793f13c5c53748487cba8
  		return [self rgfxCopyRegionInSlices:region
  		                        mipmapLevel:level
  		                              slice:slice
-@@ -2943,7 +3183,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+@@ -2943,7 +3184,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
  		                        bytesPerRow:bytesPerRow
  		                         imageBytes:imageBytes
  		                            toBytes:toBytes
@@ -334,7 +342,7 @@ index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..0bbea57a194793f13c5c53748487cba8
  		                             device:(id<RgfxCopyReserving>)device
  		                              queue:queue];
  	}
-@@ -2955,14 +3195,17 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+@@ -2955,14 +3196,17 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
  	if (!toBytes) {
  		copyRows(staged, shape.rowBytes, stageImage, caller, bytesPerRow, imageBytes);
  	}
@@ -358,7 +366,7 @@ index 6c8a932dc36e61b2f03763d0e30f1f1061ba5d43..0bbea57a194793f13c5c53748487cba8
  		cb = [queue commandBuffer];
  		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
  		if (blit == nil) {
-@@ -2995,12 +3238,21 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+@@ -2995,12 +3239,21 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
  		// The blit retains the staging buffer. Commit order alone does not prevent
  		// another queue's read from running while this upload is still held for
  		// room. Return early only with a GPU dependency for later consumers.
