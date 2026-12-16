@@ -622,7 +622,7 @@ static void ensureManagedHelpers(void) {
   if (!realDirectory(@"/private/var/jb")) return;
   NSMutableDictionary<NSString*, id>* cache = [NSMutableDictionary dictionary];
   JBSignBinary signFn = ^enum AdhocSignResult(NSString* p, NSMutableDictionary<NSString*, id>* c) {
-    return signBinary(p, c);
+    return signBinary(p, c, NO);
   };
   static NSString* const kHelpers[] = {
       @"/private/var/jb/usr/bin/sbreload",
@@ -668,7 +668,7 @@ static void registerJBApps(void) {
         return b;
       },
       ^enum AdhocSignResult(NSString* binaryPath, NSMutableDictionary<NSString*, id>* infoCache) {
-        return signBinary(binaryPath, infoCache);
+        return signBinary(binaryPath, infoCache, YES);
       },
       rebuildRegistration,
       ^BOOL(NSString* bundleID, NSString* expectedPath, NSDictionary* info) {
@@ -918,7 +918,7 @@ static void prepBootstrapOnce(void) {
 
 static const char kPkgSock[] = "/private/var/idroid/pkgd.sock";
 static const uint32_t kPkgMagic = 0x4944504Bu;  // "IDPK"
-static const uint32_t kPkgMaxArgs = 256u;
+enum { kPkgMaxArgs = 256u };
 static const uint32_t kPkgMaxArgLen = 16384u;
 static const size_t kPkgMaxTotalBytes = 256u * 1024u;
 

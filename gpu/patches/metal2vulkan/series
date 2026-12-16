@@ -41,6 +41,7 @@ Runtime-expose-writable-vertex-fragment-buffer-slot-.patch
 Allow-unordered-in-place-shader-blends-on-RGB10A8_2P.patch
 A-nearest-pixel-sampler-s-run-time-offset-moves-its-.patch
 A-declared-heap-that-no-command-reaches-by-address-i.patch
+Refresh-the-runtime-fingerprint-API-and-shader-table.patch
+Lower-threadgroup-global-addresses-on-phi-edges.patch
 PencilKit-split-instanced-and-TRIANGLE_STRIP-framebu.patch
 Adreno-drain-queue-after-compute-buffer-writes-so-BD.patch
-Refresh-the-runtime-fingerprint-API-and-shader-table.patch
